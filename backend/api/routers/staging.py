@@ -1,0 +1,982 @@
+import asyncio
+import logging
+import os
+import re
+from pathlib import Path
+from typing import Optional
+
+from fastapi import APIRouter, HTTPException
+
+from backend.api.schemas import (
+    ApprovalRequest,
+    BulkApproveRequest,
+    BulkAssignRequest,
+    ChapterInfo,
+    DiscardTrackRequest,
+    IgnoreTranscodeTrackRequest,
+    ReidentifyRequest,
+    SplitSegment,
+    SplitTrackRequest,
+    SplitTrackResponse,
+    TrackChaptersResponse,
+    TrackResponse,
+    TrackUpdateRequest,
+)
+from backend.services.pipeline import cleanup_track_staging_files
+
+logger = logging.getLogger("agrm.api.staging")
+
+router = APIRouter(tags=["staging"])
+
+
+def _api():
+    from backend.api import main as api_main
+    return api_main
+
+
+@router.get("/api/transcoding", response_model=list[TrackResponse])
+async def get_transcode_queue():
+    """Returns tracks that are currently in the transcoding queue (ripped or transcoding)."""
+    api = _api()
+    tracks = await api.job_store.get_transcoding_tracks()
+    from backend.core.quality_profiles import PROFILES, resolve_quality_profile
+    resp = []
+    for t in tracks:
+        t_copy = dict(t)
+        disc_label = t.get("disc_label")
+        disc_type = t.get("disc_type")
+        dev_override = api.drive_manager.get_profile_override(t.get("optical_device")) if t.get("optical_device") else None
+        show_hint, _, _ = api.metadata_fetcher.clean_disc_title(disc_label) if disc_label else ("", "", "")
+        existing_prof = t.get("active_profile")
+        if existing_prof and existing_prof in PROFILES:
+            prof = PROFILES[existing_prof]
+        elif disc_label:
+            cached_anim = api.get_cached_is_animated(show_hint, disc_label)
+            prof = resolve_quality_profile(
+                requested_profile=dev_override or getattr(api.settings, "quality_profile", "auto"),
+                disc_type=disc_type,
+                series_name=show_hint,
+                disc_label=disc_label,
+                is_animated_hint=cached_anim,
+            )
+        else:
+            prof = None
+        t_copy["active_profile"] = prof.id if prof else None
+        t_copy["profile_name"] = prof.name if prof else None
+        t_copy["encoder_type"] = prof.encoder_type if prof else None
+        resp.append(TrackResponse(**t_copy))
+    return resp
+
+
+@router.post("/api/transcoding/ignore")
+async def ignore_transcode_track(req: IgnoreTranscodeTrackRequest):
+    """Manually ignores a track in the transcoding queue, cancelling any live encode and cleaning staging files."""
+    api = _api()
+
+    controller = None
+    if req.job_id and req.job_id in api.active_transcode_controllers:
+        controller = api.active_transcode_controllers.get(req.job_id)
+    if controller is None:
+        for cand in list(api.active_transcode_controllers.values()):
+            if req.track_id in cand.get("track_ids", ()):
+                controller = cand
+                break
+
+    if controller is not None:
+        try:
+            return await controller["ignore_track"](req.track_id, reason=req.reason)
+        except ValueError as err:
+            raise HTTPException(status_code=409, detail=str(err))
+        except KeyError:
+            pass
+
+    track = await api.job_store.get_track(req.track_id)
+    if not track:
+        raise HTTPException(status_code=404, detail="Track not found")
+    if track.get("status") == "exported":
+        raise HTTPException(status_code=409, detail="Track has already been exported to library")
+    if track.get("status") == "ignored":
+        return {"status": "already_ignored", "track_id": req.track_id, "job_id": track.get("job_id")}
+
+    raw_path = track.get("raw_path")
+    if raw_path:
+        await api.transcoder.cancel(Path(raw_path))
+
+    preserved_title = track.get("canonical_title") or "Manually Ignored (Skipped)"
+    await api.job_store.update_track(
+        req.track_id,
+        status="ignored",
+        canonical_title=preserved_title,
+        reasoning=req.reason or "Manually ignored from Transcoding Queue",
+    )
+    cleanup_track_staging_files(
+        staging_dir=api.settings.staging_dir,
+        track_id=req.track_id,
+        job_id=track.get("job_id"),
+        raw_filename=track.get("raw_filename"),
+        extra_paths=[
+            track.get("raw_path"),
+            track.get("transcode_path"),
+            track.get("thumbnail_path"),
+        ],
+    )
+
+    label = track.get("raw_filename") or req.track_id
+    await api.emit_log(
+        f"⏭️ Manually ignored track {req.track_id} ('{label}') from Transcoding Queue.",
+        "warning",
+    )
+    await api.broadcast_ws(
+        "transcode_queue_update",
+        [TrackResponse(**t).model_dump() for t in await api.job_store.get_transcoding_tracks()],
+    )
+    staged = await api.job_store.get_staged_tracks()
+    await api.broadcast_ws("staging_update", [TrackResponse(**t).model_dump() for t in staged])
+    return {"status": "ignored", "track_id": req.track_id, "job_id": track.get("job_id")}
+
+
+@router.get("/api/staging", response_model=list[TrackResponse])
+async def get_staging_queue():
+    api = _api()
+    tracks = await api.job_store.get_staged_tracks()
+    thumbs_dir = api.settings.staging_dir / "thumbnails"
+    res = []
+    for t in tracks:
+        t_copy = dict(t)
+        tid = t.get("id")
+        scrub_thumbs = [
+            f"/thumbnails/{tid}_{i}.jpg"
+            for i in range(20)
+            if (thumbs_dir / f"{tid}_{i}.jpg").exists()
+        ]
+        t_copy["thumbnails"] = scrub_thumbs if scrub_thumbs else None
+        res.append(TrackResponse(**t_copy))
+    return res
+
+
+@router.get("/api/staging/{track_id}/thumbnails")
+async def get_track_thumbnails(track_id: str):
+    """
+    Returns the list of 20 scrub preview thumbnails for a track.
+    If they do not already exist on disk, extracts them on demand from the staged/transcoded video.
+    """
+    api = _api()
+    thumbs_dir = api.settings.staging_dir / "thumbnails"
+    scrub_thumbs = [
+        f"/thumbnails/{track_id}_{i}.jpg"
+        for i in range(20)
+        if (thumbs_dir / f"{track_id}_{i}.jpg").exists()
+    ]
+    if len(scrub_thumbs) >= 16:
+        return {"track_id": track_id, "thumbnails": scrub_thumbs}
+
+    track = await api.job_store.get_track(track_id)
+    if not track:
+        raise HTTPException(status_code=404, detail="Track not found")
+
+    video_path = None
+    for k in ["transcode_path", "raw_path"]:
+        p_str = track.get(k)
+        if p_str and Path(p_str).exists():
+            video_path = Path(p_str)
+            break
+
+    if not video_path:
+        for cand in [
+            api.settings.staging_dir / "transcoded" / f"{track_id}.mkv",
+            api.settings.staging_dir / "transcoded" / f"{track.get('raw_filename', '')}",
+        ]:
+            if cand.exists():
+                video_path = cand
+                break
+
+    if not video_path or not video_path.exists():
+        return {"track_id": track_id, "thumbnails": scrub_thumbs}
+
+    dur = track.get("duration_seconds")
+    new_thumbs = await api.media_analyzer.extract_scrub_thumbnails(
+        video_path=video_path,
+        output_dir=thumbs_dir,
+        track_id=track_id,
+        duration_sec=dur,
+        count=20,
+    )
+    return {"track_id": track_id, "thumbnails": new_thumbs}
+
+
+@router.get("/api/tracks/{track_id}/chapters", response_model=TrackChaptersResponse)
+@router.get("/api/staging/{track_id}/chapters", response_model=TrackChaptersResponse)
+async def get_track_chapters(track_id: str):
+    """
+    Returns embedded chapter markers and smart preliminary split suggestions for a staged/transcoded track.
+    """
+    api = _api()
+    track = await api.job_store.get_track(track_id)
+    if not track:
+        raise HTTPException(status_code=404, detail="Track not found")
+
+    job = await api.job_store.get_job(track["job_id"])
+    disc_label = job.get("disc_label") if job else None
+
+    video_path = None
+    for k in ["transcode_path", "raw_path"]:
+        p_str = track.get(k)
+        if p_str and Path(p_str).exists():
+            video_path = Path(p_str)
+            break
+
+    if not video_path:
+        for cand in [
+            api.settings.staging_dir / "transcoded" / f"{track_id}.mkv",
+            api.settings.staging_dir / "transcoded" / f"{track.get('raw_filename', '')}",
+        ]:
+            if cand.exists():
+                video_path = cand
+                break
+
+    if not video_path or not video_path.exists():
+        raise HTTPException(status_code=404, detail=f"Source media file not found on disk for track {track_id}")
+
+    from backend.core.chapter_splitter import (
+        extract_chapters,
+        format_duration_display,
+        generate_preliminary_splits,
+    )
+
+    chapters = await extract_chapters(video_path)
+    boxset_reg = getattr(api.metadata_fetcher, "boxset_registry", None)
+    splits, is_boxset = generate_preliminary_splits(
+        track=track,
+        chapters=chapters,
+        disc_label=disc_label,
+        boxset_registry=boxset_reg,
+    )
+
+    dur_sec = track.get("duration_seconds") or (chapters[-1]["end_seconds"] if chapters else 0)
+
+    return TrackChaptersResponse(
+        track_id=track_id,
+        job_id=track["job_id"],
+        disc_label=disc_label,
+        canonical_show=track.get("canonical_show"),
+        canonical_season=track.get("canonical_season"),
+        canonical_episode=track.get("canonical_episode"),
+        canonical_title=track.get("canonical_title"),
+        duration_seconds=int(dur_sec),
+        duration_display=format_duration_display(dur_sec),
+        total_chapters=len(chapters),
+        chapters=[ChapterInfo(**c) for c in chapters],
+        preliminary_splits=[SplitSegment(**s) for s in splits],
+        is_boxset_matched=is_boxset,
+    )
+
+
+@router.post("/api/tracks/{track_id}/split", response_model=SplitTrackResponse)
+@router.post("/api/staging/{track_id}/split", response_model=SplitTrackResponse)
+async def split_track_endpoint(track_id: str, req: SplitTrackRequest):
+    """
+    Losslessly splits a staged marathon track on chapter markers into discrete episodes.
+    Generates preview thumbnails, registers new tracks in staging, and archives original track.
+    """
+    api = _api()
+    if not req.segments:
+        raise HTTPException(status_code=400, detail="Must provide at least one split segment.")
+
+    track = await api.job_store.get_track(track_id)
+    if not track:
+        raise HTTPException(status_code=404, detail="Track not found")
+
+    video_path = None
+    for k in ["transcode_path", "raw_path"]:
+        p_str = track.get(k)
+        if p_str and Path(p_str).exists():
+            video_path = Path(p_str)
+            break
+
+    if not video_path:
+        for cand in [
+            api.settings.staging_dir / "transcoded" / f"{track_id}.mkv",
+            api.settings.staging_dir / "transcoded" / f"{track.get('raw_filename', '')}",
+        ]:
+            if cand.exists():
+                video_path = cand
+                break
+
+    if not video_path or not video_path.exists():
+        raise HTTPException(status_code=404, detail=f"Source media file not found on disk for track {track_id}")
+
+    from backend.core.chapter_splitter import execute_split
+
+    output_dir = video_path.parent
+    thumb_dir = api.settings.staging_dir / "thumbnails"
+
+    try:
+        created_tracks = await execute_split(
+            master_path=video_path,
+            segments=[s.model_dump() for s in req.segments],
+            output_dir=output_dir,
+            thumb_dir=thumb_dir,
+            job_id=track["job_id"],
+            track=track,
+        )
+    except Exception as e:
+        logger.error("Failed to execute chapter split for track %s: %s", track_id, e)
+        raise HTTPException(status_code=500, detail=f"Chapter split execution failed: {str(e)}")
+
+    await api.job_store.split_track(track_id, created_tracks)
+    await api.emit_log(
+        f"Successfully split '{track.get('canonical_title') or track_id}' into {len(created_tracks)} episodes.",
+        "ai",
+    )
+    await api.broadcast_ws("staging_update", await api.job_store.get_staged_tracks())
+    await api.broadcast_ws("tracks_updated", {"job_id": track["job_id"]})
+
+    return SplitTrackResponse(
+        status="ok",
+        original_track_id=track_id,
+        split_count=len(created_tracks),
+        created_tracks=created_tracks,
+    )
+
+
+@router.get("/api/shows/episodes")
+async def get_show_episodes(show: str, season: Optional[int] = None):
+    """Returns canonical episode list for a show and season from TVMaze."""
+    episodes = await _api().metadata_fetcher.get_canonical_episodes(show, season)
+    return episodes
+
+
+@router.get("/api/library/health")
+async def audit_library_health():
+    """Scans all exported media in the television library and identifies any truncated or degraded episodes."""
+    api = _api()
+    media_root = api.settings.media_dir / "Television"
+    if not media_root.exists():
+        return {"scanned_count": 0, "issues": []}
+
+    issues = []
+    mkv_files = sorted(list(media_root.glob("*/*/*.mkv")))
+    for f in mkv_files:
+        try:
+            dur = await api.media_analyzer.get_duration(f)
+            if 0 < dur < 2400 and not any(tag in f.name.lower() for tag in ["extra", "feature", "short", "pilot"]):
+                mins, secs = int(dur // 60), int(dur % 60)
+                m_ep = re.search(r'S(\d{2})E(\d{2})', f.name)
+                issues.append({
+                    "file": f.name,
+                    "path": str(f),
+                    "duration_str": f"{mins}m {secs}s",
+                    "duration_seconds": dur,
+                    "issue": "Truncated duration (likely optical read sector loss)",
+                    "season": int(m_ep.group(1)) if m_ep else None,
+                    "episode": int(m_ep.group(2)) if m_ep else None,
+                })
+        except Exception:
+            pass
+    return {"scanned_count": len(mkv_files), "issues": issues}
+
+
+@router.post("/api/library/rerip")
+async def request_disc_rerip(disc_label: str):
+    """Deletes known corrupted tracks for a disc and resets database to trigger a clean re-rip."""
+    api = _api()
+    async with api.job_store.get_connection() as db:
+        async with db.execute("SELECT export_path FROM tracks WHERE job_id IN (SELECT id FROM jobs WHERE disc_label = ?)", (disc_label,)) as cur:
+            rows = await cur.fetchall()
+            for r in rows:
+                p = r["export_path"]
+                if p and os.path.exists(p):
+                    try:
+                        os.unlink(p)
+                    except Exception as e:
+                        logger.warning("Failed to remove file %s: %s", p, e)
+        await db.execute("DELETE FROM tracks WHERE job_id IN (SELECT id FROM jobs WHERE disc_label = ?)", (disc_label,))
+        await db.execute("DELETE FROM jobs WHERE disc_label = ?", (disc_label,))
+        await db.commit()
+
+    if api.settings.plex_refresh_on_export:
+        await api.file_organizer.trigger_plex_refresh()
+    return {"status": "cleaned", "disc_label": disc_label}
+
+
+@router.post("/api/staging/update")
+async def update_staged_track(req: TrackUpdateRequest):
+    api = _api()
+    update_data = {}
+    if req.media_type is not None:
+        update_data["media_type"] = req.media_type
+    if req.show_title is not None:
+        update_data["canonical_show"] = req.show_title
+    if req.season is not None:
+        update_data["canonical_season"] = req.season
+    if req.episode is not None:
+        update_data["canonical_episode"] = req.episode
+    if req.episode_title is not None:
+        update_data["canonical_title"] = req.episode_title
+    if req.year is not None:
+        update_data["year"] = req.year
+    if req.second_episode is not None:
+        update_data["second_episode"] = req.second_episode
+    if req.second_title is not None:
+        update_data["second_title"] = req.second_title
+
+    if update_data:
+        await api.job_store.update_track(req.track_id, **update_data)
+
+    staged = await api.job_store.get_staged_tracks()
+    await api.broadcast_ws("staging_update", [TrackResponse(**t).model_dump() for t in staged])
+    return {"status": "updated", "track_id": req.track_id}
+
+
+async def cleanup_superseded_staged_tracks(exported_track_ids: list[str]):
+    """
+    Finds older or duplicate staged tracks matching exported tracks and marks them 'superseded',
+    cleaning up their staged files to prevent ghost duplicates or disk clutter.
+    """
+    api = _api()
+    if not exported_track_ids:
+        return
+    async with api.job_store.get_connection() as db:
+        for tid in exported_track_ids:
+            async with db.execute("""
+                SELECT t.*, j.disc_label, j.disc_type
+                FROM tracks t
+                JOIN jobs j ON t.job_id = j.id
+                WHERE t.id = ?
+            """, (tid,)) as cur:
+                row = await cur.fetchone()
+                if not row:
+                    continue
+                track = dict(row)
+
+            show = track.get("canonical_show")
+            season = track.get("canonical_season")
+            episode = track.get("canonical_episode")
+            disc_type_val = track.get("disc_type") or ""
+
+            if episode is not None and show:
+                dup_query = """
+                    SELECT t.id, t.transcode_path, t.raw_path, t.thumbnail_path
+                    FROM tracks t
+                    JOIN jobs j ON t.job_id = j.id
+                    WHERE t.id != ? AND t.canonical_show = ? AND t.canonical_season = ? AND t.canonical_episode = ?
+                      AND COALESCE(j.disc_type, '') = ?
+                      AND t.status IN ('identified', 'staged')
+                """
+                params = (tid, show, season, episode, disc_type_val)
+            else:
+                dup_query = """
+                    SELECT t.id, t.transcode_path, t.raw_path, t.thumbnail_path
+                    FROM tracks t
+                    JOIN jobs j ON t.job_id = j.id
+                    WHERE t.id != ? AND j.disc_label = ? AND COALESCE(j.disc_type, '') = ?
+                      AND t.track_index = ? AND t.status IN ('identified', 'staged')
+                """
+                params = (tid, track.get("disc_label", ""), disc_type_val, track.get("track_index", -1))
+
+            async with db.execute(dup_query, params) as cur:
+                dup_rows = await cur.fetchall()
+
+            for dup in dup_rows:
+                dup_dict = dict(dup)
+                dup_id = dup_dict["id"]
+                for p_key in ["transcode_path", "raw_path", "thumbnail_path"]:
+                    p_val = dup_dict.get(p_key)
+                    if p_val:
+                        p = Path(p_val)
+                        if p.exists() and "staging" in str(p):
+                            try:
+                                p.unlink(missing_ok=True)
+                            except Exception as e:
+                                logger.warning("Failed to unlink superseded file %s: %s", p, e)
+                await db.execute("UPDATE tracks SET status = 'superseded' WHERE id = ?", (dup_id,))
+                await api.emit_log(f"Superseded duplicate staged track {dup_id} and reclaimed staging files.", "info")
+        await db.commit()
+
+
+@router.post("/api/staging/approve")
+async def approve_staged_track(req: ApprovalRequest):
+    api = _api()
+    async with api.job_store.get_connection() as db:
+        async with db.execute("""
+            SELECT t.*, j.disc_type, j.active_profile
+            FROM tracks t
+            LEFT JOIN jobs j ON t.job_id = j.id
+            WHERE t.id = ?
+        """, (req.track_id,)) as cursor:
+            row = await cursor.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Track not found")
+            track = dict(row)
+
+    media_type = (req.media_type or track.get("media_type") or "tv").lower()
+    year = req.year if req.year is not None else track.get("year")
+    show = req.show_title or track.get("canonical_show") or "Unknown Title"
+    season = req.season or track.get("canonical_season") or 1
+    episode = req.episode if req.episode is not None else track.get("canonical_episode")
+    title = req.episode_title or track.get("canonical_title") or (
+        f"Episode {episode}" if episode else ("Movie" if media_type == "movie" else "Special Feature")
+    )
+    second_episode = req.second_episode if req.second_episode is not None else track.get("second_episode")
+    second_title = req.second_title or track.get("second_title")
+
+    src_file = Path(track.get("transcode_path") or track["raw_path"])
+    if not src_file.exists():
+        raise HTTPException(status_code=400, detail=f"Source file {src_file} missing.")
+
+    dest = api.file_organizer.build_destination_path(
+        show_title=show,
+        season=season,
+        episode=episode,
+        episode_title=title,
+        year=year,
+        second_episode=second_episode,
+        second_title=second_title,
+        media_type=media_type,
+        disc_type=track.get("disc_type") or track.get("active_profile"),
+    )
+    exported = await asyncio.to_thread(api.file_organizer.move_to_library, src_file, dest)
+
+    await api.job_store.update_track(
+        req.track_id,
+        canonical_show=show,
+        canonical_season=season,
+        canonical_episode=episode,
+        canonical_title=title,
+        second_episode=second_episode,
+        second_title=second_title,
+        media_type=media_type,
+        year=year,
+        export_path=str(exported),
+        status="exported",
+    )
+    await cleanup_superseded_staged_tracks([req.track_id])
+    if api.settings.plex_refresh_on_export:
+        await api.file_organizer.trigger_plex_refresh()
+
+    await api.emit_log(f"Exported track {req.track_id} to Plex: {dest.name}", "ai")
+    staged = await api.job_store.get_staged_tracks()
+    await api.broadcast_ws("staging_update", [TrackResponse(**t).model_dump() for t in staged])
+    return {"status": "exported", "destination": str(exported)}
+
+
+@router.post("/api/staging/discard")
+async def discard_staged_track(req: DiscardTrackRequest):
+    """Discards a corrupted or unwanted track from the staging queue, deleting staged files."""
+    api = _api()
+    async with api.job_store.get_connection() as db:
+        async with db.execute("SELECT * FROM tracks WHERE id = ?", (req.track_id,)) as cursor:
+            row = await cursor.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Track not found")
+            track = dict(row)
+
+        for key in ["transcode_path", "raw_path", "thumbnail_path"]:
+            p_str = track.get(key)
+            if p_str:
+                p = Path(p_str)
+                if p.exists() and "staging" in str(p):
+                    try:
+                        p.unlink(missing_ok=True)
+                    except Exception as e:
+                        logger.warning("Failed to unlink %s: %s", p, e)
+
+        thumbs_dir = api.settings.staging_dir / "thumbnails"
+        for scrub_p in thumbs_dir.glob(f"{req.track_id}_*.jpg"):
+            try:
+                scrub_p.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        if track.get("job_id") and track.get("raw_filename"):
+            raw_stem = Path(track["raw_filename"]).stem
+            for partial in (api.settings.staging_dir / "transcoded").glob(f"{track['job_id']}_{raw_stem}*.mkv"):
+                try:
+                    partial.unlink(missing_ok=True)
+                except Exception as e:
+                    logger.warning("Failed to unlink partial transcode %s: %s", partial, e)
+
+        await db.execute("DELETE FROM tracks WHERE id = ?", (req.track_id,))
+        await db.commit()
+
+    title = track.get("canonical_title") or track.get("raw_filename") or req.track_id
+    await api.emit_log(f"Discarded staged track {req.track_id} ('{title}') from staging.", "warning")
+    staged = await api.job_store.get_staged_tracks()
+    await api.broadcast_ws("staging_update", [TrackResponse(**t).model_dump() for t in staged])
+    return {"status": "discarded", "track_id": req.track_id}
+
+
+@router.post("/api/staging/approve_all")
+async def approve_all_staged(req: Optional[BulkApproveRequest] = None):
+    """
+    Bulk exports all staged tracks (or filtered by disc_label / track_ids) directly to Plex.
+    """
+    api = _api()
+    async with api.job_store.get_connection() as db:
+        if req and req.track_ids:
+            placeholders = ",".join("?" * len(req.track_ids))
+            query = f"""
+                SELECT t.*, j.disc_label, j.disc_type, j.active_profile
+                FROM tracks t
+                JOIN jobs j ON t.job_id = j.id
+                WHERE t.id IN ({placeholders}) AND t.status IN ('identified', 'staged')
+                ORDER BY t.track_index ASC
+            """
+            cursor = await db.execute(query, tuple(req.track_ids))
+        elif req and req.job_id:
+            query = """
+                SELECT t.*, j.disc_label, j.disc_type, j.active_profile
+                FROM tracks t
+                JOIN jobs j ON t.job_id = j.id
+                WHERE j.id = ? AND t.status IN ('identified', 'staged')
+                ORDER BY t.track_index ASC
+            """
+            cursor = await db.execute(query, (req.job_id,))
+        elif req and req.disc_label:
+            query = """
+                SELECT t.*, j.disc_label, j.disc_type, j.active_profile
+                FROM tracks t
+                JOIN jobs j ON t.job_id = j.id
+                WHERE j.disc_label = ? AND t.status IN ('identified', 'staged')
+                ORDER BY t.track_index ASC
+            """
+            cursor = await db.execute(query, (req.disc_label,))
+        else:
+            query = """
+                SELECT t.*, j.disc_label, j.disc_type, j.active_profile
+                FROM tracks t
+                JOIN jobs j ON t.job_id = j.id
+                WHERE t.status IN ('identified', 'staged')
+                ORDER BY t.created_at DESC, t.track_index ASC
+            """
+            cursor = await db.execute(query)
+        rows = await cursor.fetchall()
+
+    tracks = [dict(r) for r in rows]
+    if not tracks:
+        return {"status": "none_to_export", "exported_count": 0}
+
+    unique_tracks = []
+    seen_keys = set()
+    for t in tracks:
+        show = t.get("canonical_show") or t.get("disc_label") or "Unknown"
+        season = t.get("canonical_season") or 1
+        ep = t.get("canonical_episode")
+        disc_fmt = (t.get("disc_type") or "").upper()
+        if ep is not None:
+            key = f"{disc_fmt}_{show}_s{season}_e{ep}"
+        else:
+            key = f"{disc_fmt}_{t.get('disc_label')}_{t.get('track_index')}_{t.get('raw_filename')}"
+        if key not in seen_keys:
+            seen_keys.add(key)
+            unique_tracks.append(t)
+    tracks = unique_tracks
+
+    total = len(tracks)
+    await api.emit_log(f"Starting bulk export for {total} staged tracks...", "info")
+    exported_count = 0
+    exported_track_ids = []
+    errors = []
+    disc_target = req.disc_label if (req and req.disc_label) else None
+    job_id_target = req.job_id if (req and req.job_id) else None
+
+    await api.broadcast_ws("bulk_export_progress", {
+        "current": 0,
+        "total": total,
+        "percentage": 0.0,
+        "current_file": "Starting export...",
+        "is_complete": False,
+        "disc_label": disc_target,
+        "job_id": job_id_target,
+    })
+
+    for track in tracks:
+        track_id = track["id"]
+        media_type = (track.get("media_type") or "tv").lower()
+        year = track.get("year")
+        show = track.get("canonical_show") or "Unknown Title"
+        season = track.get("canonical_season") or 1
+        episode = track.get("canonical_episode")
+        title = track.get("canonical_title") or (
+            f"Episode {episode}" if episode else ("Movie" if media_type == "movie" else "Special Feature")
+        )
+        second_episode = track.get("second_episode")
+        second_title = track.get("second_title")
+
+        src_file = Path(track.get("transcode_path") or track["raw_path"])
+        if not src_file.exists():
+            errors.append(f"Track {track_id} ('{title}'): source file missing ({src_file.name})")
+            continue
+
+        try:
+            dest = api.file_organizer.build_destination_path(
+                show_title=show,
+                season=season,
+                episode=episode,
+                episode_title=title,
+                year=year,
+                second_episode=second_episode,
+                second_title=second_title,
+                media_type=media_type,
+                disc_type=track.get("disc_type") or track.get("active_profile"),
+            )
+            await api.broadcast_ws("bulk_export_progress", {
+                "current": exported_count,
+                "total": total,
+                "percentage": round((exported_count / total) * 100, 1),
+                "current_file": dest.name,
+                "is_complete": False,
+                "disc_label": disc_target,
+                "job_id": job_id_target,
+            })
+
+            exported = await asyncio.to_thread(api.file_organizer.move_to_library, src_file, dest)
+            await api.job_store.update_track(track_id, export_path=str(exported), status="exported")
+            exported_count += 1
+            exported_track_ids.append(track_id)
+            await api.emit_log(f"Exported: {dest.name}", "ai")
+
+            await api.broadcast_ws("bulk_export_progress", {
+                "current": exported_count,
+                "total": total,
+                "percentage": round((exported_count / total) * 100, 1),
+                "current_file": dest.name,
+                "is_complete": exported_count == total,
+                "disc_label": disc_target,
+                "job_id": job_id_target,
+                "exported_track_id": track_id,
+            })
+        except Exception as e:
+            errors.append(f"Track {track_id}: {e}")
+
+    if exported_track_ids:
+        await cleanup_superseded_staged_tracks(exported_track_ids)
+
+    if api.settings.plex_refresh_on_export and exported_count > 0:
+        await api.file_organizer.trigger_plex_refresh()
+
+    await api.broadcast_ws("bulk_export_progress", {
+        "current": total,
+        "total": total,
+        "percentage": 100.0,
+        "current_file": "Export complete",
+        "is_complete": True,
+        "disc_label": disc_target,
+        "job_id": job_id_target,
+    })
+
+    if errors:
+        await api.emit_log(
+            f"Bulk export skipped {len(errors)} track(s) due to missing staging files: {'; '.join(errors[:3])}",
+            "warning",
+        )
+    await api.emit_log(f"Bulk export finished: {exported_count} tracks exported to Plex.", "ai")
+    staged = await api.job_store.get_staged_tracks()
+    await api.broadcast_ws("staging_update", [TrackResponse(**t).model_dump() for t in staged])
+
+    return {"status": "completed", "exported_count": exported_count, "errors": errors}
+
+
+@router.post("/api/staging/bulk_assign")
+async def bulk_assign_staging_tracks(req: BulkAssignRequest):
+    """
+    Sequentially assigns episode numbers to tracks on a disc or list of track IDs, or marks tracks as a Movie.
+    """
+    api = _api()
+    async with api.job_store.get_connection() as db:
+        if req.track_ids:
+            placeholders = ",".join("?" * len(req.track_ids))
+            query = f"""
+                SELECT t.*, j.disc_label, j.disc_type
+                FROM tracks t
+                JOIN jobs j ON t.job_id = j.id
+                WHERE t.id IN ({placeholders})
+                ORDER BY t.track_index ASC
+            """
+            cursor = await db.execute(query, tuple(req.track_ids))
+        elif req.job_id:
+            query = """
+                SELECT t.*, j.disc_label, j.disc_type
+                FROM tracks t
+                JOIN jobs j ON t.job_id = j.id
+                WHERE j.id = ? AND t.status IN ('identified', 'staged')
+                ORDER BY t.track_index ASC
+            """
+            cursor = await db.execute(query, (req.job_id,))
+        elif req.disc_label:
+            query = """
+                SELECT t.*, j.disc_label, j.disc_type
+                FROM tracks t
+                JOIN jobs j ON t.job_id = j.id
+                WHERE j.disc_label = ? AND t.status IN ('identified', 'staged')
+                ORDER BY t.track_index ASC
+            """
+            cursor = await db.execute(query, (req.disc_label,))
+        else:
+            raise HTTPException(status_code=400, detail="Must provide disc_label, job_id, or track_ids")
+        rows = await cursor.fetchall()
+
+    tracks = [dict(r) for r in rows]
+    if not tracks:
+        raise HTTPException(status_code=404, detail="No matching tracks found to assign")
+
+    first_disc_label = tracks[0].get("disc_label") or ""
+    clean_show, clean_season, _ = api.metadata_fetcher.clean_disc_title(first_disc_label)
+    show = req.show_title or tracks[0].get("canonical_show") or clean_show
+
+    if req.media_type == "movie":
+        movie_title = show
+        movie_year = req.year or tracks[0].get("year")
+        max_dur = max(t["duration_seconds"] for t in tracks)
+        updated_count = 0
+        for t in tracks:
+            dur = t["duration_seconds"]
+            tid = t["id"]
+            if dur == max_dur and dur >= 2400:
+                await api.job_store.update_track(
+                    tid,
+                    canonical_show=movie_title,
+                    canonical_season=1,
+                    canonical_episode=None,
+                    canonical_title=movie_title,
+                    second_episode=None,
+                    second_title=None,
+                    media_type="movie",
+                    year=movie_year,
+                    confidence=1.0,
+                    status="staged",
+                    reasoning=f"Manual Movie Assignment: Feature Film ({dur//60}m)",
+                )
+            else:
+                status_val = "ignored" if api.settings.exclude_extras else "staged"
+                await api.job_store.update_track(
+                    tid,
+                    canonical_show=movie_title,
+                    canonical_season=1,
+                    canonical_episode=None,
+                    canonical_title=f"Special Feature {t['track_index']+1}",
+                    second_episode=None,
+                    second_title=None,
+                    media_type="movie",
+                    year=movie_year,
+                    confidence=1.0,
+                    status=status_val,
+                    reasoning=f"Manual Movie Assignment: Bonus Extra ({dur//60}m)",
+                )
+            updated_count += 1
+
+        year_str = f" ({movie_year})" if movie_year else ""
+        await api.emit_log(f"Marked {updated_count} tracks for '{movie_title}{year_str}' as Movie.", "ai")
+        staged = await api.job_store.get_staged_tracks()
+        await api.broadcast_ws("staging_update", [TrackResponse(**t).model_dump() for t in staged])
+        return {"status": "assigned", "updated_count": updated_count}
+
+    season = req.season if req.season is not None else (tracks[0].get("canonical_season") or clean_season or 1)
+
+    canonical_eps = await api.metadata_fetcher.get_canonical_episodes(show, season)
+    ep_dict = {e["episode"]: e["title"] for e in canonical_eps}
+
+    curr_ep = req.start_episode
+    full_durations = [t["duration_seconds"] for t in tracks if t["duration_seconds"] >= 1200]
+    if full_durations:
+        typical_dur = sorted(full_durations)[len(full_durations) // 2]
+    else:
+        sub_durations = [t["duration_seconds"] for t in tracks if t["duration_seconds"] >= 600]
+        typical_dur = sorted(sub_durations)[len(sub_durations) // 2] if sub_durations else 2700
+
+    max_season_ep = max((e.get("episode") or 0) for e in canonical_eps) if canonical_eps else len(canonical_eps)
+    if max_season_ep == 0:
+        max_season_ep = len(canonical_eps) or 999
+
+    updated_count = 0
+    for t in tracks:
+        dur = t["duration_seconds"]
+        tid = t["id"]
+
+        is_extra_dur = (
+            dur < 720
+            or (typical_dur >= 1200 and dur < typical_dur * 0.35)
+            or (typical_dur >= 2000 and dur < 1800)
+            or (curr_ep > max_season_ep)
+        )
+
+        if is_extra_dur:
+            status_val = "ignored" if api.settings.exclude_extras else "staged"
+            await api.job_store.update_track(
+                tid,
+                canonical_show=show,
+                canonical_season=season,
+                canonical_episode=None,
+                canonical_title=f"Special Feature {t['track_index']+1}",
+                second_episode=None,
+                second_title=None,
+                media_type="tv",
+                confidence=1.0,
+                status=status_val,
+                reasoning=f"Manual bulk assignment: Bonus track ({dur//60}m)",
+            )
+            updated_count += 1
+            continue
+
+        if dur >= typical_dur * 1.6 and dur >= 2400 and curr_ep < max_season_ep:
+            t1 = ep_dict.get(curr_ep, f"Episode {curr_ep}")
+            t2 = ep_dict.get(curr_ep + 1, f"Episode {curr_ep + 1}")
+            await api.job_store.update_track(
+                tid,
+                canonical_show=show,
+                canonical_season=season,
+                canonical_episode=curr_ep,
+                canonical_title=t1,
+                second_episode=curr_ep + 1,
+                second_title=t2,
+                media_type="tv",
+                confidence=1.0,
+                status="staged",
+                reasoning=f"Manual bulk assignment: Double-length S{season:02d}E{curr_ep:02d}-E{curr_ep+1:02d} ({dur//60}m)",
+            )
+            curr_ep += 2
+            updated_count += 1
+            continue
+
+        ep_title = ep_dict.get(curr_ep, f"Episode {curr_ep}")
+        await api.job_store.update_track(
+            tid,
+            canonical_show=show,
+            canonical_season=season,
+            canonical_episode=curr_ep,
+            canonical_title=ep_title,
+            second_episode=None,
+            second_title=None,
+            media_type="tv",
+            confidence=1.0,
+            status="staged",
+            reasoning=f"Manual bulk assignment: S{season:02d}E{curr_ep:02d} ({dur//60}m)",
+        )
+        curr_ep += 1
+        updated_count += 1
+
+    await api.emit_log(f"Bulk assigned {updated_count} tracks for '{show}' S{season} starting at Ep {req.start_episode}.", "ai")
+    staged = await api.job_store.get_staged_tracks()
+    await api.broadcast_ws("staging_update", [TrackResponse(**t).model_dump() for t in staged])
+    return {"status": "assigned", "updated_count": updated_count}
+
+
+@router.get("/api/staging/reidentify/progress")
+async def get_reidentify_progress():
+    return _api().active_reidentify_progress
+
+
+@router.post("/api/staging/reidentify")
+async def reidentify_staged(req: Optional[ReidentifyRequest] = None):
+    api = _api()
+    track_id = req.track_id if req and req.track_id else None
+    disc_label = req.disc_label if req and req.disc_label else None
+    job_id = req.job_id if req and req.job_id else None
+    use_ai = req.use_ai if req and req.use_ai else False
+
+    if track_id:
+        return await api.reidentify_single_track(track_id, use_ai=use_ai)
+    elif job_id or disc_label:
+        return await api.reidentify_disc_tracks(disc_label=disc_label, job_id=job_id, use_ai=use_ai)
+    else:
+        return await api.reidentify_all_staged_tracks(use_ai=use_ai)

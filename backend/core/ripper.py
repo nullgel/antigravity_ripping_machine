@@ -1,0 +1,656 @@
+import asyncio
+import logging
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import AsyncGenerator, Callable, Optional
+
+logger = logging.getLogger("agrm.ripper")
+
+
+class PartialExtractionError(RuntimeError):
+    """Raised when MakeMKV hits non-CSS extraction failures or incomplete title counts."""
+
+    def __init__(
+        self,
+        message: str,
+        saved_files: Optional[list[Path]] = None,
+        failed_count: int = 0,
+        total_titles: int = 0,
+        makemkv_titles: Optional[dict[int, int]] = None,
+        is_read_error: bool = False,
+    ):
+        super().__init__(message)
+        self.saved_files = list(saved_files or [])
+        self.failed_count = failed_count
+        self.total_titles = total_titles
+        self.makemkv_titles = dict(makemkv_titles or {})
+        self.is_read_error = is_read_error
+
+
+class MakeMKVRipper:
+    """Manages MakeMKV robotic-mode disc ripping with isolated per-drive process tracking."""
+
+    def __init__(self, makemkvcon_bin: str = "makemkvcon"):
+        self.makemkvcon_bin = makemkvcon_bin
+        self._active_processes: dict[str, asyncio.subprocess.Process] = {}
+        self._launch_lock = asyncio.Lock()
+
+    def _resolve_binary(self) -> str:
+        candidates = [
+            self.makemkvcon_bin,
+            "/snap/bin/makemkvcon",
+            "/usr/bin/makemkvcon",
+            shutil.which("makemkvcon") or ""
+        ]
+        for c in candidates:
+            if c and os.path.exists(c) and os.access(c, os.X_OK):
+                return c
+        return self.makemkvcon_bin
+
+    @staticmethod
+    def _get_dmesg_lines() -> list[str]:
+        try:
+            res = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=3)
+            return res.stdout.splitlines()
+        except Exception:
+            return []
+
+    def check_scrambled_errors(self, device: str, since_line_count: int = 0) -> bool:
+        """Checks kernel logs for SCSI sense errors indicating CSS scrambled sector read rejections."""
+        dev_name = Path(device).name
+        lines = self._get_dmesg_lines()
+        new_lines = lines[since_line_count:] if 0 <= since_line_count < len(lines) else []
+        for line in new_lines:
+            if f"[{dev_name}]" in line or f"{dev_name}:" in line or f"dev {dev_name}" in line:
+                if "scrambled sector" in line.lower() or "read of scrambled sector" in line.lower():
+                    return True
+        return False
+
+    async def get_disc_info(self, device: str = "/dev/sr0") -> dict:
+        """Runs makemkvcon info to inspect titles, track lengths, and chapter markers."""
+        binary = self._resolve_binary()
+        cmd = [binary, "-r", "info", f"dev:{device}", "--minlength=120"]
+        logger.info("Executing: %s", " ".join(cmd))
+
+        async with self._launch_lock:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            await asyncio.sleep(0.5)
+
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45.0)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            stdout = b""
+            if self.check_scrambled_errors(device):
+                logger.warning("MakeMKV info timed out due to scrambled sector errors on %s", device)
+
+        titles = []
+        current_title = {}
+        disc_title = "Unknown Disc"
+
+        for line in stdout.decode("utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            # CINFO:2,0,"Disc Name"
+            if line.startswith("CINFO:2,0,"):
+                disc_title = line.split(",", 2)[2].strip('"')
+            # TINFO:title_idx,code,param,value
+            elif line.startswith("TINFO:"):
+                parts = line[6:].split(",", 3)
+                if len(parts) >= 4:
+                    t_idx = int(parts[0])
+                    code = int(parts[1])
+                    val = parts[3].strip('"')
+
+                    if len(titles) <= t_idx:
+                        titles.extend([{}] * (t_idx - len(titles) + 1))
+
+                    if code == 2:  # Title name
+                        titles[t_idx]["name"] = val
+                    elif code == 9:  # Duration (HH:MM:SS)
+                        titles[t_idx]["duration"] = val
+                    elif code == 10:  # File size
+                        titles[t_idx]["size"] = val
+                    elif code == 8:  # Chapter count
+                        titles[t_idx]["chapters"] = val
+                    elif code == 27:  # Output filename
+                        titles[t_idx]["filename"] = val
+
+        valid_titles = [t for t in titles if t.get("duration")]
+        return {
+            "disc_title": disc_title,
+            "device": device,
+            "title_count": len(valid_titles),
+            "titles": valid_titles
+        }
+
+    async def rip_disc(
+        self,
+        device: str,
+        output_dir: Path,
+        min_length_seconds: int = 120,
+        progress_callback: Optional[Callable[..., None]] = None,
+        disc_type: Optional[str] = None,
+        on_disc_title: Optional[Callable[[str], None]] = None
+    ) -> list[Path]:
+        """
+        Rips all valid titles from optical disc to output_dir with an isolated process per drive.
+        Emits progress (0.0 to 100.0), operation strings, ETA, and live optical read speed via progress_callback.
+        Monitors for hardware CSS authentication errors and process hangs.
+        """
+        output_dir.mkdir(parents=True, exist_ok=True)
+        binary = self._resolve_binary()
+        cmd = [
+            binary,
+            "-r",
+            "--progress=-stdout",
+            f"--minlength={min_length_seconds}",
+            "mkv",
+            f"dev:{device}",
+            "all",
+            str(output_dir)
+        ]
+        logger.info("Starting MakeMKV rip on %s: %s", device, " ".join(cmd))
+
+        dmesg_baseline = len(self._get_dmesg_lines())
+
+        # Stagger concurrent starts by 8.0s so drives don't contend for initial SCSI probe
+        async with self._launch_lock:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT
+            )
+            self._active_processes[device] = proc
+            await asyncio.sleep(8.0)
+
+        ripped_files = []
+        current_title_progress = 0.0
+        total_progress = 0.0
+        max_reported_progress = 0.0
+        is_saving_titles = False
+        current_op = "Opening disc"
+        error_messages = []
+        has_scrambled_error = False
+        has_read_error = False
+        failed_title_count = 0
+        total_qualifying_titles = 0
+        makemkv_titles: dict[int, int] = {}
+        rip_start_time: Optional[float] = None
+        samples: list[tuple[float, float]] = []
+        last_eta: Optional[int] = None
+        last_file_bytes = 0
+        last_rchar = 0
+        last_growth_time = time.monotonic()
+        last_progress_tick = time.monotonic()
+        title_discovered = False
+        last_title_check = 0.0
+
+        # Optical read speed tracking state
+        speed_byte_samples: list[tuple[float, int]] = []
+        last_speed_check_time = 0.0
+        current_read_speed_mb: Optional[float] = None
+        current_read_speed_mult: Optional[float] = None
+        base_1x_mb = 4.5 if (disc_type and "BD" in disc_type.upper()) else 1.385
+
+        def _get_read_bytes() -> int:
+            if proc.pid:
+                try:
+                    io_path = Path(f"/proc/{proc.pid}/io")
+                    if io_path.exists():
+                        with open(io_path) as io_f:
+                            for l in io_f:
+                                if l.startswith("rchar:"):
+                                    return int(l.split()[1])
+                except Exception:
+                    pass
+            # Fallback to output directory written file bytes
+            try:
+                return sum(f.stat().st_size for f in output_dir.glob("*.mkv") if f.is_file() and not f.name.startswith("."))
+            except Exception:
+                return 0
+
+        def _notify_progress(pct: float, op: str, eta: Optional[int]):
+            if progress_callback:
+                try:
+                    progress_callback(pct, op, eta, current_read_speed_mb, current_read_speed_mult)
+                except TypeError:
+                    progress_callback(pct, op, eta)
+
+        # Notify initial opening state so UI immediately reflects active work
+        _notify_progress(0.0, "Opening disc & reading TOC...", None)
+
+        DISC_OPEN_TIMEOUT = 360.0  # Max seconds without output while opening disc / analyzing DVD VM
+        ACTIVE_RIP_TIMEOUT = 360.0 # Max seconds without output while actively writing MKVs
+
+        try:
+            assert proc.stdout is not None
+            while True:
+                # Dynamic timeout based on phase
+                timeout = DISC_OPEN_TIMEOUT if total_progress == 0.0 and not ripped_files else ACTIVE_RIP_TIMEOUT
+                try:
+                    line_bytes = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    if proc.returncode is None:
+                        curr_file_bytes = sum(f.stat().st_size for f in output_dir.glob("*.mkv") if f.is_file() and not f.name.startswith("."))
+                        now_mono = time.monotonic()
+
+                        # Check if process is actively reading sectors from the optical drive
+                        curr_rchar = 0
+                        try:
+                            io_path = Path(f"/proc/{proc.pid}/io")
+                            if io_path.exists():
+                                with open(io_path) as io_f:
+                                    for l in io_f:
+                                        if l.startswith("rchar:"):
+                                            curr_rchar = int(l.split()[1])
+                                            break
+                        except Exception:
+                            pass
+
+                        if curr_rchar > last_rchar:
+                            last_rchar = curr_rchar
+                            last_growth_time = now_mono
+                            mb_read = curr_rchar // (1024 * 1024)
+                            logger.info("MakeMKV stdout quiet on %s but actively reading disc sectors (%d MB read). Continuing rip...",
+                                        device, mb_read)
+                            _notify_progress(0.0, f"Scanning disc structure ({mb_read} MB read)...", None)
+                            continue
+                        elif curr_file_bytes > last_file_bytes:
+                            last_file_bytes = curr_file_bytes
+                            last_growth_time = now_mono
+                            logger.info("MakeMKV stdout quiet on %s but files actively growing (%d MB written). Continuing rip...",
+                                        device, curr_file_bytes // (1024 * 1024))
+                            continue
+                        elif (curr_file_bytes > 0 or curr_rchar > 0) and (now_mono - last_growth_time) < 180.0:
+                            # Files exist or sectors read recently
+                            continue
+
+                        is_scrambled = has_scrambled_error or self.check_scrambled_errors(device, dmesg_baseline)
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        if is_scrambled:
+                            logger.error("MakeMKV hung due to hardware CSS scrambled sector rejection on %s. Terminating process.", device)
+                            raise RuntimeError(
+                                f"Hardware CSS Error on {device}: The drive hardware rejected reading encrypted DVD sectors "
+                                "('Read of scrambled sector without authentication'). This drive enforces RPC-2 region restrictions "
+                                "and cannot authenticate CSS for this disc. Please use a LibreDrive-enabled optical drive (e.g. /dev/sr7)."
+                            )
+                        else:
+                            logger.warning("MakeMKV stalled on %s (no output for %ds with progress=%.1f%%). Terminating process.", device, int(timeout), total_progress)
+                            raise RuntimeError(
+                                f"MakeMKV stalled on {device}: No response received for {int(timeout)}s during '{current_op}'. "
+                                "The disc may be unreadable or copy-protected."
+                            )
+                    break
+
+                if not line_bytes:
+                    break
+                line = line_bytes.decode("utf-8", errors="ignore").strip()
+
+                if line.startswith("MSG:"):
+                    parts = line[4:].split(",", 3)
+                    if len(parts) >= 4:
+                        msg_text = parts[3].split('","')[0].strip('"')
+                        error_messages.append(msg_text)
+                        msg_upper = msg_text.upper()
+                        if "SCRAMBLED SECTOR" in msg_upper:
+                            has_scrambled_error = True
+                        if "READ ERROR" in msg_upper or "FAILED TO SAVE TITLE" in msg_upper:
+                            has_read_error = True
+                        if "FAILED TO SAVE TITLE" in msg_upper:
+                            failed_title_count += 1
+                        m_fail = re.search(r'(\d+)\s+titles?\s+failed', msg_text, re.IGNORECASE)
+                        if m_fail:
+                            failed_title_count = max(failed_title_count, int(m_fail.group(1)))
+
+                if line.startswith("TINFO:"):
+                    m_dur = re.match(r'^TINFO:(\d+),9,0,"(\d+):(\d+)(?::(\d+))?"', line)
+                    if m_dur:
+                        try:
+                            t_idx = int(m_dur.group(1))
+                            if m_dur.group(4) is not None:
+                                dur_s = int(m_dur.group(2)) * 3600 + int(m_dur.group(3)) * 60 + int(m_dur.group(4))
+                            else:
+                                dur_s = int(m_dur.group(2)) * 60 + int(m_dur.group(3))
+                            makemkv_titles[t_idx] = dur_s
+                        except Exception:
+                            pass
+
+                if line.startswith("CINFO:2,0,"):
+                    parts = line.split(",", 2)
+                    if len(parts) >= 3:
+                        dt = parts[2].strip('"').strip()
+                        if dt and on_disc_title:
+                            try:
+                                on_disc_title(dt)
+                            except Exception as te:
+                                logger.debug("[%s] on_disc_title callback error: %s", device, te)
+
+                if line.startswith("TCOUNT:"):
+                    try:
+                        total_qualifying_titles = int(line[7:].strip())
+                    except Exception:
+                        pass
+
+                # Parse PRGC:code,id,name
+                if line.startswith("PRGC:"):
+                    parts = line[5:].split(",", 2)
+                    if len(parts) >= 3:
+                        current_op = parts[2].strip('"')
+                        op_lower = current_op.lower()
+                        if ("saving" in op_lower or "copy" in op_lower or "mkv" in op_lower) and not is_saving_titles:
+                            is_saving_titles = True
+                            rip_start_time = None
+                            samples.clear()
+                            speed_byte_samples.clear()
+                            last_speed_check_time = 0.0
+                            current_read_speed_mb = None
+                            current_read_speed_mult = None
+                            last_eta = None
+                            total_progress = 0.0
+                            max_reported_progress = 0.0
+                        _notify_progress(total_progress, current_op, last_eta)
+
+                # Parse PRGV:cur,total,max
+                elif line.startswith("PRGV:"):
+                    parts = line[5:].split(",")
+                    if len(parts) >= 3:
+                        try:
+                            cur = float(parts[0])
+                            total = float(parts[1])
+                            max_val = float(parts[2])
+                            if max_val > 0:
+                                now = time.monotonic()
+                                if not is_saving_titles:
+                                    # Disc open / TOC scan phase: do NOT report as rip progress
+                                    total_progress = 0.0
+                                    last_eta = None
+                                    _notify_progress(0.0, current_op, None)
+                                else:
+                                    current_title_progress = (cur / max_val) * 100.0
+                                    raw_pct = (total / max_val) * 100.0
+                                    # Strictly monotonic and capped below 100% while process is still executing
+                                    total_progress = max(max_reported_progress, min(99.0, raw_pct))
+                                    max_reported_progress = total_progress
+
+                                    # Update optical read speed telemetry
+                                    if now - last_speed_check_time >= 0.5:
+                                        last_speed_check_time = now
+                                        curr_bytes = _get_read_bytes()
+                                        if curr_bytes > 0:
+                                            prev_sample = speed_byte_samples[-1] if speed_byte_samples else None
+                                            speed_byte_samples.append((now, curr_bytes))
+                                            # Keep samples within last 8.0 seconds, always preserving at least the prior sample
+                                            speed_byte_samples = [(t, b) for t, b in speed_byte_samples if now - t <= 8.0]
+                                            if len(speed_byte_samples) < 2 and prev_sample and (now - prev_sample[0] <= 60.0):
+                                                speed_byte_samples.insert(0, prev_sample)
+                                            if len(speed_byte_samples) >= 2:
+                                                dt_speed = speed_byte_samples[-1][0] - speed_byte_samples[0][0]
+                                                db_speed = speed_byte_samples[-1][1] - speed_byte_samples[0][1]
+                                                if dt_speed >= 0.5 and db_speed >= 0:
+                                                    instant_mb = (db_speed / dt_speed) / (1024 * 1024)
+                                                    if instant_mb >= 0.2:
+                                                        if current_read_speed_mb is None:
+                                                            current_read_speed_mb = instant_mb
+                                                        else:
+                                                            current_read_speed_mb = (0.65 * instant_mb) + (0.35 * current_read_speed_mb)
+                                                        current_read_speed_mult = current_read_speed_mb / base_1x_mb
+
+                                    if rip_start_time is None and total_progress >= 0.1:
+                                        rip_start_time = now
+
+                                    eta_seconds = last_eta
+                                    if rip_start_time and (now - rip_start_time) >= 15.0 and total_progress >= 1.0:
+                                        samples.append((now, total_progress))
+                                        # Keep samples within last 60 seconds to span inter-title gaps
+                                        samples = [(t, p) for t, p in samples if now - t <= 60.0]
+
+                                        elapsed_total = now - rip_start_time
+                                        rate_total = total_progress / elapsed_total if elapsed_total > 0 else 0.0
+
+                                        dt = now - samples[0][0]
+                                        dp = total_progress - samples[0][1]
+
+                                        if dt >= 10.0 and dp >= 0.1:
+                                            rate_window = dp / dt
+                                            effective_rate = (rate_window * 0.75) + (rate_total * 0.25)
+                                            if effective_rate > 0.005:
+                                                rem_pct = max(0.0, 100.0 - total_progress)
+                                                raw_eta = int(rem_pct / effective_rate)
+                                                if last_eta is not None:
+                                                    if raw_eta < last_eta:
+                                                        # Responsive downward adjustment when drive speeds up / recovers from stall
+                                                        target_eta = int(0.50 * raw_eta + 0.50 * last_eta)
+                                                        max_step_down = max(30, int(0.35 * last_eta))
+                                                        eta_seconds = max(raw_eta, max(last_eta - max_step_down, target_eta))
+                                                    else:
+                                                        # Heavily damped upward adjustment to filter out momentary inter-title pauses
+                                                        target_eta = int(0.15 * raw_eta + 0.85 * last_eta)
+                                                        max_step_up = max(10, int(0.10 * last_eta))
+                                                        eta_seconds = min(last_eta + max_step_up, target_eta)
+                                                else:
+                                                    eta_seconds = raw_eta
+                                                last_eta = min(5400, max(0, eta_seconds))
+                                        elif last_eta is not None and last_eta > 0:
+                                            # Inter-title transition or optical track pause: smoothly count down
+                                            time_since_tick = now - last_progress_tick
+                                            if time_since_tick >= 1.0:
+                                                last_eta = max(1, last_eta - int(time_since_tick))
+                                                eta_seconds = last_eta
+
+                                    last_progress_tick = now
+
+                                    # Early disc title detection from output directory files
+                                    if on_disc_title and not title_discovered and (now - last_title_check) >= 2.0:
+                                        last_title_check = now
+                                        for f in output_dir.glob("*.mkv"):
+                                            stem = re.sub(r'_t\d+$', '', f.stem).strip()
+                                            clean = re.sub(r'(\(.*?\))[\s\-_]+[A-Za-z]\d*$', r'\1', stem).strip()
+                                            clean_no_noise = re.sub(r'[-_][A-Za-z]\d*$', '', clean).strip()
+                                            if clean_no_noise:
+                                                title_discovered = True
+                                                try:
+                                                    on_disc_title(clean_no_noise)
+                                                except Exception as te:
+                                                    logger.debug("[%s] on_disc_title callback error: %s", device, te)
+                                                break
+
+                                    _notify_progress(total_progress, current_op, last_eta)
+                        except Exception:
+                            pass
+
+                # Detect saved files
+                elif "was saved as" in line or "Saving to" in line or "saving to" in line.lower():
+                    if not is_saving_titles:
+                        is_saving_titles = True
+                        rip_start_time = None
+                        samples.clear()
+                        speed_byte_samples.clear()
+                        last_speed_check_time = 0.0
+                        current_read_speed_mb = None
+                        current_read_speed_mult = None
+                        last_eta = None
+                        total_progress = 0.0
+                        max_reported_progress = 0.0
+                    m = re.search(r'saved as file (.*?\.mkv)', line, re.IGNORECASE)
+                    if not m:
+                        m = re.search(r'Saving to (.*?\.mkv)', line, re.IGNORECASE)
+                    if m:
+                        fpath = output_dir / Path(m.group(1)).name
+                        if fpath not in ripped_files:
+                            ripped_files.append(fpath)
+                            if on_disc_title:
+                                stem_prefix = re.sub(r'_t\d+$', '', fpath.stem).strip()
+                                clean_prefix = re.sub(r'[-_][A-Za-z]\d*$', '', stem_prefix).strip()
+                                if clean_prefix:
+                                    try:
+                                        on_disc_title(clean_prefix)
+                                    except Exception as te:
+                                        logger.debug("[%s] on_disc_title callback error: %s", device, te)
+
+            await proc.wait()
+            rc = proc.returncode
+        finally:
+            self._active_processes.pop(device, None)
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+        def track_sort_key(p: Path) -> int:
+            m = re.search(r'_t(\d+)', p.stem)
+            if m:
+                return int(m.group(1))
+            m = re.search(r'title_(\d+)', p.stem)
+            if m:
+                return int(m.group(1))
+            m = re.search(r'(\d+)', p.stem)
+            return int(m.group(1)) if m else 999
+
+        actual_files = sorted([f for f in output_dir.glob("*.mkv") if not f.name.startswith(".")], key=track_sort_key)
+        logger.info("MakeMKV completed on %s (returncode=%d). Found %d files in %s",
+                    device, rc, len(actual_files), output_dir)
+        # Check for failures or incomplete extractions
+        has_missing = (total_qualifying_titles > 0 and len(actual_files) < total_qualifying_titles)
+        has_failures = (failed_title_count > 0)
+        is_empty = (len(actual_files) == 0)
+
+        if has_failures or has_missing or is_empty or (rc != 0 and not actual_files):
+            is_scrambled = has_scrambled_error or self.check_scrambled_errors(device, dmesg_baseline)
+            if is_scrambled:
+                raise RuntimeError(
+                    f"Hardware CSS Error on {device}: Drive hardware rejected reading encrypted DVD sectors "
+                    f"('Read of scrambled sector without authentication'). Extracted {len(actual_files)} file(s) before "
+                    "read failure. This drive enforces RPC-2 region restrictions and could not authenticate CSS keys. "
+                    "The tray will remain closed; please try another drive bay (e.g. /dev/sr0 or /dev/sr1)."
+                )
+
+            if has_failures:
+                err_summary = "; ".join(error_messages[-3:]) if error_messages else "One or more titles failed during extraction"
+                raise PartialExtractionError(
+                    f"MakeMKV extraction failure on {device}: {failed_title_count} title(s) failed to save. "
+                    f"Extracted {len(actual_files)} file(s). Error: {err_summary}",
+                    saved_files=actual_files,
+                    failed_count=failed_title_count,
+                    total_titles=total_qualifying_titles,
+                    makemkv_titles=makemkv_titles,
+                    is_read_error=has_read_error or True,
+                )
+
+            if has_missing:
+                missing_count = total_qualifying_titles - len(actual_files)
+                err_summary = "; ".join(error_messages[-3:]) if error_messages else "Incomplete disc extraction"
+                raise PartialExtractionError(
+                    f"Incomplete extraction on {device}: MakeMKV detected {total_qualifying_titles} title(s) but only "
+                    f"extracted {len(actual_files)} ({missing_count} missing). Error: {err_summary}",
+                    saved_files=actual_files,
+                    failed_count=max(0, missing_count),
+                    total_titles=total_qualifying_titles,
+                    makemkv_titles=makemkv_titles,
+                    is_read_error=has_read_error,
+                )
+
+            if rc != 0 and not actual_files:
+                err_summary = "; ".join(error_messages[-3:]) if error_messages else f"MakeMKV exited with return code {rc}"
+                raise PartialExtractionError(
+                    f"MakeMKV failed on {device}: {err_summary}",
+                    saved_files=actual_files,
+                    failed_count=failed_title_count,
+                    total_titles=total_qualifying_titles,
+                    makemkv_titles=makemkv_titles,
+                    is_read_error=has_read_error,
+                )
+
+            if is_empty:
+                raise PartialExtractionError(
+                    f"Extraction completed on {device} without generating any video tracks.",
+                    saved_files=[],
+                    failed_count=failed_title_count,
+                    total_titles=total_qualifying_titles,
+                    makemkv_titles=makemkv_titles,
+                    is_read_error=has_read_error,
+                )
+
+        return actual_files
+
+    async def cancel(self, device: Optional[str] = None) -> None:
+        if device and device in self._active_processes:
+            proc = self._active_processes.pop(device, None)
+            if proc:
+                logger.warning("Canceling MakeMKV process for %s...", device)
+                try:
+                    proc.terminate()
+                    await asyncio.sleep(0.5)
+                    if proc.returncode is None:
+                        proc.kill()
+                except Exception as e:
+                    logger.error("Error terminating MakeMKV for %s: %s", device, e)
+        elif not device:
+            for dev, p in list(self._active_processes.items()):
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+            self._active_processes.clear()
+
+    DEFAULT_BETA_KEY = ""
+
+    def apply_registration_key(self, key: Optional[str] = None, config_dir: Optional[Path] = None) -> bool:
+        """
+        Saves MakeMKV registration key permanently to settings.conf and registers with makemkvcon.
+        """
+        clean_key = (key or "").strip().strip('"').strip("'")
+        if not clean_key:
+            clean_key = self.DEFAULT_BETA_KEY
+        if not clean_key:
+            logger.info("No MakeMKV registration key configured; skipping registration.")
+            return False
+
+        paths_to_update = [
+            Path.home() / ".MakeMKV" / "settings.conf",
+            Path("/root/.MakeMKV" if os.getuid() == 0 else str(Path.home() / ".MakeMKV")) / "settings.conf"
+        ]
+        if config_dir:
+            paths_to_update.append(config_dir / ".MakeMKV" / "settings.conf")
+
+        for conf_path in set(paths_to_update):
+            try:
+                conf_path.parent.mkdir(parents=True, exist_ok=True)
+                existing_lines = []
+                if conf_path.exists():
+                    with open(conf_path, "r", encoding="utf-8", errors="ignore") as f:
+                        existing_lines = [
+                            l for l in f.readlines()
+                            if not l.strip().startswith("app_Key") and not l.strip().startswith("app_PreferredLanguage")
+                        ]
+                existing_lines.append(f'app_Key = "{clean_key}"\n')
+                existing_lines.append('app_PreferredLanguage = "eng"\n')
+                with open(conf_path, "w", encoding="utf-8") as f:
+                    f.writelines(existing_lines)
+                logger.info("Saved MakeMKV registration key and preferred language to %s", conf_path)
+            except Exception as e:
+                logger.warning("Could not write MakeMKV config to %s: %s", conf_path, e)
+
+        binary = self._resolve_binary()
+        try:
+            res = subprocess.run([binary, "reg", clean_key], capture_output=True, text=True, timeout=10)
+            logger.info("Executed makemkvcon reg: returncode=%d output=%s", res.returncode, res.stdout.strip())
+            return res.returncode == 0
+        except Exception as e:
+            logger.error("Failed to execute makemkvcon reg: %s", e)
+            return False
+

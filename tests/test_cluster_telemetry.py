@@ -1,0 +1,218 @@
+import json
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.api.main import app, cluster_telemetry, settings
+from backend.core.cluster_telemetry import (
+    ClusterTelemetryCollector,
+    clean_cpu_model,
+    compute_cpu_percent,
+    parse_proc_stat_line,
+    parse_remote_probe_output,
+)
+from backend.core.transcoder import HandBrakeTranscoder
+
+client = TestClient(app)
+
+
+def test_clean_cpu_model_formats_names():
+    assert clean_cpu_model("Intel(R) Core(TM) i9-12900K CPU @ 3.20GHz") == "Core i9-12900K"
+    assert clean_cpu_model("AMD EPYC 7302P 16-Core Processor") == "AMD EPYC 7302P 16-Core Processor"
+    assert clean_cpu_model("") == "CPU"
+
+
+def test_compute_cpu_percent_from_stat_lines():
+    s1 = parse_proc_stat_line("cpu  1000 0 200 8800 0 0 0 0 0 0")
+    s2 = parse_proc_stat_line("cpu  1200 0 300 9500 0 0 0 0 0 0")
+    # delta total = 200+100+700 = 1000, delta idle = 700 => 30%
+    assert compute_cpu_percent(s1, s2) == 30
+
+
+def test_parse_remote_probe_output_coretemp_and_memory():
+    sample = """
+HOSTNAME=worker-1
+CORES=16
+MODEL=Intel(R) Core(TM) i9-12900K CPU @ 3.20GHz
+LOADAVG=8.41 6.97 3.88
+MEM_MemTotal=7748548
+MEM_MemAvailable=1940332
+STAT1=cpu  1000 0 0 9000 0 0 0 0 0 0
+STAT2=cpu  1400 0 100 9500 0 0 0 0 0 0
+CPU_TEMP=46000
+CPU_TEMP=44000
+CPU_TEMP=45000
+TZ_TEMP=44000
+HB_PROCS=1
+"""
+    parsed = parse_remote_probe_output(sample)
+    assert parsed["hostname"] == "worker-1"
+    assert parsed["cores"] == 16
+    assert parsed["model"] == "Core i9-12900K"
+    assert parsed["load_1m"] == 8.41
+    assert parsed["load_5m"] == 6.97
+    assert parsed["load_15m"] == 3.88
+    assert parsed["temp"] == 46
+    assert parsed["utilization"] == 50
+    assert parsed["memory_total_gb"] == 7.4
+    assert parsed["memory_used_gb"] == 5.5
+    assert parsed["hb_procs"] == 1
+
+
+def test_parse_remote_probe_falls_back_to_tz_temp():
+    sample = """
+HOSTNAME=worker-tz
+CORES=8
+MODEL=Intel(R) Core(TM) i7-8700 CPU @ 3.20GHz
+LOADAVG=0.25 0.14 0.11
+MEM_MemTotal=24611352
+MEM_MemAvailable=2228356
+STAT1=cpu 100 0 0 900 0 0 0 0
+STAT2=cpu 100 0 0 1000 0 0 0 0
+TZ_TEMP=51200
+HB_PROCS=0
+"""
+    parsed = parse_remote_probe_output(sample)
+    assert parsed["temp"] == 51
+    assert parsed["utilization"] == 0
+
+
+@pytest.mark.asyncio
+async def test_cluster_collector_handles_online_offline_and_disabled(tmp_path):
+    status_file = tmp_path / "gpu_status.json"
+    status_file.write_text(json.dumps({
+        "status": "ok",
+        "gpu": "NVIDIA RTX 4000",
+        "temp": 45,
+        "utilization": 0,
+        "encoder_utilization": 0,
+        "memory_used": 91,
+        "memory_total": 4096,
+        "cpu": {
+            "status": "ok",
+            "model": "AMD EPYC 7302P",
+            "cores": 32,
+            "utilization": 12,
+            "temp": 58,
+            "memory_used_gb": 48.0,
+            "memory_total_gb": 165.2,
+        },
+    }))
+
+    collector = ClusterTelemetryCollector(
+        ssh_key_path="/nonexistent/key",
+        status_json_path=str(status_file),
+        cache_ttl_sec=0.0,
+        ssh_timeout_sec=2.0,
+    )
+
+    transcoder = HandBrakeTranscoder(remote_nodes=[], max_cpu_transcodes=2)
+    transcoder._active_node_jobs["192.0.2.22"] = 1
+
+    online_stdout = (
+        "HOSTNAME=worker-22\nCORES=16\n"
+        "MODEL=Intel(R) Core(TM) i9-12900K CPU @ 3.20GHz\n"
+        "LOADAVG=4.20 3.10 2.00\n"
+        "MEM_MemTotal=8388608\nMEM_MemAvailable=4194304\n"
+        "STAT1=cpu 100 0 0 900 0 0 0 0\n"
+        "STAT2=cpu 300 0 0 1100 0 0 0 0\n"
+        "CPU_TEMP=54000\nHB_PROCS=1\n"
+    ).encode("utf-8")
+
+    async def fake_subprocess(*args, **kwargs):
+        target = args[-3]  # user@host
+        proc = MagicMock()
+        if "192.0.2.22" in target:
+            proc.returncode = 0
+            proc.communicate = AsyncMock(return_value=(online_stdout, b""))
+        else:
+            proc.returncode = 255
+            proc.communicate = AsyncMock(return_value=(b"", b"ssh: connect to host timed out"))
+        return proc
+
+    remote_nodes = [
+        {"name": "Worker .22", "host": "192.0.2.22", "user": "worker", "enabled": True, "slots": 1, "encopts": "asm=avx512"},
+        {"name": "Worker .21", "host": "192.0.2.21", "user": "worker", "enabled": True, "slots": 1},
+        {"name": "Worker .20", "host": "192.0.2.20", "user": "worker", "enabled": False, "slots": 1},
+    ]
+
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_subprocess) as sub_mock:
+        res = await collector.get_cluster_status(remote_nodes=remote_nodes, transcoder=transcoder, force_refresh=True)
+
+    # Disabled node must NOT be probed via SSH
+    assert sub_mock.call_count == 2
+    assert len(res["nodes"]) == 4
+
+    ctrl, n22, n21, n20 = res["nodes"]
+    assert ctrl["role"] == "controller"
+    assert ctrl["online"] is True
+    assert ctrl["model"] == "AMD EPYC 7302P"
+    assert ctrl["utilization"] == 12
+    assert ctrl["temp"] == 58
+    assert ctrl["gpu"]["gpu"] == "NVIDIA RTX 4000"
+
+    assert n22["online"] is True
+    assert n22["status"] == "online"
+    assert n22["utilization"] == 50
+    assert n22["temp"] == 54
+    assert n22["active_encodes"] == 1
+    assert n22["encopts"] == "asm=avx512"
+
+    assert n21["online"] is False
+    assert n21["status"] == "offline"
+    assert "timed out" in (n21["error"] or "")
+
+    assert n20["enabled"] is False
+    assert n20["status"] == "disabled"
+    assert n20["online"] is False
+
+
+def test_cluster_telemetry_endpoint():
+    mock_payload = {
+        "updated_at": "2026-11-20T19:00:00+00:00",
+        "nodes": [
+            {
+                "id": "controller",
+                "name": "Primary Controller",
+                "host": "nas-controller",
+                "hostname": "nas-controller",
+                "role": "controller",
+                "enabled": True,
+                "online": True,
+                "status": "online",
+                "model": "AMD EPYC 7302P",
+                "cores": 32,
+                "utilization": 3,
+                "temp": 43,
+                "load_1m": 0.5,
+                "load_5m": 0.4,
+                "load_15m": 0.3,
+                "memory_used_gb": 20.0,
+                "memory_total_gb": 165.2,
+                "slots": 2,
+                "active_encodes": 0,
+                "encopts": None,
+                "gpu": {
+                    "gpu": "NVIDIA RTX 4000",
+                    "utilization": 0,
+                    "encoder_utilization": 0,
+                    "temp": 43,
+                    "memory_used": 91,
+                    "memory_total": 4096,
+                },
+                "error": None,
+            }
+        ],
+    }
+
+    with patch.object(cluster_telemetry, "get_cluster_status", new=AsyncMock(return_value=mock_payload)) as mock_fn:
+        res = client.get("/api/cluster/telemetry?force=true")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["nodes"][0]["id"] == "controller"
+        assert body["nodes"][0]["temp"] == 43
+        mock_fn.assert_awaited_once()
+        _, kwargs = mock_fn.call_args
+        assert kwargs["force_refresh"] is True
+        assert kwargs["remote_nodes"] == settings.remote_transcode_nodes

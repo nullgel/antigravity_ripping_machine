@@ -1,0 +1,1149 @@
+import logging
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from backend.api.schemas import TrackResponse
+from backend.intelligence.matcher_validator import deduplicate_and_validate_disc_tracks
+
+logger = logging.getLogger("agrm.reidentifier")
+
+
+def _api():
+    from backend.api import main as api_main
+    return api_main
+
+
+_INACTIVE_TRACK_STATUSES = ("archived", "split", "superseded", "exported", "rejected")
+_SPLIT_TRACK_ID_RE = re.compile(r"_s\d+e\d+", re.IGNORECASE)
+_SPLIT_FILENAME_RE = re.compile(r"_t\d+_s\d+e\d+(?:e\d+)?\.mkv$", re.IGNORECASE)
+_PLACEHOLDER_TITLE_RE = re.compile(r"^Episode\s+\d+$", re.IGNORECASE)
+
+
+def compute_track_changes(old_data: dict, new_data: dict) -> list[str]:
+    """
+    Returns list of user-facing episode/movie identification fields that changed.
+    Excludes non-assignment metadata (e.g. TV series premiere year being enriched from null).
+    Normalizes string punctuation and whitespace so cosmetic differences don't falsely register.
+    """
+    changed = []
+    fields_to_check = ["show", "season", "episode", "title", "second_episode", "second_title", "status"]
+    for k in fields_to_check:
+        o = old_data.get(k)
+        n = new_data.get(k)
+        if o == n:
+            continue
+        if k in ("title", "second_title", "show"):
+            s_old = re.sub(r'\s+', ' ', str(o or "").strip().replace("’", "'").replace("‘", "'").replace('“', '"').replace('”', '"'))
+            s_new = re.sub(r'\s+', ' ', str(n or "").strip().replace("’", "'").replace("‘", "'").replace('“', '"').replace('”', '"'))
+            if s_old.lower() != s_new.lower():
+                changed.append(k)
+        else:
+            changed.append(k)
+
+    # Media type change (TV episode <-> Standalone Movie)
+    m_old = (old_data.get("media_type") or "tv").lower()
+    m_new = (new_data.get("media_type") or "tv").lower()
+    if m_old != m_new:
+        changed.append("media_type")
+
+    # Movie release year change (only when both are movies and both specify a release year)
+    if m_old == "movie" and m_new == "movie":
+        y_old = old_data.get("year")
+        y_new = new_data.get("year")
+        if y_old and y_new and y_old != y_new:
+            changed.append("year")
+
+    return changed
+
+
+def _is_skipped_playall_or_unlinked_dup(t: dict) -> bool:
+    """Returns True for split/inactive tracks, skipped Play-All compilations, or unlinked ignored/duplicate tracks."""
+    if t.get("status") in _INACTIVE_TRACK_STATUSES:
+        return True
+    title = t.get("canonical_title") or ""
+    if "Play All Compilation" in title:
+        return True
+    if t.get("status") == "ignored" and not t.get("transcode_path"):
+        raw_p = t.get("raw_path")
+        if not raw_p or not Path(raw_p).exists():
+            return True
+    if "Duplicate Play-All Track" in title and not t.get("transcode_path"):
+        raw_p = t.get("raw_path")
+        if not raw_p or not Path(raw_p).exists():
+            return True
+    return False
+
+
+def _is_split_child_track(t: dict) -> bool:
+    """Returns True if track metadata identifies an episode split from a marathon parent track."""
+    return bool(
+        _SPLIT_TRACK_ID_RE.search(str(t.get("id") or ""))
+        or _SPLIT_FILENAME_RE.search(str(t.get("raw_filename") or ""))
+        or "Split from marathon track" in str(t.get("reasoning") or "")
+    )
+
+
+def _exclude_split_parent_tracks(tracks: list[dict]) -> list[dict]:
+    """Filters out inactive tracks and marathon parent tracks for jobs that already have split child tracks."""
+    active = [t for t in tracks if t.get("status") not in _INACTIVE_TRACK_STATUSES]
+    jobs_with_split_children = {
+        t.get("job_id")
+        for t in active
+        if t.get("job_id") and _is_split_child_track(t)
+    }
+    if not jobs_with_split_children:
+        return active
+    return [
+        t for t in active
+        if not (
+            t.get("job_id") in jobs_with_split_children
+            and not _is_split_child_track(t)
+            and (
+                (t.get("duration_seconds") or 0) >= 1800
+                or "Play All Compilation" in (t.get("canonical_title") or "")
+            )
+        )
+    ]
+
+
+def _prepare_boxset_reidentify_tracks(tracks: list[dict]) -> list[dict]:
+    """Prepares active disc tracks for BoxSetRegistry matching, excluding split parents and ignored extras."""
+    active = _exclude_split_parent_tracks(tracks)
+    non_ignored = [t for t in active if t.get("status") != "ignored"]
+    return non_ignored or active
+
+
+def _is_unidentified_placeholder_track(t: dict) -> bool:
+    """Returns True if track still has a split/sequential placeholder title or reasoning."""
+    title = str(t.get("canonical_title") or "").strip()
+    reasoning = str(t.get("reasoning") or "")
+    return bool(
+        _PLACEHOLDER_TITLE_RE.match(title)
+        or "Split from marathon track" in reasoning
+        or "Default sequential assignment" in reasoning
+    )
+
+
+def _format_claimed_episode(t: dict, fallback_season: Optional[int] = None) -> Optional[str]:
+    """Formats an already-identified track as claimed-episode context for Gemini prompts."""
+    if _is_unidentified_placeholder_track(t):
+        return None
+    ep_num = t.get("canonical_episode")
+    if ep_num is None:
+        return None
+    s_num = t.get("canonical_season") or fallback_season or 1
+    ep_label = f"S{s_num:02d}E{ep_num:02d}"
+    if t.get("second_episode") is not None:
+        ep_label += f"-E{t['second_episode']:02d}"
+    title = t.get("canonical_title") or f"Episode {ep_num}"
+    t_idx = t.get("track_index", 0)
+    return f"{ep_label}: '{title}' (Track #{t_idx + 1})"
+
+
+def _prepare_partial_disc_ai_eval(
+    disc_tracks: list[dict],
+    default_show_hint: str,
+    season_hint: Optional[int],
+    canonical_eps: Optional[list[dict]] = None,
+) -> tuple[list[dict], list[str], str]:
+    """
+    When a disc mixes already-identified tracks and placeholder tracks, returns only the
+    unidentified tracks alongside claimed-episode context from the identified siblings.
+    When all tracks are identified (or all are placeholders), evaluates the full disc.
+    """
+    identified = [t for t in disc_tracks if not _is_unidentified_placeholder_track(t)]
+    unidentified = [t for t in disc_tracks if _is_unidentified_placeholder_track(t)]
+    resolved_show = default_show_hint
+    if not canonical_eps:
+        sibling_show = next(
+            (t.get("canonical_show") for t in identified if t.get("canonical_show")),
+            None,
+        )
+        if sibling_show:
+            resolved_show = sibling_show
+    if identified and unidentified:
+        initial_claimed = [
+            claimed
+            for t in identified
+            if (claimed := _format_claimed_episode(t, season_hint))
+        ]
+        return unidentified, initial_claimed, resolved_show
+    return disc_tracks, [], default_show_hint
+
+
+def _snapshot_track(t: Optional[dict], *, include_media: bool = False) -> dict:
+    """Captures comparable identification fields before re-identification."""
+    snap = {
+        "show": t.get("canonical_show") if t else None,
+        "season": t.get("canonical_season") if t else None,
+        "episode": t.get("canonical_episode") if t else None,
+        "title": t.get("canonical_title") if t else None,
+        "second_episode": t.get("second_episode") if t else None,
+        "second_title": t.get("second_title") if t else None,
+        "status": t.get("status") if t else None,
+    }
+    if include_media:
+        snap["media_type"] = (t.get("media_type") or "tv") if t else "tv"
+        snap["year"] = t.get("year") if t else None
+    return snap
+
+
+def _build_change_entry(
+    track: Optional[dict],
+    track_id: str,
+    disc_label: str,
+    old_data: dict,
+    new_data: dict,
+    changed_fields: list[str],
+) -> dict:
+    raw_fn = track.get("raw_filename") if track else None
+    if not raw_fn and track and track.get("raw_path"):
+        raw_fn = Path(track["raw_path"]).name
+    return {
+        "track_id": track_id,
+        "disc_label": disc_label,
+        "track_index": track.get("track_index", 0) if track else 0,
+        "raw_filename": raw_fn or track_id,
+        "duration_seconds": track.get("duration_seconds", 0) if track else 0,
+        "changed_fields": changed_fields,
+        "old": old_data,
+        "new": new_data,
+    }
+
+
+def _format_ep_log_tag(
+    *,
+    is_movie: bool,
+    season: Optional[int],
+    episode: Optional[int],
+    second_episode: Optional[int],
+    year: Optional[int],
+    is_play_all: bool,
+) -> str:
+    if is_movie:
+        year_str = f" ({year})" if year else ""
+        return f"Movie{year_str}"
+    ep_str = f"S{(season or 1):02d}E{episode:02d}" if episode else ("Play-All" if is_play_all else "Extra")
+    if second_episode:
+        ep_str += f"-E{second_episode:02d}"
+    return ep_str
+
+
+async def _emit_reidentify_progress(fields: dict[str, Any]) -> None:
+    api = _api()
+    api.active_reidentify_progress.update(fields)
+    await api.broadcast_ws("reidentify_progress", api.active_reidentify_progress)
+
+
+async def _ensure_track_thumbnail(track: dict) -> Path:
+    api = _api()
+    tid = track["id"]
+    thumb_path = api.settings.staging_dir / "thumbnails" / f"{tid}.jpg"
+    processed_file = Path(track.get("transcode_path") or track["raw_path"])
+    if processed_file.exists() and not thumb_path.exists():
+        try:
+            await api.media_analyzer.extract_thumbnail(processed_file, thumb_path)
+        except Exception:
+            pass
+    return thumb_path
+
+
+async def _prepare_ai_batch_inputs(ai_eval_tracks: list[dict]) -> list[dict]:
+    api = _api()
+    batch_inputs = []
+    for t in ai_eval_tracks:
+        processed_file = Path(t.get("transcode_path") or t["raw_path"])
+        subtitles = ""
+        frames = []
+        thumb_path = api.settings.staging_dir / "thumbnails" / f"{t['id']}.jpg"
+        if processed_file.exists():
+            try:
+                frames = await api.media_analyzer.extract_title_card_frames(
+                    processed_file, api.settings.staging_dir / "frames"
+                )
+                subtitles = await api.media_analyzer.extract_subtitles_sample(processed_file)
+            except Exception:
+                pass
+        raw_fn = t.get("raw_filename") or Path(t.get("raw_path", "")).name
+        batch_inputs.append({
+            "track_id": t["id"],
+            "track_index": t["track_index"],
+            "duration_seconds": t["duration_seconds"],
+            "raw_filename": raw_fn,
+            "subtitles_sample": subtitles,
+            "title_card_images": frames,
+            "thumbnail_path": thumb_path if thumb_path.exists() else None,
+        })
+    return batch_inputs
+
+
+async def _apply_catalog_match(
+    track: dict,
+    cm: dict,
+    disc_label: str,
+    changes: list[dict],
+    *,
+    preserve_active_status: bool = True,
+) -> dict:
+    api = _api()
+    tid = track["id"]
+    exclude_extras = api.settings.exclude_extras
+    is_extra = cm.get("canonical_episode") is None
+    if preserve_active_status and track.get("status") in ("ripped", "transcoding", "interrupted") and not cm.get("is_duplicate_cut"):
+        target_status = track.get("status")
+    else:
+        target_status = "ignored" if (is_extra and exclude_extras) else "staged"
+
+    new_data = {
+        "show": cm["canonical_show"],
+        "season": cm["canonical_season"],
+        "episode": None if (is_extra and exclude_extras) else cm["canonical_episode"],
+        "title": cm["canonical_title"],
+        "second_episode": None if (is_extra and exclude_extras) else cm.get("second_episode"),
+        "second_title": None if (is_extra and exclude_extras) else cm.get("second_title"),
+        "status": target_status,
+        "confidence": cm["confidence"],
+        "reasoning": cm["reasoning"],
+    }
+    old_data = _snapshot_track(track, include_media=False)
+    changed_fields = compute_track_changes(old_data, new_data)
+    if changed_fields:
+        changes.append(_build_change_entry(track, tid, disc_label, old_data, new_data, changed_fields))
+
+    thumb_path = api.settings.staging_dir / "thumbnails" / f"{tid}.jpg"
+    await api.job_store.update_track(
+        tid,
+        canonical_show=new_data["show"],
+        canonical_season=new_data["season"],
+        canonical_episode=new_data["episode"],
+        canonical_title=new_data["title"],
+        second_episode=new_data["second_episode"],
+        second_title=new_data["second_title"],
+        confidence=new_data["confidence"],
+        reasoning=new_data["reasoning"],
+        thumbnail_path=str(thumb_path) if thumb_path.exists() else None,
+        status=new_data["status"],
+    )
+    return new_data
+
+
+async def _apply_validated_ai_results(
+    ai_eval_tracks: list[dict],
+    ai_results: list[Any],
+    season_hint: Optional[int],
+    changes: list[dict],
+    *,
+    fallback_first_track: bool = False,
+    disc_label_override: Optional[str] = None,
+    log_verb: str = "Gemini matched Track",
+) -> None:
+    api = _api()
+    candidates = []
+    for res in ai_results:
+        tid = res.track_id or (ai_eval_tracks[0]["id"] if (fallback_first_track and ai_eval_tracks) else None)
+        if not fallback_first_track:
+            t_orig = next((x for x in ai_eval_tracks if x["id"] == tid), None)
+            if not t_orig:
+                continue
+
+        classified = api._resolve_ai_match_classification(res, season_hint, api.settings.exclude_extras)
+        candidates.append({
+            "track_id": tid,
+            "show": res.show_title,
+            "season": classified["season"],
+            "episode": classified["episode"],
+            "title": res.episode_title,
+            "second_episode": res.second_episode,
+            "second_title": res.second_title,
+            "media_type": classified["media_type"],
+            "year": classified["year"],
+            "confidence": res.confidence,
+            "reasoning": res.reasoning,
+            "status": classified["status"],
+        })
+
+    validated_candidates = deduplicate_and_validate_disc_tracks(
+        ai_eval_tracks, candidates, api.settings.exclude_extras
+    )
+
+    for item in validated_candidates:
+        tid = item["track_id"]
+        t_orig = next((x for x in ai_eval_tracks if x["id"] == tid), None)
+        if not fallback_first_track and not t_orig:
+            continue
+        thumb_path = api.settings.staging_dir / "thumbnails" / f"{tid}.jpg"
+
+        is_movie = item.get("media_type") == "movie"
+        status_to_set = item["status"]
+        if t_orig and t_orig.get("status") in ("ripped", "transcoding", "interrupted") and status_to_set == "staged":
+            status_to_set = t_orig.get("status")
+        target_season = item["season"]
+        target_episode = item["episode"]
+        target_media_type = item.get("media_type", "tv")
+        target_year = item.get("year")
+        target_title = item.get("title", "")
+        target_show = item.get("show") or (t_orig.get("canonical_show") if t_orig else None)
+        target_second_episode = item.get("second_episode")
+        target_second_title = item.get("second_title")
+        target_confidence = item.get("confidence", 1.0)
+        target_reasoning = item.get("reasoning", "")
+        is_play_all = "Play All" in target_title or "Compilation" in target_title
+
+        old_data = _snapshot_track(t_orig, include_media=True)
+        new_data = {
+            "show": target_show,
+            "season": target_season,
+            "episode": target_episode,
+            "title": target_title,
+            "second_episode": target_second_episode,
+            "second_title": target_second_title,
+            "media_type": target_media_type,
+            "year": target_year,
+            "status": status_to_set,
+            "confidence": target_confidence,
+            "reasoning": target_reasoning,
+        }
+        changed_fields = compute_track_changes(old_data, new_data)
+        if changed_fields:
+            lbl = disc_label_override if disc_label_override is not None else (t_orig.get("disc_label", "Unknown") if t_orig else "Unknown")
+            changes.append(_build_change_entry(t_orig, tid, lbl, old_data, new_data, changed_fields))
+
+        await api.job_store.update_track(
+            tid,
+            canonical_show=target_show,
+            canonical_season=target_season,
+            canonical_episode=target_episode,
+            canonical_title=target_title,
+            second_episode=target_second_episode,
+            second_title=target_second_title,
+            media_type=target_media_type,
+            year=target_year,
+            confidence=target_confidence,
+            reasoning=target_reasoning,
+            thumbnail_path=str(thumb_path) if thumb_path.exists() else None,
+            status=status_to_set,
+        )
+        ep_str = _format_ep_log_tag(
+            is_movie=is_movie,
+            season=target_season,
+            episode=target_episode,
+            second_episode=target_second_episode,
+            year=target_year,
+            is_play_all=is_play_all,
+        )
+        await api.emit_log(
+            f"{log_verb}: {target_show} {ep_str} - '{target_title}' ({target_confidence*100:.0f}%)",
+            "ai",
+        )
+
+
+async def _finalize_reidentify(
+    *,
+    mode: str,
+    total_checked: int,
+    changes: list[dict],
+    ai_error: Optional[str] = None,
+    progress_extra: Optional[dict[str, Any]] = None,
+    summary_extra: Optional[dict[str, Any]] = None,
+    broadcast_staging: bool = True,
+) -> dict:
+    api = _api()
+    if broadcast_staging:
+        staged = await api.job_store.get_staged_tracks()
+        await api.broadcast_ws("staging_update", [TrackResponse(**t).model_dump() for t in staged])
+
+    ts = datetime.now(timezone.utc).isoformat()
+    summary: dict[str, Any] = {
+        "status": "error" if ai_error else "completed",
+        "mode": mode,
+        "total_checked": total_checked,
+        "changed_count": len(changes),
+        "unchanged_count": total_checked - len(changes),
+        "changes": changes,
+        "timestamp": ts,
+    }
+    if ai_error is not None or summary_extra is None or "error" in (summary_extra or {}):
+        summary["error"] = ai_error
+    if summary_extra:
+        for k, v in summary_extra.items():
+            summary[k] = v
+
+    progress_fields: dict[str, Any] = {
+        "is_active": False,
+        "mode": mode,
+        "current": api.active_reidentify_progress.get("total", 1),
+        "percentage": 100.0,
+        "is_complete": True,
+        "timestamp": ts,
+    }
+    if progress_extra:
+        progress_fields.update(progress_extra)
+    await _emit_reidentify_progress(progress_fields)
+    await api.broadcast_ws("reidentify_summary", summary)
+    return summary
+
+
+async def reidentify_single_track(track_id: str, use_ai: bool = False) -> dict:
+    api = _api()
+    mode = "ai" if use_ai else "deterministic"
+    async with api.job_store.get_connection() as db:
+        async with db.execute("""
+            SELECT t.*, j.disc_label, j.disc_type
+            FROM tracks t
+            JOIN jobs j ON t.job_id = j.id
+            WHERE t.id = ?
+        """, (track_id,)) as cursor:
+            row = await cursor.fetchone()
+            if not row:
+                return {
+                    "status": "not_found",
+                    "mode": mode,
+                    "total_checked": 0,
+                    "changed_count": 0,
+                    "unchanged_count": 0,
+                    "changes": [],
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+            track = dict(row)
+
+    processed_file = Path(track.get("transcode_path") or track["raw_path"])
+    if not processed_file.exists():
+        await api.emit_log(f"Cannot re-identify track {track_id}: file {processed_file} missing", "error")
+        return {
+            "status": "error",
+            "mode": mode,
+            "error": f"File {processed_file} missing",
+            "total_checked": 1,
+            "changed_count": 0,
+            "unchanged_count": 1,
+            "changes": [],
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+
+    thumb_path = api.settings.staging_dir / "thumbnails" / f"{track_id}.jpg"
+    if not thumb_path.exists():
+        await api.media_analyzer.extract_thumbnail(processed_file, thumb_path)
+
+    disc_label = track.get("disc_label") or "Unknown"
+    show_hint, season_hint, disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
+    canonical_eps = await api.metadata_fetcher.get_canonical_episodes(show_hint, None)
+
+    changes: list[dict] = []
+
+    # Check declarative Box Set Profile first (100% verified physical DVD ground truth)
+    boxset_match = None
+    if getattr(api.metadata_fetcher, "boxset_registry", None):
+        sibling_tracks = _prepare_boxset_reidentify_tracks(
+            await api.job_store.get_tracks_for_job(track["job_id"])
+        )
+        saved_fp = api.drive_manager.get_fingerprint_for_job(track["job_id"])
+        b_matches = api.metadata_fetcher.boxset_registry.map_tracks(
+            show_hint=show_hint,
+            raw_label=disc_label,
+            season=season_hint,
+            disc_number=disc_num,
+            tracks=sibling_tracks,
+            disc_fingerprint=saved_fp,
+        )
+        if b_matches:
+            boxset_match = next((m for m in b_matches if m["track_id"] == track_id), None)
+
+    ai_error = None
+    if boxset_match:
+        new_data = await _apply_catalog_match(
+            track, boxset_match, disc_label, changes, preserve_active_status=False
+        )
+        ep_str = f"S{new_data['season']:02d}E{new_data['episode']:02d}" if new_data["episode"] else "Extra"
+        await api.emit_log(
+            f"Box Set Profile matched Track {track['track_index']+1}: {new_data['show']} {ep_str} - '{new_data['title']}' (100%)",
+            "info",
+        )
+    elif use_ai:
+        if not api.settings.gemini_api_key:
+            ai_error = "Gemini API key is not configured"
+            await api.emit_log("Gemini API key is not configured; cannot perform on-demand AI matching.", "warning")
+        else:
+            try:
+                frames = await api.media_analyzer.extract_title_card_frames(
+                    processed_file, api.settings.staging_dir / "frames"
+                )
+                subtitles = await api.media_analyzer.extract_subtitles_sample(processed_file)
+                raw_fn = track.get("raw_filename") or Path(track.get("raw_path", "")).name
+                sibling_tracks = _exclude_split_parent_tracks(await api.job_store.get_tracks_for_job(track["job_id"]))
+                identified_siblings = [
+                    tr for tr in sibling_tracks
+                    if tr.get("id") != track_id and not _is_unidentified_placeholder_track(tr)
+                ]
+                already_claimed = [
+                    claimed
+                    for tr in identified_siblings
+                    if (claimed := _format_claimed_episode(tr, season_hint))
+                ]
+                eff_show_hint = show_hint
+                if not canonical_eps:
+                    sibling_show = next(
+                        (tr.get("canonical_show") for tr in identified_siblings if tr.get("canonical_show")),
+                        None,
+                    )
+                    if sibling_show:
+                        eff_show_hint = sibling_show
+                match = await api.gemini_matcher.match_track(
+                    show_hint=eff_show_hint,
+                    season_hint=season_hint,
+                    track_index=track["track_index"],
+                    duration_seconds=track["duration_seconds"],
+                    subtitles_sample=subtitles,
+                    title_card_images=frames,
+                    canonical_episodes=canonical_eps,
+                    raw_filename=raw_fn,
+                    already_claimed_episodes=already_claimed or None,
+                )
+                classified = api._resolve_ai_match_classification(match, season_hint, api.settings.exclude_extras)
+                old_data = _snapshot_track(track, include_media=False)
+                new_data = {
+                    "show": match.show_title,
+                    "season": classified["season"],
+                    "episode": classified["episode"],
+                    "title": match.episode_title,
+                    "second_episode": match.second_episode,
+                    "second_title": match.second_title,
+                    "media_type": classified["media_type"],
+                    "year": classified["year"],
+                    "status": classified["status"],
+                    "confidence": match.confidence,
+                    "reasoning": match.reasoning,
+                }
+                changed_fields = compute_track_changes(old_data, new_data)
+                if changed_fields:
+                    changes.append(_build_change_entry(track, track_id, disc_label, old_data, new_data, changed_fields))
+
+                await api.job_store.update_track(
+                    track_id,
+                    canonical_show=new_data["show"],
+                    canonical_season=new_data["season"],
+                    canonical_episode=new_data["episode"],
+                    canonical_title=new_data["title"],
+                    second_episode=new_data["second_episode"],
+                    second_title=new_data["second_title"],
+                    media_type=new_data["media_type"],
+                    year=new_data["year"],
+                    confidence=new_data["confidence"],
+                    reasoning=new_data["reasoning"],
+                    thumbnail_path=str(thumb_path) if thumb_path.exists() else None,
+                    status=new_data["status"],
+                )
+                ep_str = _format_ep_log_tag(
+                    is_movie=classified["is_movie"],
+                    season=classified["season"],
+                    episode=match.episode,
+                    second_episode=match.second_episode,
+                    year=classified["year"],
+                    is_play_all=classified["is_play_all"],
+                )
+                await api.emit_log(
+                    f"Gemini re-matched Track {track['track_index']+1}: {match.show_title} {ep_str} - '{match.episode_title}' ({match.confidence * 100:.0f}%)",
+                    "ai",
+                )
+            except Exception as e:
+                ai_error = str(e) or type(e).__name__
+                await api.emit_log(
+                    f"Gemini matching error for Track {track['track_index']+1}: {ai_error}. Existing assignment preserved.",
+                    "warning",
+                )
+    else:
+        # Deterministic DVD catalog match (0 API calls, free local)
+        if canonical_eps:
+            sibling_tracks = await api.job_store.get_tracks_for_job(track["job_id"])
+            non_playall_siblings = [
+                t for t in sibling_tracks
+                if "Play All Compilation" not in (t.get("canonical_title") or "")
+            ]
+            cat_matches = api.metadata_fetcher.map_disc_tracks_deterministically(
+                show_hint, season_hint or 1, disc_num, non_playall_siblings, canonical_eps, raw_label=track.get("disc_label")
+            )
+            this_match = next((m for m in cat_matches if m["track_id"] == track_id), None)
+            if this_match and this_match.get("confidence", 0) >= 0.90:
+                new_data = await _apply_catalog_match(
+                    track, this_match, disc_label, changes, preserve_active_status=False
+                )
+                ep_str = f"S{this_match['canonical_season']:02d}E{this_match['canonical_episode']:02d}" if this_match["canonical_episode"] else "Extra"
+                await api.emit_log(
+                    f"Catalog matched Track {track['track_index']+1}: {this_match['canonical_show']} {ep_str} - '{this_match['canonical_title']}' ({this_match['confidence']*100:.0f}%)",
+                    "info",
+                )
+
+    return await _finalize_reidentify(
+        mode=mode,
+        total_checked=1,
+        changes=changes,
+        ai_error=ai_error,
+        summary_extra={"error": ai_error},
+    )
+
+
+async def reidentify_disc_tracks(disc_label: Optional[str] = None, job_id: Optional[str] = None, use_ai: bool = False) -> dict:
+    """
+    Re-identifies all staged tracks on a specific disc (by disc_label or job_id).
+    When use_ai=True, batches all tracks of this disc via Gemini AI.
+    When use_ai=False, uses deterministic local catalog matching (0 API calls).
+    """
+    api = _api()
+    mode = "ai" if use_ai else "deterministic"
+    async with api.job_store.get_connection() as db:
+        if job_id:
+            query = """
+                SELECT t.*, j.disc_label, j.disc_type
+                FROM tracks t
+                JOIN jobs j ON t.job_id = j.id
+                WHERE t.status NOT IN ('archived', 'split', 'superseded', 'exported', 'rejected') AND j.id = ?
+                ORDER BY t.track_index ASC
+            """
+            params = (job_id,)
+        else:
+            query = """
+                SELECT t.*, j.disc_label, j.disc_type
+                FROM tracks t
+                JOIN jobs j ON t.job_id = j.id
+                WHERE t.status NOT IN ('archived', 'split', 'superseded', 'exported', 'rejected') AND j.disc_label = ?
+                ORDER BY t.track_index ASC
+            """
+            params = (disc_label or "",)
+
+        async with db.execute(query, params) as cursor:
+            rows = await cursor.fetchall()
+            tracks = _exclude_split_parent_tracks([dict(r) for r in rows])
+
+    if tracks and not disc_label:
+        disc_label = tracks[0].get("disc_label") or "Unknown"
+    elif not disc_label:
+        disc_label = "Unknown"
+
+    if not tracks:
+        await api.emit_log(f"No staged tracks found for disc '{disc_label}'.", "info")
+        return await _finalize_reidentify(
+            mode=mode,
+            total_checked=0,
+            changes=[],
+            summary_extra={"disc_label": disc_label},
+            broadcast_staging=False,
+        )
+
+    show_hint, season_hint, disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
+    canonical_eps = await api.metadata_fetcher.get_canonical_episodes(show_hint, None)
+    eff_job_id = job_id or (tracks[0].get("job_id") if tracks else None)
+
+    changes: list[dict] = []
+    for t in tracks:
+        await _ensure_track_thumbnail(t)
+
+    # Check declarative Box Set Profile first (100% verified physical DVD ground truth)
+    boxset_matches = None
+    if getattr(api.metadata_fetcher, "boxset_registry", None):
+        saved_fp = api.drive_manager.get_fingerprint_for_job(eff_job_id)
+        boxset_matches = api.metadata_fetcher.boxset_registry.map_tracks(
+            show_hint=show_hint,
+            raw_label=disc_label,
+            season=season_hint,
+            disc_number=disc_num,
+            tracks=_prepare_boxset_reidentify_tracks(tracks),
+            disc_fingerprint=saved_fp,
+        )
+
+    ai_error = None
+    if not boxset_matches and use_ai:
+        if not api.settings.gemini_api_key:
+            ai_error = "Gemini API key is not configured"
+            await api.emit_log(
+                f"Gemini API key is not configured; cannot perform on-demand AI matching for '{disc_label}'.",
+                "warning",
+            )
+        else:
+            all_candidate_tracks = [t for t in tracks if not _is_skipped_playall_or_unlinked_dup(t)]
+            ai_eval_tracks, initial_claimed, eff_show_hint = _prepare_partial_disc_ai_eval(
+                all_candidate_tracks, show_hint, season_hint, canonical_eps=canonical_eps
+            )
+            total_eval = max(len(ai_eval_tracks), 1)
+            await _emit_reidentify_progress({
+                "is_active": True,
+                "scope": "disc",
+                "mode": "ai",
+                "job_id": eff_job_id,
+                "disc_label": disc_label,
+                "current": 0,
+                "total": total_eval,
+                "percentage": 5.0,
+                "current_disc_label": disc_label,
+                "is_complete": False,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+
+            skip_note = (
+                f" (resuming after {len(initial_claimed)} already-identified episode(s))"
+                if initial_claimed
+                else ""
+            )
+            await api.emit_log(
+                f"Querying Gemini AI per track (up to 5 frames + dialogue) for {len(ai_eval_tracks)} tracks from '{disc_label}'{skip_note}...",
+                "ai",
+            )
+            batch_inputs = await _prepare_ai_batch_inputs(ai_eval_tracks)
+
+            async def _on_disc_track_progress(done_idx: int, total_cnt: int, _res_item):
+                await _emit_reidentify_progress({
+                    "is_active": True,
+                    "scope": "disc",
+                    "mode": "ai",
+                    "job_id": eff_job_id,
+                    "disc_label": disc_label,
+                    "current": done_idx,
+                    "total": max(total_cnt, 1),
+                    "percentage": round((done_idx / max(total_cnt, 1)) * 100, 1),
+                    "current_disc_label": disc_label,
+                    "is_complete": False,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
+
+            try:
+                match_kwargs = dict(
+                    show_hint=eff_show_hint,
+                    season_hint=season_hint,
+                    tracks=batch_inputs,
+                    canonical_episodes=canonical_eps,
+                    progress_callback=_on_disc_track_progress,
+                )
+                if initial_claimed:
+                    match_kwargs["initial_claimed_episodes"] = initial_claimed
+                ai_results = await api.gemini_matcher.match_tracks_batch(**match_kwargs)
+                await _apply_validated_ai_results(
+                    ai_eval_tracks,
+                    ai_results,
+                    season_hint,
+                    changes,
+                    fallback_first_track=True,
+                    disc_label_override=disc_label,
+                    log_verb="Gemini batch matched Track",
+                )
+            except Exception as e:
+                logger.warning("Gemini batch re-identification failed for %s: %s", disc_label, str(e) or type(e).__name__)
+                ai_error = str(e) or type(e).__name__
+                await api.emit_log(
+                    f"Gemini batch matching failed for {disc_label}: {ai_error}. Existing assignments preserved.",
+                    "warning",
+                )
+    else:
+        await _emit_reidentify_progress({
+            "is_active": True,
+            "scope": "disc",
+            "mode": "deterministic",
+            "job_id": eff_job_id,
+            "disc_label": disc_label,
+            "current": 0,
+            "total": max(len(tracks), 1),
+            "percentage": 15.0,
+            "current_disc_label": disc_label,
+            "is_complete": False,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+        if boxset_matches:
+            await api.emit_log(
+                f"Using verified Box Set Profile for '{disc_label}' ({len(boxset_matches)} tracks, 100% confidence, physical DVD order)...",
+                "info",
+            )
+            cat_matches = boxset_matches
+        else:
+            await api.emit_log(f"Starting deterministic catalog matching for {len(tracks)} tracks from '{disc_label}'...", "info")
+            non_playall_tracks = [
+                t for t in tracks
+                if not _is_skipped_playall_or_unlinked_dup(t)
+            ]
+            cat_matches = api.metadata_fetcher.map_disc_tracks_deterministically(
+                show_hint, season_hint or 1, disc_num, non_playall_tracks, canonical_eps, raw_label=disc_label
+            )
+        cat_map = {m["track_id"]: m for m in cat_matches}
+
+        for t in tracks:
+            if _is_skipped_playall_or_unlinked_dup(t):
+                continue
+            cm = cat_map.get(t["id"])
+            if cm and cm.get("confidence", 0) >= 0.90:
+                await _apply_catalog_match(t, cm, disc_label, changes, preserve_active_status=True)
+
+    if ai_error:
+        await api.emit_log(
+            f"Re-identification halted due to AI error. Preserved existing assignments for '{disc_label}'.",
+            "warning",
+        )
+    elif changes:
+        await api.emit_log(
+            f"Re-identification complete for '{disc_label}': {len(changes)} track(s) updated.",
+            "ai" if use_ai else "info",
+        )
+    else:
+        await api.emit_log(
+            f"Re-identification complete for '{disc_label}': all {len(tracks)} tracks verified accurate (0 changes needed).",
+            "ai" if use_ai else "info",
+        )
+
+    return await _finalize_reidentify(
+        mode=mode,
+        total_checked=len(tracks),
+        changes=changes,
+        ai_error=ai_error,
+        progress_extra={"scope": "disc", "job_id": eff_job_id, "disc_label": disc_label},
+        summary_extra={"error": ai_error, "disc_label": disc_label},
+    )
+
+
+async def reidentify_all_staged_tracks(use_ai: bool = False) -> dict:
+    api = _api()
+    mode = "ai" if use_ai else "deterministic"
+    tracks = await api.job_store.get_staged_tracks()
+    if not tracks:
+        await api.emit_log("No tracks in staging queue to re-identify.", "info")
+        return await _finalize_reidentify(
+            mode=mode,
+            total_checked=0,
+            changes=[],
+            broadcast_staging=False,
+        )
+
+    if use_ai:
+        await api.emit_log(f"Starting on-demand Gemini AI batch matching for {len(tracks)} staged tracks...", "ai")
+    else:
+        await api.emit_log(f"Starting deterministic catalog re-identification for {len(tracks)} staged tracks...", "info")
+
+    changes: list[dict] = []
+    by_job: dict[str, list[dict]] = {}
+    for t in tracks:
+        by_job.setdefault(t["job_id"], []).append(t)
+
+    # Fetch all active tracks for each job (excluding split/archived/superseded/exported/rejected and split marathon parents)
+    all_eval_tracks = []
+    for jid, job_staged in list(by_job.items()):
+        disc_label = job_staged[0].get("disc_label") or "Unknown"
+        job_all = await api.job_store.get_tracks_for_job(jid)
+        source_tracks = job_all if job_all else job_staged
+        for tr in source_tracks:
+            tr["disc_label"] = tr.get("disc_label") or disc_label if not job_all else disc_label
+        active_tracks = _exclude_split_parent_tracks(source_tracks)
+        if active_tracks:
+            by_job[jid] = active_tracks
+            all_eval_tracks.extend(active_tracks)
+        else:
+            del by_job[jid]
+    tracks = all_eval_tracks
+
+    # 1. Partition discs: BoxSet-profiled discs vs remaining discs
+    boxset_matches_all = {}
+    remaining_by_job = {}
+
+    for jid, job_tracks in by_job.items():
+        disc_label = job_tracks[0].get("disc_label") or "Unknown"
+        show_hint, season_hint, disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
+        b_matches = None
+        if getattr(api.metadata_fetcher, "boxset_registry", None):
+            saved_fp = api.drive_manager.get_fingerprint_for_job(jid)
+            b_matches = api.metadata_fetcher.boxset_registry.map_tracks(
+                show_hint=show_hint,
+                raw_label=disc_label,
+                season=season_hint,
+                disc_number=disc_num,
+                tracks=_prepare_boxset_reidentify_tracks(job_tracks),
+                disc_fingerprint=saved_fp,
+            )
+        if b_matches:
+            await api.emit_log(
+                f"Using verified Box Set Profile for '{disc_label}' ({len(b_matches)} tracks, 100% confidence, physical DVD order)...",
+                "info",
+            )
+            for m in b_matches:
+                boxset_matches_all[m["track_id"]] = (m, disc_label)
+        else:
+            remaining_by_job[jid] = job_tracks
+
+    # 2. Apply BoxSet matches immediately
+    rem_eval_tracks_by_job = {}
+    for jid, jt in remaining_by_job.items():
+        candidates_jt = [t for t in jt if not _is_skipped_playall_or_unlinked_dup(t)]
+        if use_ai:
+            d_label = jt[0].get("disc_label") or "Unknown"
+            s_hint, sea_hint, _ = api.metadata_fetcher.clean_disc_title(d_label)
+            eval_subset, _, _ = _prepare_partial_disc_ai_eval(candidates_jt, s_hint, sea_hint)
+            rem_eval_tracks_by_job[jid] = eval_subset
+        else:
+            rem_eval_tracks_by_job[jid] = candidates_jt
+    total_tracks_goal = (
+        sum(len(v) for v in rem_eval_tracks_by_job.values()) + len(boxset_matches_all)
+        if use_ai
+        else len(tracks)
+    )
+    completed_tracks_count = len(boxset_matches_all)
+    await _emit_reidentify_progress({
+        "is_active": True,
+        "scope": "all",
+        "mode": mode,
+        "job_id": None,
+        "disc_label": None,
+        "current": completed_tracks_count,
+        "total": max(total_tracks_goal, 1),
+        "percentage": round((completed_tracks_count / max(total_tracks_goal, 1)) * 100, 1) if boxset_matches_all else 5.0,
+        "current_disc_label": "Box Set Profile Matching" if boxset_matches_all else "Starting...",
+        "is_complete": False,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    })
+
+    for tid, (cm, disc_label) in boxset_matches_all.items():
+        t = next((x for x in tracks if x["id"] == tid), None)
+        if not t:
+            continue
+        await _ensure_track_thumbnail(t)
+        await _apply_catalog_match(t, cm, disc_label, changes, preserve_active_status=False)
+
+    # 3. Handle remaining non-boxset discs
+    ai_error = None
+    if remaining_by_job:
+        if use_ai:
+            if not api.settings.gemini_api_key:
+                ai_error = "Gemini API key is not configured"
+                await api.emit_log("Gemini API key is not configured; cannot perform on-demand AI matching.", "warning")
+            else:
+                total_rem_tracks = sum(len(v) for v in rem_eval_tracks_by_job.values())
+                await api.emit_log(
+                    f"Querying Gemini AI per track (up to 5 frames + dialogue) for {total_rem_tracks} tracks across {len(remaining_by_job)} disc(s)...",
+                    "ai",
+                )
+
+                for _disc_idx, (jid, job_tracks) in enumerate(remaining_by_job.items()):
+                    disc_label = job_tracks[0].get("disc_label") or "Unknown"
+                    disc_start_count = completed_tracks_count
+                    await _emit_reidentify_progress({
+                        "is_active": True,
+                        "scope": "all",
+                        "mode": "ai",
+                        "job_id": None,
+                        "disc_label": None,
+                        "current": completed_tracks_count,
+                        "total": max(total_tracks_goal, 1),
+                        "percentage": max(5.0, round((completed_tracks_count / max(total_tracks_goal, 1)) * 100, 1)),
+                        "current_disc_label": disc_label,
+                        "is_complete": False,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    })
+                    show_hint, season_hint, _disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
+                    canonical_eps = await api.metadata_fetcher.get_canonical_episodes(show_hint, None)
+                    all_disc_candidates = [t for t in job_tracks if not _is_skipped_playall_or_unlinked_dup(t)]
+                    ai_eval_tracks, initial_claimed, eff_show_hint = _prepare_partial_disc_ai_eval(
+                        all_disc_candidates, show_hint, season_hint, canonical_eps=canonical_eps
+                    )
+                    batch_inputs = await _prepare_ai_batch_inputs(ai_eval_tracks)
+
+                    async def _on_all_track_progress(_done_idx: int, _disc_total: int, _res_item):
+                        nonlocal completed_tracks_count
+                        completed_tracks_count += 1
+                        await _emit_reidentify_progress({
+                            "is_active": True,
+                            "scope": "all",
+                            "mode": "ai",
+                            "job_id": None,
+                            "disc_label": None,
+                            "current": completed_tracks_count,
+                            "total": max(total_tracks_goal, 1),
+                            "percentage": round((completed_tracks_count / max(total_tracks_goal, 1)) * 100, 1),
+                            "current_disc_label": disc_label,
+                            "is_complete": False,
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                        })
+
+                    try:
+                        match_kwargs = dict(
+                            show_hint=eff_show_hint,
+                            season_hint=season_hint,
+                            tracks=batch_inputs,
+                            canonical_episodes=canonical_eps,
+                            progress_callback=_on_all_track_progress,
+                        )
+                        if initial_claimed:
+                            match_kwargs["initial_claimed_episodes"] = initial_claimed
+                        ai_results = await api.gemini_matcher.match_tracks_batch(**match_kwargs)
+                        await _apply_validated_ai_results(
+                            ai_eval_tracks,
+                            ai_results,
+                            season_hint,
+                            changes,
+                            fallback_first_track=False,
+                            disc_label_override=None,
+                            log_verb="Gemini matched Track",
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            "Gemini batch re-identification failed for %s: %s",
+                            disc_label, str(e) or type(e).__name__,
+                        )
+                        ai_error = str(e) or type(e).__name__
+                        await api.emit_log(
+                            f"Gemini batch matching failed for {disc_label}: {ai_error}. Existing assignments preserved.",
+                            "warning",
+                        )
+                    disc_end_target = disc_start_count + len(ai_eval_tracks)
+                    if completed_tracks_count < disc_end_target:
+                        completed_tracks_count = disc_end_target
+                    await _emit_reidentify_progress({
+                        "is_active": True,
+                        "scope": "all",
+                        "mode": "ai",
+                        "job_id": None,
+                        "disc_label": None,
+                        "current": completed_tracks_count,
+                        "total": max(total_tracks_goal, 1),
+                        "percentage": round((completed_tracks_count / max(total_tracks_goal, 1)) * 100, 1),
+                    })
+        else:
+            # Deterministic TVMaze catalog matching across remaining non-boxset staged discs (0 API calls, free local)
+            for _jid, job_tracks in remaining_by_job.items():
+                disc_label = job_tracks[0].get("disc_label") or "Unknown"
+                show_hint, season_hint, disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
+                canonical_eps = await api.metadata_fetcher.get_canonical_episodes(show_hint, None)
+
+                non_playall_job_tracks = [
+                    t for t in job_tracks
+                    if not _is_skipped_playall_or_unlinked_dup(t)
+                ]
+                cat_matches = api.metadata_fetcher.map_disc_tracks_deterministically(
+                    show_hint, season_hint or 1, disc_num, non_playall_job_tracks, canonical_eps, raw_label=disc_label
+                )
+                cat_map = {m["track_id"]: m for m in cat_matches}
+
+                for t in job_tracks:
+                    if _is_skipped_playall_or_unlinked_dup(t):
+                        continue
+                    await _ensure_track_thumbnail(t)
+                    cm = cat_map.get(t["id"])
+                    if cm and cm.get("confidence", 0) >= 0.90:
+                        await _apply_catalog_match(t, cm, disc_label, changes, preserve_active_status=True)
+
+    if ai_error:
+        await api.emit_log(
+            f"Re-identification halted due to AI error. Preserved all {len(tracks)} existing track assignments.",
+            "warning",
+        )
+    elif changes:
+        await api.emit_log(
+            f"Re-identification complete: {len(changes)} track(s) updated across {len(tracks)} staged tracks.",
+            "ai" if use_ai else "info",
+        )
+    else:
+        await api.emit_log(
+            f"Re-identification complete: all {len(tracks)} staged tracks verified accurate (0 changes needed).",
+            "ai" if use_ai else "info",
+        )
+
+    return await _finalize_reidentify(
+        mode=mode,
+        total_checked=len(tracks),
+        changes=changes,
+        ai_error=ai_error,
+        progress_extra={"scope": "all", "job_id": None, "disc_label": None},
+        summary_extra={"error": ai_error},
+    )

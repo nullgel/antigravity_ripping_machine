@@ -1,0 +1,967 @@
+{
+  "series_name": "Star Trek: Voyager",
+  "aliases": [
+    "VOYAGER",
+    "VOY",
+    "STAR TREK VOYAGER"
+  ],
+  "label_patterns": [
+    "^(?:VOY|VOYAGER)[_S\\s]*(\\d+)[_D\\s]*(\\d+)$"
+  ],
+  "seasons": {
+    "1": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Caretaker",
+          "min_duration": 4800
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Parallax",
+          "min_duration": 2200
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Time and Again",
+          "min_duration": 2200
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 4,
+          "title": "Phage"
+        },
+        {
+          "index": 1,
+          "episode": 5,
+          "title": "The Cloud"
+        },
+        {
+          "index": 2,
+          "episode": 6,
+          "title": "Eye of the Needle"
+        },
+        {
+          "index": 3,
+          "episode": 7,
+          "title": "Ex Post Facto"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 8,
+          "title": "Emanations"
+        },
+        {
+          "index": 1,
+          "episode": 9,
+          "title": "Prime Factors"
+        },
+        {
+          "index": 2,
+          "episode": 10,
+          "title": "State of Flux"
+        },
+        {
+          "index": 3,
+          "episode": 11,
+          "title": "Heroes and Demons"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 12,
+          "title": "Cathexis"
+        },
+        {
+          "index": 1,
+          "episode": 13,
+          "title": "Faces"
+        },
+        {
+          "index": 2,
+          "episode": 14,
+          "title": "Jetrel"
+        },
+        {
+          "index": 3,
+          "episode": 15,
+          "title": "Learning Curve"
+        }
+      ],
+      "5": []
+    },
+    "2": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "The 37's"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Initiations"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Projections"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "Elogium"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "Non Sequitur"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "Twisted"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "Parturition"
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "Persistence of Vision"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "title": "Tattoo"
+        },
+        {
+          "index": 1,
+          "episode": 10,
+          "title": "Cold Fire"
+        },
+        {
+          "index": 2,
+          "episode": 11,
+          "title": "Maneuvers"
+        },
+        {
+          "index": 3,
+          "episode": 12,
+          "title": "Resistance"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "Prototype"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "Alliances"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "Threshold"
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "Meld"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 17,
+          "title": "Dreadnought"
+        },
+        {
+          "index": 1,
+          "episode": 18,
+          "title": "Death Wish"
+        },
+        {
+          "index": 2,
+          "episode": 19,
+          "title": "Lifesigns"
+        },
+        {
+          "index": 3,
+          "episode": 20,
+          "title": "Investigations"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 21,
+          "title": "Deadlock"
+        },
+        {
+          "index": 1,
+          "episode": 22,
+          "title": "Innocence"
+        },
+        {
+          "index": 2,
+          "episode": 23,
+          "title": "The Thaw"
+        },
+        {
+          "index": 3,
+          "episode": 24,
+          "title": "Tuvix"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 25,
+          "title": "Resolutions"
+        },
+        {
+          "index": 1,
+          "episode": 26,
+          "title": "Basics, Part I"
+        }
+      ]
+    },
+    "3": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Basics, Part II"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Flashback"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "The Chute"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "The Swarm"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "False Profits"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "Remember"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "Sacred Ground"
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "Future's End, Part I"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "title": "Future's End, Part II"
+        },
+        {
+          "index": 1,
+          "episode": 10,
+          "title": "Warlord"
+        },
+        {
+          "index": 2,
+          "episode": 11,
+          "title": "The Q and the Grey"
+        },
+        {
+          "index": 3,
+          "episode": 12,
+          "title": "Macrocosm"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "Fair Trade"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "Alter Ego"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "Coda"
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "Blood Fever"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 17,
+          "title": "Unity"
+        },
+        {
+          "index": 1,
+          "episode": 18,
+          "title": "Darkling"
+        },
+        {
+          "index": 2,
+          "episode": 19,
+          "title": "Rise"
+        },
+        {
+          "index": 3,
+          "episode": 20,
+          "title": "Favorite Son"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 21,
+          "title": "Before and After"
+        },
+        {
+          "index": 1,
+          "episode": 22,
+          "title": "Real Life"
+        },
+        {
+          "index": 2,
+          "episode": 23,
+          "title": "Distant Origin"
+        },
+        {
+          "index": 3,
+          "episode": 24,
+          "title": "Displaced"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 25,
+          "title": "Worst Case Scenario"
+        },
+        {
+          "index": 1,
+          "episode": 26,
+          "title": "Scorpion, Part I"
+        }
+      ]
+    },
+    "4": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Scorpion, Part II"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "The Gift"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Day of Honor"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "Nemesis"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "Revulsion"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "The Raven"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "Scientific Method"
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "Year of Hell, Part I"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "title": "Year of Hell, Part II"
+        },
+        {
+          "index": 1,
+          "episode": 10,
+          "title": "Random Thoughts"
+        },
+        {
+          "index": 2,
+          "episode": 11,
+          "title": "Concerning Flight"
+        },
+        {
+          "index": 3,
+          "episode": 12,
+          "title": "Mortal Coil"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "Waking Moments"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "Message in a Bottle"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "Hunters"
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "Prey"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 17,
+          "title": "Retrospect"
+        },
+        {
+          "index": 1,
+          "episode": 18,
+          "title": "The Killing Game, Part I"
+        },
+        {
+          "index": 2,
+          "episode": 19,
+          "title": "The Killing Game, Part II"
+        },
+        {
+          "index": 3,
+          "episode": 20,
+          "title": "Vis \u00e0 Vis"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 21,
+          "title": "The Omega Directive"
+        },
+        {
+          "index": 1,
+          "episode": 22,
+          "title": "Unforgettable"
+        },
+        {
+          "index": 2,
+          "episode": 23,
+          "title": "Living Witness"
+        },
+        {
+          "index": 3,
+          "episode": 24,
+          "title": "Demon"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 25,
+          "title": "One"
+        },
+        {
+          "index": 1,
+          "episode": 26,
+          "title": "Hope and Fear"
+        }
+      ]
+    },
+    "5": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Night"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Drone"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Extreme Risk"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "In the Flesh"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "Once Upon a Time"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "Timeless"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "Infinite Regress"
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "Nothing Human"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "title": "Thirty Days"
+        },
+        {
+          "index": 1,
+          "episode": 10,
+          "title": "Counterpoint"
+        },
+        {
+          "index": 2,
+          "episode": 11,
+          "title": "Latent Image"
+        },
+        {
+          "index": 3,
+          "episode": 12,
+          "title": "Bride of Chaotica!"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "Gravity"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "Bliss"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "Dark Frontier",
+          "min_duration": 4800
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 16,
+          "title": "The Disease"
+        },
+        {
+          "index": 1,
+          "episode": 17,
+          "title": "Course: Oblivion"
+        },
+        {
+          "index": 2,
+          "episode": 18,
+          "title": "The Fight"
+        },
+        {
+          "index": 3,
+          "episode": 19,
+          "title": "Think Tank"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 20,
+          "title": "Juggernaut"
+        },
+        {
+          "index": 1,
+          "episode": 21,
+          "title": "Someone to Watch Over Me"
+        },
+        {
+          "index": 2,
+          "episode": 22,
+          "title": "11:59"
+        },
+        {
+          "index": 3,
+          "episode": 23,
+          "title": "Relativity"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 24,
+          "title": "Warhead"
+        },
+        {
+          "index": 1,
+          "episode": 25,
+          "title": "Equinox, Part I"
+        }
+      ]
+    },
+    "6": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Equinox, Part II"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Survival Instinct"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Barge of the Dead"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "Tinker, Tenor, Doctor, Spy"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "Alice"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "Riddles"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "Dragon's Teeth"
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "One Small Step"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "title": "The Voyager Conspiracy"
+        },
+        {
+          "index": 1,
+          "episode": 10,
+          "title": "Pathfinder"
+        },
+        {
+          "index": 2,
+          "episode": 11,
+          "title": "Fair Haven"
+        },
+        {
+          "index": 3,
+          "episode": 12,
+          "title": "Blink of an Eye"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "Virtuoso"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "Memorial"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "Tsunkatse"
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "Collective"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 17,
+          "title": "Spirit Folk"
+        },
+        {
+          "index": 1,
+          "episode": 18,
+          "title": "Ashes to Ashes"
+        },
+        {
+          "index": 2,
+          "episode": 19,
+          "title": "Child's Play"
+        },
+        {
+          "index": 3,
+          "episode": 20,
+          "title": "Good Shepherd"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 21,
+          "title": "Live Fast and Prosper"
+        },
+        {
+          "index": 1,
+          "episode": 22,
+          "title": "Muse"
+        },
+        {
+          "index": 2,
+          "episode": 23,
+          "title": "Fury"
+        },
+        {
+          "index": 3,
+          "episode": 24,
+          "title": "Life Line"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 25,
+          "title": "The Haunting of Deck Twelve"
+        },
+        {
+          "index": 1,
+          "episode": 26,
+          "title": "Unimatrix Zero, Part I"
+        }
+      ]
+    },
+    "7": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Unimatrix Zero, Part II"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Imperfection"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Drive"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "Repression"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "Critical Care"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "Inside Man"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "Body and Soul"
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "Nightingale"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "second_episode": 10,
+          "title": "Flesh and Blood",
+          "min_duration": 4800
+        },
+        {
+          "index": 1,
+          "episode": 11,
+          "title": "Shattered"
+        },
+        {
+          "index": 2,
+          "episode": 12,
+          "title": "Lineage"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "Repentance"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "Prophecy"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "The Void"
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "Workforce, Part I"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 17,
+          "title": "Workforce, Part II"
+        },
+        {
+          "index": 1,
+          "episode": 18,
+          "title": "Human Error"
+        },
+        {
+          "index": 2,
+          "episode": 19,
+          "title": "Q2"
+        },
+        {
+          "index": 3,
+          "episode": 20,
+          "title": "Author, Author"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 21,
+          "title": "Friendship One"
+        },
+        {
+          "index": 1,
+          "episode": 22,
+          "title": "Natural Law"
+        },
+        {
+          "index": 2,
+          "episode": 23,
+          "title": "Homestead"
+        },
+        {
+          "index": 3,
+          "episode": 24,
+          "title": "Renaissance Man"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 25,
+          "title": "Endgame",
+          "min_duration": 4800
+        }
+      ]
+    }
+  }
+}

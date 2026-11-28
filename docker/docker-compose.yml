@@ -1,0 +1,39 @@
+services:
+  antigravity-ripping-machine:
+    container_name: antigravity-ripping-machine
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: antigravity/ripping-machine:latest
+    restart: unless-stopped
+    privileged: true
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-UTC}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - PLEX_URL=${PLEX_URL:-http://localhost:32400}
+      - PLEX_TOKEN=${PLEX_TOKEN:-}
+      - MAKEMKV_KEY=${MAKEMKV_KEY:-}
+      - AGRM_API_TOKEN=${AGRM_API_TOKEN:-}
+      - AUTO_EXPORT_THRESHOLD=0.95
+      - REVIEW_MODE=true
+      - TRANSCODE_ENABLED=false
+      - HANDBRAKE_PRESET=H.265 NVENC 1080p
+      - HANDBRAKE_QUALITY=20
+      - ENCODER_TYPE=nvenc
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu, video]
+    volumes:
+      - /dev:/dev
+      # Replace local bind paths with your host/NAS storage paths as needed
+      - ./config:/config
+      - ./staging:/staging
+      - ./media:/media
+    ports:
+      - "8088:8088"

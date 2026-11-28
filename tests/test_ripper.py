@@ -1,0 +1,364 @@
+import pytest
+from pathlib import Path
+from unittest.mock import patch, MagicMock, AsyncMock
+from backend.core.ripper import MakeMKVRipper
+
+def test_check_scrambled_errors_detection():
+    ripper = MakeMKVRipper()
+    
+    mock_dmesg = [
+        "Linux version 6.6.44",
+        "sr 0:0:59:0: [sr2] tag#703 Add. Sense: Read of scrambled sector without authentication",
+        "Buffer I/O error on dev sr2, logical block 1979014, async page read"
+    ]
+    
+    with patch.object(ripper, "_get_dmesg_lines", return_value=mock_dmesg):
+        assert ripper.check_scrambled_errors("/dev/sr2") is True
+        assert ripper.check_scrambled_errors("/dev/sr6") is False
+        assert ripper.check_scrambled_errors("/dev/sr7") is False
+
+def test_check_scrambled_errors_since_baseline():
+    ripper = MakeMKVRipper()
+    
+    # Error occurred in old logs before baseline
+    mock_dmesg = [
+        "sr 0:0:59:0: [sr2] tag#703 Add. Sense: Read of scrambled sector without authentication",
+        "some normal log 1",
+        "some normal log 2"
+    ]
+    
+    with patch.object(ripper, "_get_dmesg_lines", return_value=mock_dmesg):
+        # If baseline is after the error line (line 1), it shouldn't trigger for a new session
+        assert ripper.check_scrambled_errors("/dev/sr2", since_line_count=1) is False
+        # If baseline is 0 (from start), it finds it
+        assert ripper.check_scrambled_errors("/dev/sr2", since_line_count=0) is True
+
+
+@pytest.mark.asyncio
+async def test_ripper_progress_phase1_disc_opening_does_not_spike_100(tmp_path):
+    ripper = MakeMKVRipper()
+    lines = [
+        b'PRGC:5018,0,"Opening DVD disc"\n',
+        b'PRGV:32768,32768,65536\n',
+        b'PRGV:65536,65536,65536\n',  # Phase 1 completes: MUST NOT emit 100%
+        b'PRGC:5028,0,"Saving to MKV file"\n',
+        b'PRGV:0,0,65536\n',
+        b'PRGV:6553,6553,65536\n',   # ~10%
+        b'Saving to title_00.mkv\n',
+        b''
+    ]
+
+    mock_proc = AsyncMock()
+    mock_proc.stdout.readline.side_effect = lines
+    mock_proc.wait = AsyncMock(return_value=0)
+    mock_proc.returncode = 0
+
+    reported_progresses = []
+    def callback(pct, op, eta):
+        reported_progresses.append((pct, op, eta))
+
+    # Create dummy output file so ripper considers it a success
+    out_file = tmp_path / "title_00.mkv"
+    out_file.write_bytes(b"dummy")
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+        with patch("asyncio.sleep", AsyncMock()):
+            files = await ripper.rip_disc("/dev/sr0", tmp_path, progress_callback=callback)
+
+    assert len(files) == 1
+    # Check that while opening disc, progress stayed at 0.0% and ETA was None
+    opening_progresses = [pct for pct, op, eta in reported_progresses if "Opening" in op]
+    assert all(pct == 0.0 for pct in opening_progresses), f"Opening disc had non-zero progress: {opening_progresses}"
+
+    # Check saving progresses
+    saving_progresses = [pct for pct, op, eta in reported_progresses if "Saving" in op]
+    # The last saving progress should be ~10%
+    assert saving_progresses[-1] > 0.0
+    # Must never have spiked to 100% during the rip
+    assert all(pct < 100.0 for pct, op, eta in reported_progresses)
+
+
+@pytest.mark.asyncio
+async def test_ripper_progress_saving_is_monotonic(tmp_path):
+    ripper = MakeMKVRipper()
+    lines = [
+        b'PRGC:5028,0,"Saving to MKV file"\n',
+        b'PRGV:1000,1000,65536\n',
+        b'PRGV:2000,2000,65536\n',
+        # Simulated out-of-order or title reset from stdout
+        b'PRGV:500,1500,65536\n',
+        b'PRGV:3000,3000,65536\n',
+        b'Saving to title_01.mkv\n',
+        b''
+    ]
+
+    mock_proc = AsyncMock()
+    mock_proc.stdout.readline.side_effect = lines
+    mock_proc.wait = AsyncMock(return_value=0)
+    mock_proc.returncode = 0
+
+    reported_progresses = []
+    def callback(pct, op, eta):
+        reported_progresses.append(pct)
+
+    out_file = tmp_path / "title_01.mkv"
+    out_file.write_bytes(b"dummy")
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+        with patch("asyncio.sleep", AsyncMock()):
+            await ripper.rip_disc("/dev/sr0", tmp_path, progress_callback=callback)
+
+    # Progress values must be strictly non-decreasing
+    for i in range(1, len(reported_progresses)):
+        assert reported_progresses[i] >= reported_progresses[i - 1], (
+            f"Progress decreased: {reported_progresses[i-1]} -> {reported_progresses[i]}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_ripper_raises_on_scrambled_sector_with_partial_files(tmp_path):
+    ripper = MakeMKVRipper()
+    lines = [
+        b'TCOUNT:2\n',
+        b'PRGC:5028,0,"Saving to MKV file"\n',
+        b'Saving to title_00.mkv\n',
+        b'MSG:2003,0,1,"Read of scrambled sector without authentication"\n',
+        b''
+    ]
+
+    mock_proc = AsyncMock()
+    mock_proc.stdout.readline.side_effect = lines
+    mock_proc.wait = AsyncMock(return_value=0)
+    mock_proc.returncode = 0
+
+    out_file = tmp_path / "title_00.mkv"
+    out_file.write_bytes(b"dummy")
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+        with patch("asyncio.sleep", AsyncMock()):
+            with pytest.raises(RuntimeError) as exc_info:
+                await ripper.rip_disc("/dev/sr3", tmp_path)
+            assert "Hardware CSS Error" in str(exc_info.value)
+            assert "/dev/sr3" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_ripper_succeeds_even_if_dmesg_has_scrambled_noise(tmp_path):
+    ripper = MakeMKVRipper()
+    lines = [
+        b'TCOUNT:1\n',
+        b'PRGC:5028,0,"Saving to MKV file"\n',
+        b'Saving to title_00.mkv\n',
+        b''
+    ]
+
+    mock_proc = AsyncMock()
+    mock_proc.stdout.readline.side_effect = lines
+    mock_proc.wait = AsyncMock(return_value=0)
+    mock_proc.returncode = 0
+
+    out_file = tmp_path / "title_00.mkv"
+    out_file.write_bytes(b"dummy")
+
+    mock_dmesg = [
+        "sr 0:0:59:0: [sr0] tag#703 Add. Sense: Read of scrambled sector without authentication",
+    ]
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+        with patch("asyncio.sleep", AsyncMock()):
+            with patch.object(ripper, "_get_dmesg_lines", return_value=mock_dmesg):
+                files = await ripper.rip_disc("/dev/sr0", tmp_path)
+                assert len(files) == 1
+
+
+@pytest.mark.asyncio
+async def test_ripper_raises_on_failed_titles(tmp_path):
+    ripper = MakeMKVRipper()
+    lines = [
+        b'PRGC:5028,0,"Saving to MKV file"\n',
+        b'Saving to title_00.mkv\n',
+        b'MSG:5003,0,1,"Failed to save title 1 to file title_01.mkv"\n',
+        b''
+    ]
+
+    mock_proc = AsyncMock()
+    mock_proc.stdout.readline.side_effect = lines
+    mock_proc.wait = AsyncMock(return_value=0)
+    mock_proc.returncode = 0
+
+    out_file = tmp_path / "title_00.mkv"
+    out_file.write_bytes(b"dummy")
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+        with patch("asyncio.sleep", AsyncMock()):
+            with pytest.raises(RuntimeError) as exc_info:
+                await ripper.rip_disc("/dev/sr7", tmp_path)
+            assert "title(s) failed to save" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_ripper_raises_on_missing_qualifying_titles(tmp_path):
+    ripper = MakeMKVRipper()
+    lines = [
+        b'TCOUNT:4\n',
+        b'PRGC:5028,0,"Saving to MKV file"\n',
+        b'Saving to title_00.mkv\n',
+        b'Saving to title_01.mkv\n',
+        b''
+    ]
+
+    mock_proc = AsyncMock()
+    mock_proc.stdout.readline.side_effect = lines
+    mock_proc.wait = AsyncMock(return_value=0)
+    mock_proc.returncode = 0
+
+    (tmp_path / "title_00.mkv").write_bytes(b"dummy")
+    (tmp_path / "title_01.mkv").write_bytes(b"dummy")
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+        with patch("asyncio.sleep", AsyncMock()):
+            with pytest.raises(RuntimeError) as exc_info:
+                await ripper.rip_disc("/dev/sr3", tmp_path)
+            assert "Incomplete extraction" in str(exc_info.value)
+            assert "2 missing" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_ripper_eta_responsive_recovery(tmp_path):
+    ripper = MakeMKVRipper()
+    lines = [
+        b'PRGC:5028,0,"Saving to MKV file"\n',
+        b'PRGV:655,655,65536\n',      # ~1%
+        b'PRGV:1310,1310,65536\n',    # ~2%
+        b'PRGV:13107,13107,65536\n',  # ~20%
+        b'PRGV:19660,19660,65536\n',  # ~30%
+        b'PRGV:32768,32768,65536\n',  # ~50%
+        b'Saving to title_00.mkv\n',
+        b''
+    ]
+
+    cur_time = [1000.0]
+    async def mock_readline():
+        if not lines:
+            return b''
+        cur_time[0] += 12.0
+        return lines.pop(0)
+
+    mock_proc = AsyncMock()
+    mock_proc.stdout.readline = mock_readline
+    mock_proc.wait = AsyncMock(return_value=0)
+    mock_proc.returncode = 0
+
+    (tmp_path / "title_00.mkv").write_bytes(b"dummy")
+
+    reported_etas = []
+    def callback(pct, op, eta):
+        reported_etas.append((pct, eta))
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+        with patch("asyncio.sleep", AsyncMock()):
+            with patch("time.monotonic", side_effect=lambda: cur_time[0]):
+                await ripper.rip_disc("/dev/sr0", tmp_path, progress_callback=callback)
+
+    valid_etas = [eta for pct, eta in reported_etas if eta is not None]
+    assert len(valid_etas) > 0
+    # The calculated ETA should be reasonable (< 500s) and not inflated to thousands of seconds
+    assert valid_etas[-1] < 500
+    # ETA should decrease as progress advances at sustained speed
+    assert valid_etas[-1] <= valid_etas[0]
+
+
+@pytest.mark.asyncio
+async def test_ripper_optical_read_speed_telemetry(tmp_path):
+    import io
+
+    ripper = MakeMKVRipper()
+    lines = [
+        b'PRGC:5028,0,"Saving to MKV file"\n',
+        b'PRGV:655,655,65536\n',      # ~1%
+        b'PRGV:6553,6553,65536\n',    # ~10%
+        b'PRGV:13107,13107,65536\n',  # ~20%
+        b'Saving to title_00.mkv\n',
+        b''
+    ]
+
+    cur_time = [1000.0]
+    byte_count = [0]
+
+    async def mock_readline():
+        if not lines:
+            return b''
+        cur_time[0] += 1.0
+        byte_count[0] += 11 * 1024 * 1024  # ~11 MB/s
+        return lines.pop(0)
+
+    mock_proc = AsyncMock()
+    mock_proc.pid = 99999
+    mock_proc.stdout.readline = mock_readline
+    mock_proc.wait = AsyncMock(return_value=0)
+    mock_proc.returncode = 0
+
+    (tmp_path / "title_00.mkv").write_bytes(b"dummy")
+
+    speeds = []
+    def callback(pct, op, eta, speed_mb=None, speed_mult=None):
+        if speed_mb is not None:
+            speeds.append((speed_mb, speed_mult))
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+        with patch("asyncio.sleep", AsyncMock()):
+            with patch("time.monotonic", side_effect=lambda: cur_time[0]):
+                with patch.object(Path, "exists", return_value=True):
+                    with patch("builtins.open", side_effect=lambda *a, **k: io.StringIO(f"rchar: {byte_count[0]}\n")):
+                        with patch("backend.core.ripper.MakeMKVRipper._resolve_binary", return_value="makemkvcon"):
+                            await ripper.rip_disc("/dev/sr0", tmp_path, progress_callback=callback, disc_type="DVD")
+
+    assert len(speeds) > 0
+    last_speed_mb, last_speed_mult = speeds[-1]
+    # ~11 MB/s
+    assert 9.0 <= last_speed_mb <= 13.0
+    # ~8x DVD (11 / 1.385 = 7.94)
+    assert 6.5 <= last_speed_mult <= 9.5
+
+
+@pytest.mark.asyncio
+async def test_ripper_partial_extraction_error_preserves_saved_and_durations(tmp_path):
+    from backend.core.ripper import PartialExtractionError
+
+    ripper = MakeMKVRipper()
+    lines = [
+        b'TCOUNT:4\n',
+        b'TINFO:0,9,0,"0:22:30"\n',
+        b'TINFO:1,9,0,"0:22:45"\n',
+        b'TINFO:2,9,0,"0:22:20"\n',
+        b'TINFO:3,9,0,"1:30:00"\n',
+        b'PRGC:5028,0,"Saving to MKV file"\n',
+        b'MSG:5003,0,1,"Failed to save title 1 to file GRAVITY_t01.mkv"\n',
+        b'MSG:1003,0,1,"Encountered 22 errors of type \'Read Error\'"\n',
+        b''
+    ]
+
+    mock_proc = AsyncMock()
+    mock_proc.stdout.readline.side_effect = lines
+    mock_proc.wait = AsyncMock(return_value=0)
+    mock_proc.returncode = 0
+
+    (tmp_path / "GRAVITY_t00.mkv").write_bytes(b"ok0")
+    (tmp_path / "GRAVITY_t02.mkv").write_bytes(b"ok2")
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+        with patch("asyncio.sleep", AsyncMock()):
+            with patch("backend.core.ripper.MakeMKVRipper._resolve_binary", return_value="makemkvcon"):
+                with pytest.raises(PartialExtractionError) as exc_info:
+                    await ripper.rip_disc("/dev/sr8", tmp_path)
+
+    err = exc_info.value
+    assert err.is_read_error is True
+    assert err.failed_count == 1
+    assert err.total_titles == 4
+    assert [p.name for p in err.saved_files] == ["GRAVITY_t00.mkv", "GRAVITY_t02.mkv"]
+    assert err.makemkv_titles == {0: 1350, 1: 1365, 2: 1340, 3: 5400}
+
+
+
+

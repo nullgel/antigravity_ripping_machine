@@ -1,0 +1,647 @@
+import pytest
+from pathlib import Path
+from unittest.mock import patch, AsyncMock
+from fastapi.testclient import TestClient
+from backend.api.main import app, job_store, compute_track_changes
+from backend.intelligence.gemini_matcher import IdentificationResult
+
+client = TestClient(app)
+
+@pytest.mark.asyncio
+async def test_reidentify_empty_staging():
+    await job_store.init_db()
+    with patch("backend.api.main.broadcast_ws", new=AsyncMock()), \
+         patch("backend.api.main.emit_log", new=AsyncMock()), \
+         patch.object(job_store, "get_staged_tracks", new=AsyncMock(return_value=[])):
+        res = client.post("/api/staging/reidentify", json={})
+        assert res.status_code == 200
+        data = res.json()
+        assert data["total_checked"] == 0
+        assert data["changed_count"] == 0
+        assert data["unchanged_count"] == 0
+        assert data["changes"] == []
+
+@pytest.mark.asyncio
+async def test_reidentify_batch_with_changes():
+    await job_store.init_db()
+    job_id = "job_reid_test"
+    track_id = "track_reid_test"
+
+    test_track = {
+        "id": track_id,
+        "job_id": job_id,
+        "disc_label": "STAR_TREK_TNG_D1",
+        "track_index": 0,
+        "duration_seconds": 2700,
+        "raw_filename": "title_t00.mkv",
+        "raw_path": "/tmp/test.mkv",
+        "canonical_show": "Star Trek: The Next Generation",
+        "canonical_season": 1,
+        "canonical_episode": 1,
+        "canonical_title": "Encounter at Farpoint (Part 1)",
+        "second_episode": None,
+        "second_title": None,
+        "status": "staged"
+    }
+
+    mock_match = {
+        "track_id": track_id,
+        "confidence": 0.98,
+        "canonical_show": "Star Trek: The Next Generation",
+        "canonical_season": 1,
+        "canonical_episode": 2,
+        "canonical_title": "The Naked Now",
+        "second_episode": None,
+        "second_title": None,
+        "reasoning": "Testing re-identification override",
+        "method": "deterministic"
+    }
+
+    with patch("backend.api.main.broadcast_ws", new=AsyncMock()) as mock_ws, \
+         patch("backend.api.main.emit_log", new=AsyncMock()), \
+         patch.object(job_store, "get_staged_tracks", new=AsyncMock(return_value=[test_track])), \
+         patch.object(job_store, "update_track", new=AsyncMock()), \
+         patch("backend.api.main.metadata_fetcher.boxset_registry", None), \
+         patch("backend.api.main.metadata_fetcher.get_canonical_episodes", new=AsyncMock(return_value=[])), \
+         patch("backend.api.main.metadata_fetcher.map_disc_tracks_deterministically", return_value=[mock_match]):
+
+        res = client.post("/api/staging/reidentify", json={})
+        assert res.status_code == 200
+        data = res.json()
+        assert data["total_checked"] == 1
+        assert data["changed_count"] == 1
+        assert data["unchanged_count"] == 0
+        
+        # Verify change details
+        assert len(data["changes"]) == 1
+        change = data["changes"][0]
+        assert change["track_id"] == track_id
+        assert change["disc_label"] == "STAR_TREK_TNG_D1"
+        assert change["old"]["episode"] == 1
+        assert change["new"]["episode"] == 2
+        assert change["new"]["title"] == "The Naked Now"
+        assert "episode" in change["changed_fields"]
+        assert "title" in change["changed_fields"]
+
+        # Verify broadcast_ws was invoked with reidentify_summary
+        summary_broadcast = any(
+            call.args[0] == "reidentify_summary" and call.args[1]["changed_count"] == 1
+            for call in mock_ws.call_args_list
+        )
+        assert summary_broadcast is True
+
+@pytest.mark.asyncio
+async def test_reidentify_single_track(tmp_path: Path):
+    await job_store.init_db()
+    job_id = "job_reid_single"
+    track_id = "track_reid_single"
+    test_file = tmp_path / "test1.mkv"
+    test_file.write_text("video")
+
+    try:
+        await job_store.create_job(job_id, "STAR_TREK_TNG_D2", "DVD", "/dev/sr0")
+        await job_store.add_track(
+            track_id=track_id,
+            job_id=job_id,
+            track_index=1,
+            duration_sec=2700,
+            raw_filename="title_t01.mkv",
+            raw_path=str(test_file)
+        )
+        await job_store.update_track(
+            track_id,
+            canonical_show="Star Trek: The Next Generation",
+            canonical_season=1,
+            canonical_episode=3,
+            canonical_title="Code of Honor",
+            status="staged"
+        )
+
+        mock_match = {
+            "track_id": track_id,
+            "confidence": 0.95,
+            "canonical_show": "Star Trek: The Next Generation",
+            "canonical_season": 1,
+            "canonical_episode": 3,
+            "canonical_title": "Code of Honor",
+            "second_episode": None,
+            "second_title": None,
+            "reasoning": "Confirmed accurate match",
+            "method": "deterministic"
+        }
+
+        with patch("backend.api.main.broadcast_ws", new=AsyncMock()) as mock_ws, \
+             patch("backend.api.main.emit_log", new=AsyncMock()), \
+             patch("backend.api.main.metadata_fetcher.boxset_registry", None), \
+             patch("backend.api.main.metadata_fetcher.get_canonical_episodes", new=AsyncMock(return_value=[{"episode": 3, "title": "Code of Honor"}])), \
+             patch("backend.api.main.metadata_fetcher.map_disc_tracks_deterministically", return_value=[mock_match]):
+
+            res = client.post("/api/staging/reidentify", json={"track_id": track_id})
+            assert res.status_code == 200
+            data = res.json()
+            assert data["total_checked"] == 1
+            assert data["changed_count"] == 0
+            assert data["unchanged_count"] == 1
+            assert data["changes"] == []
+
+            summary_broadcast = any(
+                call.args[0] == "reidentify_summary" and call.args[1]["unchanged_count"] == 1
+                for call in mock_ws.call_args_list
+            )
+            assert summary_broadcast is True
+    finally:
+        async with job_store.get_connection() as db:
+            await db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+            await db.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
+            await db.commit()
+
+
+def test_compute_track_changes_unit():
+    # 1. TV Series premiere year enrichment from None should NOT register as changed
+    old_tv = {
+        "show": "The Critic",
+        "season": 1,
+        "episode": 1,
+        "title": "Pilot",
+        "media_type": "tv",
+        "year": None,
+        "status": "staged"
+    }
+    new_tv = {
+        "show": "The Critic",
+        "season": 1,
+        "episode": 1,
+        "title": "Pilot",
+        "media_type": "tv",
+        "year": 1994,
+        "status": "staged"
+    }
+    assert compute_track_changes(old_tv, new_tv) == []
+
+    # 2. Curly quotes vs straight quotes and whitespace normalization
+    old_quotes = {
+        "show": "Home Movies",
+        "season": 1,
+        "episode": 1,
+        "title": "Get Away From My Mom",
+        "media_type": "tv",
+        "status": "staged"
+    }
+    new_quotes = {
+        "show": "Home Movies",
+        "season": 1,
+        "episode": 1,
+        "title": "Get  Away From My Mom",
+        "media_type": "tv",
+        "status": "staged"
+    }
+    assert compute_track_changes(old_quotes, new_quotes) == []
+
+    # 3. True change in episode and title
+    new_diff_ep = dict(old_tv, episode=2, title="Miserable")
+    assert sorted(compute_track_changes(old_tv, new_diff_ep)) == ["episode", "title"]
+
+    # 4. Status change (e.g. staged to ignored)
+    new_ignored = dict(old_tv, status="ignored")
+    assert compute_track_changes(old_tv, new_ignored) == ["status"]
+
+    # 5. Media type change (e.g. TV to Movie)
+    movie_track = dict(old_tv, media_type="movie", season=None, episode=None)
+    assert sorted(compute_track_changes(old_tv, movie_track)) == ["episode", "media_type", "season"]
+
+    # 6. Movie release year change
+    old_movie = {"show": "Serenity", "media_type": "movie", "year": 2005, "status": "staged"}
+    new_movie = {"show": "Serenity", "media_type": "movie", "year": 2006, "status": "staged"}
+    assert compute_track_changes(old_movie, new_movie) == ["year"]
+
+
+@pytest.mark.asyncio
+async def test_reidentify_all_ai_with_year_enrichment():
+    await job_store.init_db()
+    job_id = "job_reid_ai_year"
+    track_id = "track_reid_ai_year"
+
+    test_track = {
+        "id": track_id,
+        "job_id": job_id,
+        "disc_label": "THE_CRITIC_D1",
+        "track_index": 0,
+        "duration_seconds": 1320,
+        "raw_filename": "title_t00.mkv",
+        "raw_path": "/tmp/test.mkv",
+        "canonical_show": "The Critic",
+        "canonical_season": 1,
+        "canonical_episode": 1,
+        "canonical_title": "Pilot",
+        "second_episode": None,
+        "second_title": None,
+        "media_type": "tv",
+        "year": None,
+        "status": "staged"
+    }
+
+    ai_match = IdentificationResult(
+        track_id=track_id,
+        show_title="The Critic",
+        season=1,
+        episode=1,
+        episode_title="Pilot",
+        confidence=0.99,
+        media_type="tv",
+        year=1994,
+        reasoning="Matched Pilot exactly"
+    )
+
+    with patch("backend.api.main.broadcast_ws", new=AsyncMock()) as mock_ws, \
+         patch("backend.api.main.emit_log", new=AsyncMock()), \
+         patch("backend.api.main.settings.gemini_api_key", "mock-key"), \
+         patch.object(job_store, "get_staged_tracks", new=AsyncMock(return_value=[test_track])), \
+         patch.object(job_store, "update_track", new=AsyncMock()) as mock_update, \
+         patch("backend.api.main.metadata_fetcher.boxset_registry", None), \
+         patch("backend.api.main.metadata_fetcher.get_canonical_episodes", new=AsyncMock(return_value=[])), \
+         patch("backend.api.main.gemini_matcher.match_tracks_batch", new=AsyncMock(return_value=[ai_match])):
+
+        res = client.post("/api/staging/reidentify", json={"use_ai": True})
+        assert res.status_code == 200
+        data = res.json()
+        assert data["total_checked"] == 1
+        assert data["changed_count"] == 0
+        assert data["unchanged_count"] == 1
+        assert data["changes"] == []
+
+        # Confirm update_track was called to save year=1994 in DB without reporting false change
+        mock_update.assert_awaited_once()
+        _, kwargs = mock_update.call_args
+        assert kwargs["year"] == 1994
+
+
+@pytest.mark.asyncio
+async def test_gemini_matcher_handles_none_episode_summary_and_runtime():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from backend.api.main import _is_skipped_playall_or_unlinked_dup
+    from backend.intelligence.gemini_matcher import GeminiMatcher
+    from backend.intelligence.metadata_fetcher import MetadataFetcher
+
+    # 1. MetadataFetcher normalizes None summary/runtime fields from TVMaze
+    fetcher = MetadataFetcher()
+    show_info = fetcher._build_show_info({
+        "id": 999,
+        "name": "The Ren & Stimpy Show",
+        "premiered": "1991-08-11",
+        "summary": None,
+        "type": "Animation",
+        "genres": ["Comedy"],
+        "_embedded": {
+            "episodes": [
+                {"season": 1, "number": 3, "name": "Robin Höek", "summary": None, "runtime": None},
+                {"season": 2, "number": 1, "name": "In the Army", "summary": None, "runtime": 25},
+            ]
+        },
+    })
+    assert show_info["summary"] == ""
+    assert show_info["episodes"][0]["summary"] == ""
+    assert show_info["episodes"][0]["runtime"] == 0
+
+    # 2. GeminiMatcher methods tolerate raw None values in canonical_episodes and subtitles_sample
+    matcher = GeminiMatcher(api_key="")
+    matcher.api_key = "test-key"
+    mock_client = MagicMock()
+    matcher.client = mock_client
+
+    raw_eps = [
+        {"season": 1, "episode": 3, "title": "Robin Höek", "summary": None, "runtime": None},
+        {"season": 2, "episode": 1, "title": "In the Army", "summary": None, "runtime": 25},
+    ]
+
+    mock_client.models.generate_content.return_value = SimpleNamespace(
+        text='[{"track_id": "t1", "media_type": "tv", "show_title": "The Ren & Stimpy Show", '
+             '"season": 2, "episode": 1, "episode_title": "In the Army", "confidence": 0.80, '
+             '"is_multi_segment": false, "reasoning": "Matched multi-season disc"}]'
+    )
+    batch_res = await matcher.match_tracks_batch(
+        show_hint="The Ren & Stimpy Show",
+        season_hint=1,
+        tracks=[{"track_id": "t1", "track_index": 0, "duration_seconds": 1320, "subtitles_sample": None}],
+        canonical_episodes=raw_eps,
+    )
+    assert len(batch_res) == 1
+    assert batch_res[0].season == 2  # Not clamped back to season 1 on multi-season catalog
+
+    mock_client.models.generate_content.return_value = SimpleNamespace(
+        text='{"media_type": "movie", "show_title": "Test", "season": null, "episode": null, '
+             '"episode_title": "Test", "confidence": 0.95, "is_multi_segment": false, "reasoning": "Movie"}'
+    )
+    single_res = await matcher.match_track(
+        show_hint="Test",
+        season_hint=None,
+        track_index=0,
+        duration_seconds=5400,
+        subtitles_sample=None,
+        title_card_images=[],
+        canonical_episodes=raw_eps,
+    )
+    assert single_res.media_type == "movie"
+
+    # 3. _is_skipped_playall_or_unlinked_dup excludes missing-file duplicates & Play-Alls
+    assert _is_skipped_playall_or_unlinked_dup({"canonical_title": "Play All Compilation (Skipped)"}) is True
+    assert _is_skipped_playall_or_unlinked_dup({
+        "canonical_title": "Duplicate Play-All Track (B1_t01.mkv)",
+        "transcode_path": None,
+        "raw_path": "/nonexistent/B1_t01.mkv",
+    }) is True
+    assert _is_skipped_playall_or_unlinked_dup({
+        "canonical_title": "Fire Dogs",
+        "transcode_path": "/staging/transcoded/f653d90d_A1_t00_h265.mkv",
+    }) is False
+
+
+@pytest.mark.asyncio
+async def test_ai_match_excludes_split_marathon_parent_tracks(tmp_path: Path):
+    """Both Disc and All AI Matching send only split child tracks, never the marathon parent."""
+    from backend.api.main import reidentify_disc_tracks, reidentify_all_staged_tracks
+
+    await job_store.init_db()
+    job_split_id = "job_split_parent_test"
+    job_ign_id = "job_split_ignored_test"
+    parent_split_id = f"{job_split_id}_t01"
+    child1_id = f"{job_split_id}_s01e01"
+    child2_id = f"{job_split_id}_s01e02"
+    parent_ign_id = f"{job_ign_id}_t01"
+    child3_id = f"{job_ign_id}_s01e01"
+
+    parent_file = tmp_path / "A1_t00.mkv"
+    parent_file.write_text("marathon")
+    child_files = []
+    for i in range(1, 4):
+        f = tmp_path / f"child_{i}.mkv"
+        f.write_text("episode")
+        child_files.append(f)
+
+    try:
+        await job_store.create_job(job_split_id, "PINK_PANTHER_CARTOONS_DISK_3", "DVD", "/dev/sr0")
+        await job_store.add_track(
+            track_id=parent_split_id,
+            job_id=job_split_id,
+            track_index=0,
+            duration_sec=10000,
+            raw_filename="A1_t00.mkv",
+            raw_path=str(parent_file),
+        )
+        await job_store.split_track(parent_split_id, [
+            {
+                "id": child1_id,
+                "job_id": job_split_id,
+                "track_index": 0,
+                "duration_seconds": 380,
+                "raw_filename": f"{job_split_id}_t01_s01e01.mkv",
+                "raw_path": str(child_files[0]),
+                "transcode_path": str(child_files[0]),
+                "canonical_show": "The Pink Panther Show",
+                "canonical_season": 1,
+                "canonical_episode": 1,
+                "canonical_title": "Episode 1",
+                "reasoning": "Split from marathon track by chapter markers (1-1)",
+            },
+            {
+                "id": child2_id,
+                "job_id": job_split_id,
+                "track_index": 1,
+                "duration_seconds": 385,
+                "raw_filename": f"{job_split_id}_t02_s01e02.mkv",
+                "raw_path": str(child_files[1]),
+                "transcode_path": str(child_files[1]),
+                "canonical_show": "The Pink Panther Show",
+                "canonical_season": 1,
+                "canonical_episode": 2,
+                "canonical_title": "Episode 2",
+                "reasoning": "Split from marathon track by chapter markers (2-2)",
+            },
+        ])
+
+        await job_store.create_job(job_ign_id, "PINK_PANTHER_CARTOONS_DISK_2", "DVD", "/dev/sr1")
+        await job_store.add_track(
+            track_id=parent_ign_id,
+            job_id=job_ign_id,
+            track_index=0,
+            duration_sec=10124,
+            raw_filename="A1_t00.mkv",
+            raw_path=str(parent_file),
+        )
+        await job_store.split_track(parent_ign_id, [
+            {
+                "id": child3_id,
+                "job_id": job_ign_id,
+                "track_index": 0,
+                "duration_seconds": 370,
+                "raw_filename": f"{job_ign_id}_t01_s01e01.mkv",
+                "raw_path": str(child_files[2]),
+                "transcode_path": str(child_files[2]),
+                "canonical_show": "The Pink Panther Show",
+                "canonical_season": 1,
+                "canonical_episode": 3,
+                "canonical_title": "Episode 3",
+                "reasoning": "Split from marathon track by chapter markers (1-1)",
+            },
+        ])
+        # Simulate marathon parent overwritten to 'ignored' alongside split children
+        await job_store.update_track(parent_ign_id, status="ignored", canonical_title="Play All Compilation")
+
+        seen_batches = []
+
+        async def _fake_match_tracks_batch(*, show_hint, season_hint, tracks, canonical_episodes, progress_callback=None):
+            seen_batches.append([t["track_id"] for t in tracks])
+            return [
+                IdentificationResult(
+                    track_id=t["track_id"],
+                    show_title="The Pink Panther Show",
+                    season=1,
+                    episode=idx + 1,
+                    episode_title=f"Matched {idx + 1}",
+                    confidence=0.95,
+                    media_type="tv",
+                    reasoning="Matched short split track",
+                )
+                for idx, t in enumerate(tracks)
+            ]
+
+        staged_children = [
+            await job_store.get_track(child1_id),
+            await job_store.get_track(child2_id),
+            await job_store.get_track(child3_id),
+        ]
+        for sc, lbl in zip(staged_children, ["PINK_PANTHER_CARTOONS_DISK_3", "PINK_PANTHER_CARTOONS_DISK_3", "PINK_PANTHER_CARTOONS_DISK_2"]):
+            sc["disc_label"] = lbl
+
+        with patch("backend.api.main.broadcast_ws", new=AsyncMock()), \
+             patch("backend.api.main.emit_log", new=AsyncMock()), \
+             patch("backend.api.main.settings.gemini_api_key", "mock-key"), \
+             patch("backend.api.main.metadata_fetcher.boxset_registry", None), \
+             patch("backend.api.main.metadata_fetcher.get_canonical_episodes", new=AsyncMock(return_value=[])), \
+             patch("backend.api.main.media_analyzer.extract_thumbnail", new=AsyncMock()), \
+             patch("backend.api.main.media_analyzer.extract_title_card_frames", new=AsyncMock(return_value=[])), \
+             patch("backend.api.main.media_analyzer.extract_subtitles_sample", new=AsyncMock(return_value="")), \
+             patch("backend.api.main.gemini_matcher.match_tracks_batch", side_effect=_fake_match_tracks_batch), \
+             patch.object(job_store, "get_staged_tracks", new=AsyncMock(return_value=staged_children)):
+
+            # 1. AI Match Disc on job with status='split' parent
+            seen_batches.clear()
+            res_disc_split = await reidentify_disc_tracks(job_id=job_split_id, use_ai=True)
+            assert res_disc_split["total_checked"] == 2
+            assert seen_batches == [[child1_id, child2_id]]
+            assert (await job_store.get_track(parent_split_id))["status"] == "split"
+
+            # 2. AI Match Disc on job with status='ignored' marathon parent + split child
+            seen_batches.clear()
+            res_disc_ign = await reidentify_disc_tracks(job_id=job_ign_id, use_ai=True)
+            assert res_disc_ign["total_checked"] == 1
+            assert seen_batches == [[child3_id]]
+
+            # 3. AI Match All across both discs
+            seen_batches.clear()
+            res_all = await reidentify_all_staged_tracks(use_ai=True)
+            assert res_all["total_checked"] == 3
+            assert seen_batches == [[child1_id, child2_id], [child3_id]]
+            assert (await job_store.get_track(parent_split_id))["status"] == "split"
+    finally:
+        async with job_store.get_connection() as db:
+            await db.execute("DELETE FROM tracks WHERE job_id IN (?, ?)", (job_split_id, job_ign_id))
+            await db.execute("DELETE FROM jobs WHERE id IN (?, ?)", (job_split_id, job_ign_id))
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_partial_disc_smart_resume_and_single_track_context(tmp_path: Path):
+    """
+    AI Match Disc resumes only placeholder tracks on partially identified discs, passes sibling
+    claimed episodes and show name, and single-track AI Match passes sibling context and never
+    returns empty ai_error on TimeoutError().
+    """
+    import asyncio
+    from backend.api.main import reidentify_disc_tracks, reidentify_single_track
+
+    await job_store.init_db()
+    job_id = "job_partial_resume"
+    t1_id = f"{job_id}_s01e01"
+    t2_id = f"{job_id}_s01e17"
+    t3_id = f"{job_id}_s01e18"
+
+    vid = tmp_path / "ep.mkv"
+    vid.write_text("video")
+
+    try:
+        await job_store.create_job(job_id, "PINK_PANTHER_CARTOONS_DISK_3", "DVD", "/dev/sr0")
+        for idx, (tid, title, show, season, ep, reasoning) in enumerate([
+            (t1_id, "Pinkcome Tax", "The Pink Panther", 5, 19, "Gemini matched S05E19"),
+            (t2_id, "Episode 17", "Pink Panther Cartoons Disk", 1, 17, "Split from marathon track by chapter markers (17-17)"),
+            (t3_id, "Episode 18", "Pink Panther Cartoons Disk", 1, 18, "Split from marathon track by chapter markers (18-18)"),
+        ]):
+            await job_store.add_track(
+                track_id=tid,
+                job_id=job_id,
+                track_index=idx,
+                duration_sec=388,
+                raw_filename=f"{job_id}_t{idx+1:02d}_s01e{idx+1:02d}.mkv",
+                raw_path=str(vid),
+            )
+            await job_store.update_track(
+                tid,
+                canonical_show=show,
+                canonical_season=season,
+                canonical_episode=ep,
+                canonical_title=title,
+                reasoning=reasoning,
+                transcode_path=str(vid),
+                status="staged",
+            )
+
+        batch_calls = []
+
+        async def _fake_batch(*, show_hint, season_hint, tracks, canonical_episodes, progress_callback=None, initial_claimed_episodes=None):
+            batch_calls.append({
+                "show_hint": show_hint,
+                "track_ids": [t["track_id"] for t in tracks],
+                "initial_claimed": list(initial_claimed_episodes or []),
+            })
+            return [
+                IdentificationResult(
+                    track_id=t["track_id"],
+                    show_title="The Pink Panther",
+                    season=7,
+                    episode=9 + i,
+                    episode_title=f"Recovered {9 + i}",
+                    confidence=0.98,
+                    media_type="tv",
+                    reasoning="Title card OCR",
+                )
+                for i, t in enumerate(tracks)
+            ]
+
+        single_calls = []
+
+        async def _fake_single(**kwargs):
+            single_calls.append(kwargs)
+            return IdentificationResult(
+                show_title="The Pink Panther",
+                season=7,
+                episode=9,
+                episode_title="Pink 8 Ball",
+                confidence=0.99,
+                media_type="tv",
+                reasoning="Title card Pink 8 Ball",
+            )
+
+        with patch("backend.api.main.broadcast_ws", new=AsyncMock()), \
+             patch("backend.api.main.emit_log", new=AsyncMock()), \
+             patch("backend.api.main.settings.gemini_api_key", "mock-key"), \
+             patch("backend.api.main.metadata_fetcher.boxset_registry", None), \
+             patch("backend.api.main.metadata_fetcher.get_canonical_episodes", new=AsyncMock(return_value=[])), \
+             patch("backend.api.main.media_analyzer.extract_thumbnail", new=AsyncMock()), \
+             patch("backend.api.main.media_analyzer.extract_title_card_frames", new=AsyncMock(return_value=[])), \
+             patch("backend.api.main.media_analyzer.extract_subtitles_sample", new=AsyncMock(return_value="")), \
+             patch("backend.api.main.gemini_matcher.match_tracks_batch", side_effect=_fake_batch), \
+             patch("backend.api.main.gemini_matcher.match_track", side_effect=_fake_single):
+
+            # 1. Single-track AI Match on t2 passes identified sibling context ('Pinkcome Tax') + show name
+            single_calls.clear()
+            res_single = await reidentify_single_track(t2_id, use_ai=True)
+            assert res_single["status"] == "completed"
+            assert single_calls[0]["show_hint"] == "The Pink Panther"
+            assert single_calls[0]["already_claimed_episodes"] == ["S05E19: 'Pinkcome Tax' (Track #1)"]
+
+            # 2. Partial disc (t1 & t2 identified, t3 still placeholder) skips identified tracks and evaluates only [t3]
+            batch_calls.clear()
+            await reidentify_disc_tracks(job_id=job_id, use_ai=True)
+            assert len(batch_calls) == 1
+            assert batch_calls[0]["track_ids"] == [t3_id]
+            assert batch_calls[0]["show_hint"] == "The Pink Panther"
+            assert batch_calls[0]["initial_claimed"] == [
+                "S05E19: 'Pinkcome Tax' (Track #1)",
+                "S07E09: 'Pink 8 Ball' (Track #2)",
+            ]
+
+            # 3. Once all tracks are identified, re-running AI Match Disc evaluates all 3 tracks
+            batch_calls.clear()
+            await reidentify_disc_tracks(job_id=job_id, use_ai=True)
+            assert batch_calls[0]["track_ids"] == [t1_id, t2_id, t3_id]
+            assert batch_calls[0]["initial_claimed"] == []
+
+        # 4. Bare asyncio.TimeoutError() (str(e) == "") still surfaces status='error'
+        with patch("backend.api.main.broadcast_ws", new=AsyncMock()), \
+             patch("backend.api.main.emit_log", new=AsyncMock()), \
+             patch("backend.api.main.settings.gemini_api_key", "mock-key"), \
+             patch("backend.api.main.metadata_fetcher.boxset_registry", None), \
+             patch("backend.api.main.metadata_fetcher.get_canonical_episodes", new=AsyncMock(return_value=[])), \
+             patch("backend.api.main.media_analyzer.extract_thumbnail", new=AsyncMock()), \
+             patch("backend.api.main.media_analyzer.extract_title_card_frames", new=AsyncMock(return_value=[])), \
+             patch("backend.api.main.media_analyzer.extract_subtitles_sample", new=AsyncMock(return_value="")), \
+             patch("backend.api.main.gemini_matcher.match_track", side_effect=asyncio.TimeoutError()):
+            res_err = await reidentify_single_track(t2_id, use_ai=True)
+            assert res_err["status"] == "error"
+            assert res_err["error"] == "TimeoutError"
+    finally:
+        async with job_store.get_connection() as db:
+            await db.execute("DELETE FROM tracks WHERE job_id = ?", (job_id,))
+            await db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+            await db.commit()
+

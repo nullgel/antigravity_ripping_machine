@@ -1,0 +1,826 @@
+import pytest
+import json
+from unittest.mock import patch, AsyncMock
+from backend.core.transcoder import HandBrakeTranscoder
+
+@pytest.mark.asyncio
+async def test_scan_dvd_titles():
+    transcoder = HandBrakeTranscoder()
+    
+    sample_json = {
+        "TitleList": [
+            {
+                "Index": 1,
+                "Name": "Star Trek TNG S1E1",
+                "Duration": {"Hours": 1, "Minutes": 31, "Seconds": 13}
+            },
+            {
+                "Index": 2,
+                "Name": "Short Promo",
+                "Duration": {"Hours": 0, "Minutes": 1, "Seconds": 10}
+            }
+        ]
+    }
+    
+    mock_stdout = f"Opening drive...\nJSON Title Set:\n{json.dumps(sample_json)}\nDone.".encode("utf-8")
+    
+    with patch("asyncio.create_subprocess_exec") as mock_exec:
+        mock_proc = AsyncMock()
+        mock_proc.communicate.return_value = (mock_stdout, b"")
+        mock_proc.returncode = 0
+        mock_exec.return_value = mock_proc
+        
+        # Minimum duration 120s should filter out the 70s promo and keep the 5473s title
+        titles = await transcoder.scan_dvd_titles("/dev/sr2", min_duration_sec=120)
+        assert len(titles) == 1
+        assert titles[0]["index"] == 1
+        assert titles[0]["duration_seconds"] == 5473
+
+
+@pytest.mark.asyncio
+async def test_rip_dvd_titles(tmp_path):
+    transcoder = HandBrakeTranscoder()
+    titles = [{"index": 1, "duration_seconds": 3600, "name": "Title 1"}]
+
+    with patch.object(transcoder, "scan_dvd_titles", return_value=titles):
+        with patch("asyncio.create_subprocess_exec") as mock_exec:
+            mock_proc = AsyncMock()
+            mock_proc.stdout.readline.side_effect = [
+                b"Encoding: task 1 of 1, 50.0 % (120.0 fps, avg 115.0 fps, ETA 00h01m30s)\n",
+                b""
+            ]
+            mock_proc.wait = AsyncMock(return_value=0)
+            mock_proc.returncode = 0
+            mock_exec.return_value = mock_proc
+
+            out_dir = tmp_path / "raw"
+            out_file = out_dir / "title_01.mkv"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            # Create a mock file > 10MB so it's recognized as successfully ripped
+            out_file.write_bytes(b"0" * (11 * 1024 * 1024))
+
+            ripped = await transcoder.rip_dvd_titles("/dev/sr2", out_dir, min_duration_sec=120)
+            assert len(ripped) == 1
+            assert ripped[0] == out_file
+            assert mock_exec.called
+            # Ensure preset and audio passthrough were passed
+            call_args = mock_exec.call_args[0]
+            assert "--preset" in call_args
+            assert "--aencoder" in call_args
+            assert "copy" in call_args
+            assert "--audio-copy-mask" in call_args
+            assert "--audio-fallback" in call_args
+
+
+@pytest.mark.asyncio
+async def test_rip_dvd_titles_numa_pinning(tmp_path):
+    mock_nodes = [
+        {"node_id": 0, "cpulist": "0,2,4,6", "pool_spec": "+,-"},
+        {"node_id": 1, "cpulist": "1,3,5,7", "pool_spec": "-,+"},
+    ]
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=mock_nodes):
+        with patch("shutil.which", return_value="/usr/bin/taskset"):
+            tx = HandBrakeTranscoder(encoder_type="cpu", max_cpu_transcodes=2)
+            titles = [{"index": 1, "duration_seconds": 3600, "name": "Title 1"}]
+
+            with patch.object(tx, "scan_dvd_titles", return_value=titles):
+                with patch("asyncio.create_subprocess_exec") as mock_exec:
+                    mock_proc = AsyncMock()
+                    mock_proc.stdout.readline.side_effect = [
+                        b"Encoding: task 1 of 1, 50.0 % (120.0 fps, avg 115.0 fps, ETA 00h01m30s)\n",
+                        b""
+                    ]
+                    mock_proc.wait = AsyncMock(return_value=0)
+                    mock_proc.returncode = 0
+                    mock_exec.return_value = mock_proc
+
+                    out_dir = tmp_path / "raw"
+                    out_file = out_dir / "title_01.mkv"
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    out_file.write_bytes(b"0" * (11 * 1024 * 1024))
+
+                    ripped = await tx.rip_dvd_titles("/dev/sr2", out_dir, min_duration_sec=120)
+                    assert len(ripped) == 1
+                    assert ripped[0] == out_file
+                    assert mock_exec.called
+                    call_args = mock_exec.call_args[0]
+                    assert call_args[0] == "taskset"
+                    assert call_args[1] == "-c"
+                    assert call_args[2] == "0,2,4,6"
+                    assert "--encopts" in call_args
+                    enc_idx = call_args.index("--encopts")
+                    assert "pools=+,-" in call_args[enc_idx + 1]
+                    assert tx._cpu_slot_queue.qsize() == 2
+
+
+def test_audio_passthrough_build_command(tmp_path):
+    transcoder_default = HandBrakeTranscoder()
+    cmd_default = transcoder_default.build_command(tmp_path / "in.mkv", tmp_path / "out.mkv")
+    assert "--aencoder" in cmd_default
+    idx = cmd_default.index("--aencoder")
+    assert cmd_default[idx + 1] == "copy"
+    assert "--audio-copy-mask" in cmd_default
+    assert "--audio-fallback" in cmd_default
+
+    assert "--audio-lang-list" in cmd_default
+    lang_idx = cmd_default.index("--audio-lang-list")
+    assert cmd_default[lang_idx + 1] == "eng,und,any"
+    assert "--first-audio" in cmd_default
+
+    cmd_commentary = transcoder_default.build_command(tmp_path / "in.mkv", tmp_path / "out.mkv", include_commentary=True)
+    assert "--audio-lang-list" in cmd_commentary
+    assert "--all-audio" in cmd_commentary
+
+    transcoder_disabled = HandBrakeTranscoder(audio_passthrough=False)
+    cmd_disabled = transcoder_disabled.build_command(tmp_path / "in.mkv", tmp_path / "out.mkv")
+    assert "--aencoder" not in cmd_disabled
+    assert "--audio-copy-mask" not in cmd_disabled
+
+
+def test_detelecine_and_encoder_tune(tmp_path):
+    # Default builds command with --detelecine
+    tx = HandBrakeTranscoder(encoder_type="cpu")
+    cmd = tx.build_command(tmp_path / "in.mkv", tmp_path / "out.mkv")
+    assert "--detelecine" in cmd
+    assert "--comb-detect" in cmd
+    assert "--decomb" in cmd
+    assert "--encoder-tune" not in cmd
+
+    # CPU encoder with animated series hint
+    cmd_anim = tx.build_command(tmp_path / "in.mkv", tmp_path / "out.mkv", series_hint="Futurama")
+    assert "--encoder-tune" in cmd_anim
+    tune_idx = cmd_anim.index("--encoder-tune")
+    assert cmd_anim[tune_idx + 1] == "animation"
+    assert "--detelecine" not in cmd_anim
+    assert "--comb-detect=permissive" in cmd_anim
+    assert "--decomb=eedi2" in cmd_anim
+
+    # CPU encoder with live-action series hint (Parks and Recreation)
+    cmd_live = tx.build_command(tmp_path / "in.mkv", tmp_path / "out.mkv", series_hint="Parks and Recreation")
+    assert "--encoder-tune" not in cmd_live
+    assert "--detelecine" in cmd_live
+    assert "--comb-detect" in cmd_live
+    assert "--decomb" in cmd_live
+
+    # NVENC encoder ignores --encoder-tune
+    tx_nvenc = HandBrakeTranscoder(encoder_type="nvenc")
+    cmd_nvenc = tx_nvenc.build_command(tmp_path / "in.mkv", tmp_path / "out.mkv", series_hint="Futurama")
+    assert "--detelecine" not in cmd_nvenc
+    assert "--encoder-tune" not in cmd_nvenc
+
+
+def test_detect_numa_nodes():
+    from backend.core.transcoder import detect_numa_nodes
+    with patch("glob.glob", return_value=["/sys/devices/system/node/node0", "/sys/devices/system/node/node1"]):
+        with patch("os.path.exists", return_value=True):
+            def mock_open_file(path, *args, **kwargs):
+                from unittest.mock import mock_open
+                if "node0" in path:
+                    return mock_open(read_data="0,2,4,6,8,10,12,14\n")()
+                return mock_open(read_data="1,3,5,7,9,11,13,15\n")()
+
+            with patch("builtins.open", side_effect=mock_open_file):
+                nodes = detect_numa_nodes()
+                assert len(nodes) == 2
+                assert nodes[0]["node_id"] == 0
+                assert nodes[0]["cpulist"] == "0,2,4,6,8,10,12,14"
+                assert nodes[1]["node_id"] == 1
+                assert nodes[1]["cpulist"] == "1,3,5,7,9,11,13,15"
+
+
+def test_numa_build_command_pools(tmp_path):
+    tx = HandBrakeTranscoder(encoder_type="cpu")
+    slot = {"node_id": 0, "cpulist": "0,2,4", "pool_spec": "+,-"}
+    cmd = tx.build_command(tmp_path / "in.mkv", tmp_path / "out.mkv", slot=slot)
+    assert "--encopts" in cmd
+    idx = cmd.index("--encopts")
+    assert "pools=+,-" in cmd[idx + 1]
+
+
+@pytest.mark.asyncio
+async def test_transcode_track_numa_pinning(tmp_path):
+    mock_nodes = [
+        {"node_id": 0, "cpulist": "0,2,4,6", "pool_spec": "+,-"},
+        {"node_id": 1, "cpulist": "1,3,5,7", "pool_spec": "-,+"},
+    ]
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=mock_nodes):
+        with patch("shutil.which", return_value="/usr/bin/taskset"):
+            tx = HandBrakeTranscoder(encoder_type="cpu", max_cpu_transcodes=2)
+            assert tx._cpu_slot_queue.qsize() == 2
+
+            in_file = tmp_path / "in.mkv"
+            out_file = tmp_path / "out.mkv"
+            in_file.touch()
+            out_file.touch()
+
+            on_start_called_with = []
+            def mock_on_start(slot=None):
+                on_start_called_with.append(slot)
+
+            with patch("asyncio.create_subprocess_exec") as mock_exec:
+                mock_proc = AsyncMock()
+                mock_proc.stdout.readline.side_effect = [
+                    b"Encoding: task 1 of 1, 100.0 % (120.0 fps, avg 115.0 fps, ETA 00h00m00s)\n",
+                    b""
+                ]
+                mock_proc.wait = AsyncMock(return_value=0)
+                mock_proc.returncode = 0
+                mock_exec.return_value = mock_proc
+
+                await tx.transcode_track(
+                    in_file,
+                    out_file,
+                    preset="H.265 MKV 1080p30",
+                    on_start=mock_on_start
+                )
+
+                assert mock_exec.called
+                call_args = mock_exec.call_args[0]
+                # taskset -c <cpulist> HandBrakeCLI ...
+                assert call_args[0] == "taskset"
+                assert call_args[1] == "-c"
+                assert call_args[2] == "0,2,4,6"
+                assert "--encopts" in call_args
+                enc_idx = call_args.index("--encopts")
+                assert "pools=+,-" in call_args[enc_idx + 1]
+
+                # on_start received the slot
+                assert len(on_start_called_with) == 1
+                assert on_start_called_with[0]["node_id"] == 0
+
+                # Slot was returned to queue
+                assert tx._cpu_slot_queue.qsize() == 2
+
+
+def test_remote_cpu_slot_creation():
+    mock_nodes = [
+        {"node_id": 0, "cpulist": "0,2,4,6"},
+        {"node_id": 1, "cpulist": "1,3,5,7"},
+    ]
+    remote_nodes = [
+        {
+            "host": "192.0.2.22",
+            "user": "worker",
+            "name": "192.0.2.22 (Worker A)",
+            "slots": 1,
+            "work_dir": "/tmp/agrm-worker",
+            "container": "agrm-handbrake-worker",
+            "encopts": "asm=avx512",
+            "enabled": True,
+        },
+        {
+            "host": "192.0.2.21",
+            "user": "worker",
+            "name": "192.0.2.21 (Worker B)",
+            "slots": 1,
+            "work_dir": "/tmp/agrm-worker",
+            "container": "agrm-handbrake-worker",
+            "encopts": None,
+            "enabled": True,
+        },
+        {
+            "host": "192.0.2.20",
+            "user": "worker",
+            "name": "192.0.2.20 (Worker C)",
+            "slots": 1,
+            "work_dir": "/tmp/agrm-worker",
+            "container": "agrm-handbrake-worker",
+            "encopts": None,
+            "enabled": True,
+        },
+    ]
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=mock_nodes):
+        with patch("shutil.which", return_value="/usr/bin/taskset"):
+            tx = HandBrakeTranscoder(encoder_type="cpu", max_cpu_transcodes=5, remote_nodes=remote_nodes)
+            assert len(tx._cpu_slots) == 5
+            assert tx._cpu_slots[0]["remote"] is False
+            assert tx._cpu_slots[0]["node_id"] == 0
+            assert tx._cpu_slots[1]["remote"] is False
+            assert tx._cpu_slots[1]["node_id"] == 1
+            assert tx._cpu_slots[2]["remote"] is True
+            assert tx._cpu_slots[2]["host"] == "192.0.2.22"
+            assert tx._cpu_slots[2]["encopts"] == "asm=avx512"
+            assert tx._cpu_slots[3]["remote"] is True
+            assert tx._cpu_slots[3]["host"] == "192.0.2.21"
+            assert tx._cpu_slots[3]["encopts"] is None
+            assert tx._cpu_slots[4]["remote"] is True
+            assert tx._cpu_slots[4]["host"] == "192.0.2.20"
+            assert tx._cpu_slots[4]["encopts"] is None
+
+            # Dynamically update remote nodes and verify queue rebuilds cleanly
+            tx.set_cpu_concurrency(3)
+            tx.set_remote_nodes([remote_nodes[1]])
+            assert len(tx._cpu_slots) == 3
+            assert tx._cpu_slot_queue.qsize() == 3
+            assert tx._cpu_slots[2]["host"] == "192.0.2.21"
+
+
+@pytest.mark.asyncio
+async def test_remote_transcode_success_and_cleanup(tmp_path):
+    remote_nodes = [
+        {
+            "host": "192.0.2.22",
+            "user": "worker",
+            "name": "192.0.2.22 (Worker A)",
+            "slots": 1,
+            "work_dir": "/tmp/agrm-worker",
+            "container": "agrm-handbrake-worker",
+            "encopts": "asm=avx512",
+            "enabled": True,
+        }
+    ]
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(encoder_type="cpu", max_cpu_transcodes=2, remote_nodes=remote_nodes)
+        # Drain local slot 0 so next acquisition gets remote slot 1
+        local_slot = await tx._cpu_slot_queue.get()
+        assert local_slot["remote"] is False
+
+        in_file = tmp_path / "in.mkv"
+        out_file = tmp_path / "out.mkv"
+        in_file.write_bytes(b"raw")
+
+        calls = []
+
+        async def fake_exec(*args, **kwargs):
+            calls.append(args)
+            proc = AsyncMock()
+            proc.returncode = 0
+            if args[0] == "scp" and str(args[-1]).endswith(".mkv.part"):
+                # Simulate scp writing the encoded file to .mkv.part
+                from pathlib import Path
+                Path(args[-1]).write_bytes(b"encoded-hevc")
+                proc.communicate = AsyncMock(return_value=(b"", b""))
+            elif args[0] == "scp":
+                proc.communicate = AsyncMock(return_value=(b"", b""))
+            elif args[0] == "ssh" and "sudo docker exec -i" in args[-1]:
+                proc.stdout.readline.side_effect = [
+                    b"Encoding: task 1 of 1, 50.0 % (90.0 fps, avg 90.0 fps, ETA 00h01m00s)\n",
+                    b"Encoding: task 1 of 1, 100.0 % (95.0 fps, avg 92.0 fps, ETA 00h00m00s)\n",
+                    b"",
+                ]
+                proc.wait = AsyncMock(return_value=0)
+            else:
+                proc.communicate = AsyncMock(return_value=(b"", b""))
+                proc.wait = AsyncMock(return_value=0)
+            return proc
+
+        progress_updates = []
+        with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+            res = await tx.transcode_track(
+                in_file,
+                out_file,
+                preset="H.265 MKV 1080p30",
+                progress_callback=lambda pct, fps, eta: progress_updates.append((pct, fps, eta)),
+            )
+
+        assert res == out_file
+        assert out_file.read_bytes() == b"encoded-hevc"
+        assert len(progress_updates) == 2
+        assert progress_updates[-1][0] == 100.0
+        # Verify scp in (with keepalives), ssh docker exec with asm=avx512, scp out, and remote cleanup all ran
+        assert calls[0][0] == "scp" and "ServerAliveInterval=15" in calls[0]
+        assert calls[1][0] == "ssh" and "--encopts asm=avx512" in calls[1][-1]
+        assert calls[2][0] == "scp" and "ServerAliveInterval=15" in calls[2]
+        assert calls[3][0] == "ssh" and "pkill -f" in calls[3][-1]
+
+        tx._cpu_slot_queue.put_nowait(local_slot)
+
+
+@pytest.mark.asyncio
+async def test_remote_transcode_fallback_to_local_on_failure(tmp_path):
+    remote_nodes = [
+        {
+            "host": "192.0.2.22",
+            "user": "worker",
+            "name": "192.0.2.22 (Worker A)",
+            "slots": 1,
+            "work_dir": "/tmp/agrm-worker",
+            "container": "agrm-handbrake-worker",
+            "encopts": "asm=avx512",
+            "enabled": True,
+        }
+    ]
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(encoder_type="cpu", max_cpu_transcodes=2, remote_nodes=remote_nodes)
+        local_slot = await tx._cpu_slot_queue.get()
+
+        in_file = tmp_path / "in.mkv"
+        out_file = tmp_path / "out.mkv"
+        in_file.write_bytes(b"raw")
+
+        async def fake_exec(*args, **kwargs):
+            proc = AsyncMock()
+            if args[0] == "scp":
+                proc.returncode = 255
+                proc.communicate = AsyncMock(return_value=(b"Connection timed out", b""))
+            elif args[0] == "ssh":
+                proc.returncode = 0
+                proc.communicate = AsyncMock(return_value=(b"", b""))
+                proc.wait = AsyncMock(return_value=0)
+            else:
+                # Local HandBrakeCLI fallback
+                out_file.write_bytes(b"local-hevc")
+                proc.returncode = 0
+                proc.stdout.readline.side_effect = [
+                    b"Encoding: task 1 of 1, 100.0 % (40.0 fps, avg 40.0 fps, ETA 00h00m00s)\n",
+                    b"",
+                ]
+                proc.wait = AsyncMock(return_value=0)
+            return proc
+
+        with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+            res = await tx.transcode_track(in_file, out_file, preset="H.265 MKV 1080p30")
+
+        assert res == out_file
+        assert out_file.read_bytes() == b"local-hevc"
+        assert tx._is_remote_host_in_cooldown("192.0.2.22") is True
+        tx._cpu_slot_queue.put_nowait(local_slot)
+
+
+@pytest.mark.asyncio
+async def test_remote_worker_cooldown_skips_dead_node_and_hands_off_cleanly(tmp_path):
+    """When one remote worker fails, it enters cooldown, a track fails over to another healthy node, and subsequent tracks skip the dead node."""
+    remote_nodes = [
+        {
+            "host": "192.0.2.20",
+            "user": "worker",
+            "name": "192.0.2.20 (Worker C)",
+            "slots": 1,
+            "work_dir": "/tmp/agrm-worker",
+            "container": "agrm-handbrake-worker",
+            "enabled": True,
+        },
+        {
+            "host": "192.0.2.22",
+            "user": "worker",
+            "name": "192.0.2.22 (Worker A)",
+            "slots": 1,
+            "work_dir": "/tmp/agrm-worker",
+            "container": "agrm-handbrake-worker",
+            "enabled": True,
+        },
+    ]
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=3,
+            remote_nodes=remote_nodes,
+            remote_failure_cooldown_sec=60.0,
+        )
+        # Hold the single local slot so remote workers handle incoming tracks
+        local_slot = await tx._cpu_slot_queue.get()
+
+        in1 = tmp_path / "in1.mkv"
+        out1 = tmp_path / "out1.mkv"
+        in2 = tmp_path / "in2.mkv"
+        out2 = tmp_path / "out2.mkv"
+        in1.write_bytes(b"raw1")
+        in2.write_bytes(b"raw2")
+
+        attempted_hosts: list[str] = []
+
+        async def fake_exec(*args, **kwargs):
+            proc = AsyncMock()
+            cmd_str = " ".join(str(a) for a in args)
+            if "192.0.2.20" in cmd_str:
+                if args[0] == "scp":
+                    attempted_hosts.append("192.0.2.20")
+                proc.returncode = 255
+                proc.communicate = AsyncMock(return_value=(b"Connection timed out", b""))
+                proc.wait = AsyncMock(return_value=255)
+            elif args[0] == "scp" and str(args[-1]).endswith(".mkv.part"):
+                from pathlib import Path
+                Path(args[-1]).write_bytes(b"remote22-hevc")
+                proc.returncode = 0
+                proc.communicate = AsyncMock(return_value=(b"", b""))
+            elif args[0] == "scp":
+                if "192.0.2.22" in cmd_str:
+                    attempted_hosts.append("192.0.2.22")
+                proc.returncode = 0
+                proc.communicate = AsyncMock(return_value=(b"", b""))
+            elif args[0] == "ssh" and "sudo docker exec -i" in cmd_str:
+                proc.returncode = 0
+                proc.stdout.readline.side_effect = [
+                    b"Encoding: task 1 of 1, 100.0 % (80.0 fps, avg 80.0 fps, ETA 00h00m00s)\n",
+                    b"",
+                ]
+                proc.wait = AsyncMock(return_value=0)
+            else:
+                proc.returncode = 0
+                proc.communicate = AsyncMock(return_value=(b"", b""))
+                proc.wait = AsyncMock(return_value=0)
+            return proc
+
+        start_events: list[dict] = []
+
+        async def track_on_start(slot):
+            if slot:
+                start_events.append(slot)
+
+        with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+            res1 = await tx.transcode_track(in1, out1, preset="H.265 MKV 1080p30", on_start=track_on_start)
+            res2 = await tx.transcode_track(in2, out2, preset="H.265 MKV 1080p30", on_start=track_on_start)
+
+        assert res1 == out1 and out1.read_bytes() == b"remote22-hevc"
+        assert res2 == out2 and out2.read_bytes() == b"remote22-hevc"
+        # .20 failed once on in1, handed off to .22, and was skipped completely for in2
+        assert attempted_hosts == ["192.0.2.20", "192.0.2.22", "192.0.2.22"]
+        assert start_events[1].get("fallback_from", {}).get("host") == "192.0.2.20"
+        assert start_events[1].get("host") == "192.0.2.22"
+        tx._cpu_slot_queue.put_nowait(local_slot)
+
+
+def test_select_salvage_titles_skips_saved_and_play_all(tmp_path):
+    scanned = [
+        {"index": i + 1, "duration_seconds": 1360 + i, "name": f"Title {i+1}", "no_dvdnav": False}
+        for i in range(8)
+    ] + [
+        {"index": 9, "duration_seconds": 10880, "name": "Title 9", "no_dvdnav": False}
+    ]
+    makemkv_titles = {i: scanned[i]["duration_seconds"] for i in range(9)}
+    saved = [
+        tmp_path / f"GRAVITY_t{i:02d}.mkv" for i in (0, 1, 3, 4, 5, 7)
+    ]
+
+    targets = HandBrakeTranscoder.select_salvage_titles(scanned, saved, makemkv_titles=makemkv_titles)
+    assert [t["index"] for t in targets] == [3, 7]
+    assert [t["output_name"] for t in targets] == ["salvaged_t02.mkv", "salvaged_t06.mkv"]
+
+
+@pytest.mark.asyncio
+async def test_salvage_failed_dvd_titles_applies_quality_profile(tmp_path):
+    from pathlib import Path
+    from backend.core.quality_profiles import PROFILES
+
+    dvd_anim = PROFILES["dvd_animation"]
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(encoder_type="nvenc", max_cpu_transcodes=1, max_gpu_transcodes=1)
+        scanned = [
+            {"index": 1, "duration_seconds": 1350, "name": "Title 1", "no_dvdnav": False},
+            {"index": 2, "duration_seconds": 1360, "name": "Title 2", "no_dvdnav": True},
+        ]
+        saved_file = tmp_path / "GF_t00.mkv"
+        saved_file.write_bytes(b"ok0")
+
+        captured_cmds = []
+
+        async def fake_exec(*args, **kwargs):
+            captured_cmds.append(list(args))
+            out_path = Path(args[args.index("-o") + 1])
+            out_path.write_bytes(b"x" * (12 * 1024 * 1024))
+            proc = AsyncMock()
+            proc.returncode = 0
+            proc.stdout.readline.side_effect = [
+                b"Encoding: task 1 of 1, 100.0 % (50.0 fps, avg 50.0 fps, ETA 00h00m00s)\n",
+                b"",
+            ]
+            proc.wait = AsyncMock(return_value=0)
+            return proc
+
+        with patch.object(tx, "scan_dvd_titles", AsyncMock(return_value=scanned)):
+            with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+                salvaged = await tx.salvage_failed_dvd_titles(
+                    device="/dev/sr8",
+                    output_dir=tmp_path,
+                    saved_files=[saved_file],
+                    makemkv_titles={0: 1350, 1: 1360},
+                    preset=dvd_anim.preset,
+                    quality=dvd_anim.quality,
+                    series_hint="Gravity Falls",
+                    profile=dvd_anim,
+                )
+
+        assert [p.name for p in salvaged] == ["salvaged_t01.mkv"]
+        assert len(captured_cmds) == 1
+        cmd = captured_cmds[0]
+        assert "--no-dvdnav" in cmd
+        assert "-t" in cmd and cmd[cmd.index("-t") + 1] == "2"
+        assert "--encoder" in cmd and cmd[cmd.index("--encoder") + 1] == "x265"
+        assert "--encoder-tune" in cmd and cmd[cmd.index("--encoder-tune") + 1] == "animation"
+        assert "--comb-detect=permissive" in cmd
+        assert "--decomb=eedi2" in cmd
+        assert "--quality" in cmd and cmd[cmd.index("--quality") + 1] == str(dvd_anim.quality)
+
+
+def test_select_salvage_titles_handles_shifted_hb_index_offset(tmp_path):
+    # Extra menu/dummy title at HB#1 shifts MakeMKV t00..t06 -> HB#2..HB#8
+    scanned = [
+        {"index": 1, "duration_seconds": 600, "name": "Menu/Dummy", "no_dvdnav": True},
+        {"index": 2, "duration_seconds": 8500, "name": "Play All", "no_dvdnav": True},
+        {"index": 3, "duration_seconds": 1324, "name": "S02E15", "no_dvdnav": True},
+        {"index": 4, "duration_seconds": 1324, "name": "S02E16", "no_dvdnav": True},
+        {"index": 5, "duration_seconds": 1324, "name": "S02E17", "no_dvdnav": True},
+        {"index": 6, "duration_seconds": 1384, "name": "S02E18", "no_dvdnav": True},
+        {"index": 7, "duration_seconds": 1324, "name": "S02E19", "no_dvdnav": True},
+        {"index": 8, "duration_seconds": 2639, "name": "S02E20", "no_dvdnav": True},
+    ]
+    makemkv_titles = {0: 8500, 1: 1324, 2: 1324, 3: 1324, 4: 1384, 5: 1324, 6: 2639}
+    saved = [
+        tmp_path / "D4_t02.mkv",
+        tmp_path / "E4_t03.mkv",
+        tmp_path / "F4_t04.mkv",
+        tmp_path / "G4_t05.mkv",
+        tmp_path / "H4_t06.mkv",
+    ]
+    targets = HandBrakeTranscoder.select_salvage_titles(scanned, saved, makemkv_titles=makemkv_titles)
+    assert [t["index"] for t in targets] == [1, 3] or [t["index"] for t in targets] == [3]
+    assert any(t["index"] == 3 and t["output_name"] == "salvaged_t01.mkv" for t in targets)
+
+
+@pytest.mark.asyncio
+async def test_bluray_scan_and_salvage_skips_no_dvdnav(tmp_path):
+    from backend.core.quality_profiles import PROFILES
+    bd_anim = PROFILES["bluray_animation"]
+    tx = HandBrakeTranscoder(encoder_type="nvenc", max_gpu_transcodes=1)
+
+    scan_json = b'JSON Title Set: {"TitleList": [{"Index": 1, "Duration": {"Hours": 0, "Minutes": 22, "Seconds": 30}, "Name": "Ep\n1"}, {"Index": 2, "Duration": {"Hours": 0, "Minutes": 22, "Seconds": 40}, "Name": "Ep 2"}]}\n'
+    captured_cmds = []
+
+    async def fake_exec(*args, **kwargs):
+        cmd = list(args)
+        captured_cmds.append(cmd)
+        proc = AsyncMock()
+        if "--json" in cmd:
+            proc.returncode = 0
+            proc.communicate = AsyncMock(return_value=(scan_json, b""))
+        else:
+            out_path = cmd[cmd.index("-o") + 1]
+            from pathlib import Path
+            Path(out_path).write_bytes(b"X" * (11 * 1024 * 1024))
+            proc.returncode = 0
+            proc.stdout.readline.side_effect = [
+                b"Encoding: task 1 of 1, 100.0 % (140.0 fps, avg 140.0 fps, ETA 00h00m00s)\n",
+                b"",
+            ]
+            proc.wait = AsyncMock(return_value=0)
+        return proc
+
+    saved_file = tmp_path / "GF_t00.mkv"
+    saved_file.write_bytes(b"M" * (12 * 1024 * 1024))
+
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        salvaged = await tx.salvage_failed_dvd_titles(
+            device="/dev/sr6",
+            output_dir=tmp_path,
+            saved_files=[saved_file],
+            makemkv_titles={0: 1350, 1: 1360, 2: 1365},
+            preset=bd_anim.preset,
+            quality=bd_anim.quality,
+            series_hint="Gravity Falls",
+            profile=bd_anim,
+            disc_type="BD",
+        )
+
+    assert [p.name for p in salvaged] == ["salvaged_t01.mkv"]
+    # Exactly 1 scan command and 1 rip command — no --no-dvdnav and no secondary dvdnav scan
+    assert len(captured_cmds) == 2
+    assert all("--no-dvdnav" not in c for c in captured_cmds)
+    assert "--encoder" in captured_cmds[1] and captured_cmds[1][captured_cmds[1].index("--encoder") + 1] == bd_anim.encoder
+
+
+@pytest.mark.asyncio
+async def test_bluray_rip_title_failure_does_not_retry_no_dvdnav(tmp_path):
+    from backend.core.quality_profiles import PROFILES
+    bd_anim = PROFILES["bluray_animation"]
+    tx = HandBrakeTranscoder(encoder_type="nvenc", max_gpu_transcodes=1)
+
+    captured_cmds = []
+
+    async def fake_exec(*args, **kwargs):
+        cmd = list(args)
+        captured_cmds.append(cmd)
+        proc = AsyncMock()
+        proc.returncode = 2
+        proc.stdout.readline.side_effect = [b""]
+        proc.wait = AsyncMock(return_value=2)
+        return proc
+
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        res = await tx.rip_dvd_titles(
+            device="/dev/sr7",
+            output_dir=tmp_path,
+            preset=bd_anim.preset,
+            profile=bd_anim,
+            target_titles=[{"index": 3, "duration_seconds": 1350, "output_name": "salvaged_t02.mkv"}],
+            ignore_title_errors=True,
+            disc_type="BD",
+        )
+
+    assert res == []
+    assert len(captured_cmds) == 1
+    assert "--no-dvdnav" not in captured_cmds[0]
+
+
+def test_select_salvage_titles_preserves_double_length_finale_skips_marathon(tmp_path):
+    scanned = [
+        {"index": i + 1, "duration_seconds": 1324, "name": f"Ep {i+1}"}
+        for i in range(19)
+    ] + [
+        {"index": 20, "duration_seconds": 2638, "name": "Weirdmageddon 3 Finale"},
+        {"index": 21, "duration_seconds": 1325, "name": "Special Feature"},
+        {"index": 30, "duration_seconds": 29661, "name": "Play All Marathon"},
+    ]
+    targets = HandBrakeTranscoder.select_salvage_titles(scanned, saved_files=[], makemkv_titles={})
+    target_indices = {t["index"] for t in targets}
+    assert 20 in target_indices
+    assert 30 not in target_indices
+
+
+@pytest.mark.asyncio
+async def test_handbrake_stream_ignores_subtitle_scan_task_1_of_2():
+    tx = HandBrakeTranscoder()
+    progress_updates: list[tuple[float, float, int]] = []
+
+    def on_progress(pct: float, fps: float, eta_sec: int):
+        progress_updates.append((pct, fps, eta_sec))
+
+    lines = [
+        b"[11:17:52] Starting Task: Subtitle Scan\n",
+        b"Encoding: task 1 of 2, 100.00 % (0.00 fps, avg 0.00 fps, ETA 00h00m00s)\n",
+        b"Encoding: task 1 of 2, 100.00 % (0.00 fps, avg 0.00 fps, ETA 00h00m00s)\n",
+        b"[11:17:55] Starting Task: Encoding Pass\n",
+        b"Encoding: task 2 of 2, 4.50 % (36.20 fps, avg 35.10 fps, ETA 00h25m10s)\n",
+        b"Encoding: task 2 of 2, 50.00 % (58.00 fps, avg 55.00 fps, ETA 00h12m00s)\n",
+        b"",
+    ]
+
+    proc = AsyncMock()
+    proc.returncode = 0
+    proc.stdout.read = AsyncMock(return_value=None)
+    proc.stdout.readline = AsyncMock(side_effect=lines)
+    proc.wait = AsyncMock(return_value=0)
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        rc = await tx._run_handbrake_stream(["HandBrakeCLI"], "test_sub_scan", progress_callback=on_progress)
+
+    assert rc == 0
+    assert all(pct != 100.0 for pct, _, _ in progress_updates)
+    assert [(pct, fps) for pct, fps, _ in progress_updates] == [
+        (4.5, 36.2),
+        (50.0, 58.0),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_set_remote_nodes_noop_and_live_update_do_not_double_slots():
+    worker1 = {"host": "192.0.2.10", "user": "worker", "name": "Worker 1", "slots": 1, "enabled": True}
+    worker2 = {"host": "192.0.2.11", "user": "worker", "name": "Worker 2", "slots": 1, "enabled": True}
+    worker3 = {"host": "192.0.2.12", "user": "worker", "name": "Worker 3", "slots": 1, "enabled": True}
+
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(encoder_type="cpu", max_cpu_transcodes=3, remote_nodes=[worker1, worker2])
+        assert tx._cpu_slot_queue.qsize() == 3
+
+        in_flight = [await tx._acquire_cpu_slot() for _ in range(3)]
+        assert tx._cpu_slot_queue.qsize() == 0
+
+        # No-op remote node update (e.g. saving unrelated setting) must not inject extra slots
+        tx.set_remote_nodes([dict(worker1), dict(worker2)])
+        assert tx._cpu_slot_queue.qsize() == 0
+
+        # Real remote node change while all 3 slots are in-flight must also keep queue empty
+        tx.set_remote_nodes([dict(worker1), dict(worker3)])
+        assert tx._cpu_slot_queue.qsize() == 0
+
+        # Releasing the 3 stale slots replaces them with exactly 3 current-generation slots
+        for slot in in_flight:
+            tx._release_cpu_slot(slot)
+
+        assert tx._cpu_slot_queue.qsize() == 3
+        queued_hosts = {s.get("host") for s in list(tx._cpu_slot_queue._queue) if s.get("remote")}
+        assert queued_hosts == {"192.0.2.10", "192.0.2.12"}
+
+
+@pytest.mark.asyncio
+async def test_set_cpu_concurrency_shrink_and_grow_while_busy():
+    worker1 = {"host": "192.0.2.10", "user": "worker", "name": "Worker 1", "slots": 1, "enabled": True}
+    worker2 = {"host": "192.0.2.11", "user": "worker", "name": "Worker 2", "slots": 1, "enabled": True}
+
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(encoder_type="cpu", max_cpu_transcodes=3, remote_nodes=[worker1, worker2])
+        in_flight = [await tx._acquire_cpu_slot() for _ in range(3)]
+        assert tx._cpu_slot_queue.qsize() == 0
+
+        # Shrink 3 -> 2 while all 3 are busy
+        tx.set_cpu_concurrency(2)
+        assert tx._cpu_slot_queue.qsize() == 0
+
+        # First released slot is dropped (still 2 in-flight == limit 2)
+        tx._release_cpu_slot(in_flight[0])
+        assert tx._cpu_slot_queue.qsize() == 0
+
+        # Remaining 2 released slots bring total queued up to 2
+        tx._release_cpu_slot(in_flight[1])
+        tx._release_cpu_slot(in_flight[2])
+        assert tx._cpu_slot_queue.qsize() == 2
+
+        # Grow 2 -> 3 adds exactly 1 new slot
+        tx.set_cpu_concurrency(3)
+        assert tx._cpu_slot_queue.qsize() == 3
+
+
+
+
+
+
+

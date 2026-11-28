@@ -1,0 +1,10 @@
+node_modules
+*/node_modules
+.venv
+*/.venv
+/staging
+/config
+.git
+.pytest_cache
+__pycache__
+*/__pycache__

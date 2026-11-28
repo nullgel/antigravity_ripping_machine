@@ -1,0 +1,83 @@
+{
+  "series_name": "Severance",
+  "aliases": [
+    "SEVERANCE",
+    "Severance"
+  ],
+  "label_patterns": [
+    "^(?:SEVERANCE)[_\\s]*(?:SEASON|S)?[\\s_]*(\\d+)[\\s_]*(?:DISC|D)[\\s_]*(\\d+)$"
+  ],
+  "seasons": {
+    "1": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Good News About Hell",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Half Loop",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "In Perpetuity",
+          "second_episode": null,
+          "second_title": null
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 4,
+          "title": "The You You Are",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 1,
+          "episode": 5,
+          "title": "The Grim Barbarity of Optics and Design",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 2,
+          "episode": 6,
+          "title": "Hide and Seek",
+          "second_episode": null,
+          "second_title": null
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 7,
+          "title": "Defiant Jazz",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 1,
+          "episode": 8,
+          "title": "What's for Dinner?",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 2,
+          "episode": 9,
+          "title": "The We We Are",
+          "second_episode": null,
+          "second_title": null
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,683 @@
+import pytest
+from unittest.mock import patch, MagicMock
+from backend.core.drive_manager import DriveManager, DriveState
+
+
+def test_drive_manager_scan():
+    dm = DriveManager(default_device="/dev/sr0")
+    drives = dm.get_drives()
+    assert isinstance(drives, list)
+    # The scan should return drives or empty list without crashing
+    assert dm.device_path is not None
+
+
+def test_drive_manager_properties_and_state():
+    dm = DriveManager(default_device="/dev/sr0")
+    # Verify default state
+    assert dm.current_state in [DriveState.NO_DRIVE, DriveState.EMPTY, DriveState.DISC_DETECTED, DriveState.TRAY_OPEN]
+
+
+def test_drive_manager_multi_drive_mock():
+    with patch("glob.glob", return_value=["/dev/sr0", "/dev/sr1", "/dev/sr2"]):
+        with patch("pathlib.Path.exists", return_value=False):
+            dm = DriveManager(default_device="/dev/sr0")
+            drives = dm.scan_drives()
+            assert len(drives) == 3
+            # Drives are ordered sequentially by slot index derived from device path:
+            # /dev/sr0 (slot 0) -> /dev/sr1 (slot 1) -> /dev/sr2 (slot 2)
+            assert [d.device_path for d in drives] == ["/dev/sr0", "/dev/sr1", "/dev/sr2"]
+            assert [d.tower_slot for d in drives] == [0, 1, 2]
+            assert [d.tray_label for d in drives] == ["00", "01", "02"]
+
+            # Test set_drive_busy
+            dm.set_drive_busy("/dev/sr1", True, "job123")
+            d1 = dm.get_drive("/dev/sr1")
+            assert d1 is not None
+            assert d1.state == "busy"
+            assert d1.is_locked is True
+            assert d1.active_job_id == "job123"
+
+            # Test device_path prefers busy or detected drive
+            assert dm.device_path == "/dev/sr1"
+
+            dm.set_drive_read_speed_telemetry("/dev/sr1", 8.2, 11.4)
+            assert dm.get_drive("/dev/sr1").read_speed_multiplier == 8.2
+            assert dm.get_drive("/dev/sr1").read_speed_mb == 11.4
+
+            dm.set_drive_busy("/dev/sr1", False)
+            assert dm.get_drive("/dev/sr1").state == "empty"
+            assert dm.get_drive("/dev/sr1").read_speed_multiplier is None
+            assert dm.get_drive("/dev/sr1").read_speed_mb is None
+
+            # Test drive error
+            dm.set_drive_error("/dev/sr1", "Read error on sector 42")
+            assert dm.get_drive("/dev/sr1").last_error == "Read error on sector 42"
+            dm.clear_drive_error("/dev/sr1")
+            assert dm.get_drive("/dev/sr1").last_error is None
+
+            # Test drive profile override
+            dm.set_profile_override("/dev/sr1", "dvd_animation")
+            assert dm.get_profile_override("/dev/sr1") == "dvd_animation"
+            assert dm.get_drive("/dev/sr1").active_profile == "dvd_animation"
+
+            dm.clear_profile_override("/dev/sr1")
+            assert dm.get_profile_override("/dev/sr1") is None
+
+
+def test_tower_slot_and_tray_metadata():
+    all_devs = [f"/dev/sr{i}" for i in range(8)]
+    with patch("glob.glob", return_value=all_devs):
+        with patch("pathlib.Path.exists", return_value=False):
+            dm = DriveManager()
+            drives = dm.scan_drives()
+            assert len(drives) == 8
+            # All 8 drives should be ordered sequentially from slot 0 to 7
+            assert [d.tower_slot for d in drives] == list(range(8))
+            assert [d.tray_label for d in drives] == [f"{i:02d}" for i in range(8)]
+            for d in drives:
+                assert d.tray_color == "yellow"
+
+            # Blu-ray model gets 'blue' color and custom drive_labels override slot ordering
+            dm.set_drive_labels({"/dev/sr7": "00", "/dev/sr0": "07"})
+            dm._drives["/dev/sr7"].model = "GENERIC BD-RE DRIVE"
+            dm.assign_tower_metadata(dm._drives["/dev/sr7"])
+            ordered = dm.get_drives()
+            assert ordered[0].device_path == "/dev/sr7"
+            assert ordered[0].tray_label == "00"
+            assert ordered[0].tray_color == "blue"
+            assert ordered[-1].device_path == "/dev/sr0"
+            assert ordered[-1].tray_label == "07"
+
+
+def test_get_hardware_status_cached_label():
+    dm = DriveManager(default_device="/dev/sr0")
+    with patch("os.path.exists", return_value=True), \
+         patch("os.open", return_value=99), \
+         patch("os.close"), \
+         patch("fcntl.ioctl", return_value=4), \
+         patch("subprocess.run") as mock_sub:
+        # CDS_DISC_OK (4) with cached label should NOT call subprocess (blkid)
+        state, label, dtype = dm.get_hardware_status("/dev/sr0", cached_label="NEXTGEN", cached_type="DVD")
+        assert state == DriveState.DISC_DETECTED
+        assert label == "NEXTGEN"
+        assert dtype == "DVD"
+        assert mock_sub.call_count == 0
+
+
+def test_get_hardware_status_bd_detection_blkid():
+    dm = DriveManager(default_device="/dev/sr7")
+    dm._drives["/dev/sr7"] = MagicMock(model="HL-DT-ST BD-RE BH16NS40")
+
+    mock_label = MagicMock(stdout="STAR_TREK_DISC\n")
+    mock_export = MagicMock(stdout='LABEL="STAR_TREK_DISC"\nVERSION="2.50"\n')
+
+    with patch("os.path.exists", return_value=True), \
+         patch("os.open", return_value=99), \
+         patch("os.close"), \
+         patch("fcntl.ioctl", return_value=4), \
+         patch("subprocess.run", side_effect=[mock_label, mock_export]):
+        state, label, dtype = dm.get_hardware_status("/dev/sr7")
+        assert state == DriveState.DISC_DETECTED
+        assert label == "STAR_TREK_DISC"
+        assert dtype == "BD"
+
+
+def test_get_hardware_status_bd_detection_vrs():
+    dm = DriveManager(default_device="/dev/sr7")
+    dm._drives["/dev/sr7"] = MagicMock(model="HL-DT-ST BD-RE BH16NS40")
+
+    mock_blkid_label = MagicMock()
+    mock_blkid_label.stdout = "INCEPTION"
+
+    # Simulated VRS sectors with NSR03 (UDF 2.50 descriptor)
+    mock_vrs_data = b"\x00" * 2048 + b"0BEA01" + b"\x00" * 2042 + b"0NSR03" + b"\x00" * 2042
+
+    with patch("os.path.exists", return_value=True), \
+         patch("os.open", return_value=99), \
+         patch("os.close"), \
+         patch("fcntl.ioctl", return_value=4), \
+         patch("subprocess.run", side_effect=[mock_blkid_label, MagicMock(stdout="")]), \
+         patch("builtins.open", MagicMock(return_value=MagicMock(__enter__=MagicMock(return_value=MagicMock(seek=MagicMock(), read=MagicMock(return_value=mock_vrs_data)))))):
+        state, label, dtype = dm.get_hardware_status("/dev/sr7")
+        assert state == DriveState.DISC_DETECTED
+        assert label == "INCEPTION"
+        assert dtype == "BD"
+
+
+def test_get_hardware_status_4k_detection_by_size():
+    import struct
+    dm = DriveManager(default_device="/dev/sr7")
+    dm._drives["/dev/sr7"] = MagicMock(model="HL-DT-ST BD-RE WH16NS60")
+
+    mock_label = MagicMock(stdout="OPPENHEIMER\n")
+    mock_export = MagicMock(stdout='LABEL="OPPENHEIMER"\nVERSION="2.50"\n')
+
+    # Simulate 100 GB disc (BD-100) via BLKGETSIZE64 ioctl
+    bd100_bytes = 100_000_000_000
+    mock_ioctl = MagicMock(side_effect=[4, struct.pack("Q", bd100_bytes)])
+
+    with patch("os.path.exists", return_value=True), \
+         patch("os.open", return_value=99), \
+         patch("os.close"), \
+         patch("fcntl.ioctl", mock_ioctl), \
+         patch("subprocess.run", side_effect=[mock_label, mock_export]):
+        state, label, dtype = dm.get_hardware_status("/dev/sr7")
+        assert state == DriveState.DISC_DETECTED
+        assert label == "OPPENHEIMER"
+        assert dtype == "4K"
+
+
+def test_get_hardware_status_4k_detection_by_label():
+    dm = DriveManager(default_device="/dev/sr7")
+    dm._drives["/dev/sr7"] = MagicMock(model="HL-DT-ST BD-RE WH16NS60")
+
+    mock_label = MagicMock(stdout="DUNE_PART_TWO_4K\n")
+    mock_export = MagicMock(stdout='LABEL="DUNE_PART_TWO_4K"\nVERSION="2.50"\n')
+
+    with patch("os.path.exists", return_value=True), \
+         patch("os.open", return_value=99), \
+         patch("os.close"), \
+         patch("fcntl.ioctl", side_effect=[4, Exception("ioctl fail")]), \
+         patch("subprocess.run", side_effect=[mock_label, mock_export]):
+        state, label, dtype = dm.get_hardware_status("/dev/sr7")
+        assert state == DriveState.DISC_DETECTED
+        assert label == "DUNE_PART_TWO_4K"
+        assert dtype == "4K"
+
+
+def test_drive_serial_number_extraction():
+    makemkv_output = (
+        'MSG:1005,0,1,"MakeMKV started"\n'
+        'DRV:0,0,999,0,"DVD-ROM GENERIC DVD-ROM DRIVE-A 1.00 TESTSERIAL001","","/dev/sr0"\n'
+        'DRV:3,0,999,0,"DVD-ROM GENERIC DVD-ROM DRIVE-B 1.00 TESTSERIAL002","","/dev/sr2"\n'
+        'DRV:6,0,999,0,"DVD-ROM GENERIC DVD-ROM DRIVE-C 1.00","","/dev/sr1"\n'
+    )
+    with patch("shutil.which", return_value="/usr/bin/makemkvcon"), \
+         patch("subprocess.run", return_value=MagicMock(stdout=makemkv_output, returncode=0)), \
+         patch("pathlib.Path.exists", return_value=True), \
+         patch("pathlib.Path.read_text", return_value="1.00"):
+        dm = DriveManager(default_device="/dev/sr0")
+        serials = dm._fetch_drive_serials()
+        assert serials.get("/dev/sr2") == "TESTSERIAL002"
+        assert serials.get("/dev/sr0") == "TESTSERIAL001"
+        # /dev/sr1 has no serial reported by firmware
+        assert serials.get("/dev/sr1") is None
+
+
+def test_set_drive_busy_restores_hardware_status_when_ejected():
+    dm = DriveManager(default_device="/dev/sr0")
+    with patch("glob.glob", return_value=["/dev/sr0"]):
+        with patch("pathlib.Path.exists", return_value=False):
+            dm.scan_drives()
+            d = dm.get_drive("/dev/sr0")
+            d.disc_label = "OLD_DISC"
+            d.disc_type = "DVD"
+            d.last_error = "Old CSS error"
+            dm.set_drive_busy("/dev/sr0", True, "job_test")
+
+            # Simulate physical manual eject while busy: hardware status is CDS_TRAY_OPEN (2)
+            with patch("os.path.exists", return_value=True), \
+                 patch("backend.core.drive_manager.DriveManager.get_hardware_status", return_value=(DriveState.TRAY_OPEN, None, None)):
+                dm.set_drive_busy("/dev/sr0", False)
+                d = dm.get_drive("/dev/sr0")
+                assert d.state == "tray_open"
+                assert d.disc_label is None
+                assert d.active_job_id is None
+                assert d.is_locked is False
+                assert d.last_error is None
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_recovers_orphaned_busy_drive():
+    import asyncio
+    dm = DriveManager(default_device="/dev/sr0", poll_interval=0.05)
+    with patch("glob.glob", return_value=["/dev/sr0"]):
+        with patch("pathlib.Path.exists", return_value=False):
+            dm.scan_drives()
+            d = dm.get_drive("/dev/sr0")
+            d.state = "busy"
+            d.active_job_id = None
+            d.disc_label = "STUCK_DISC"
+            # Set busy timestamp > 5s in the past to simulate orphaned busy drive
+            dm._busy_timestamps["/dev/sr0"] = 100.0
+
+            with patch("time.time", return_value=200.0), \
+                 patch("backend.core.drive_manager.DriveManager.get_hardware_status", return_value=(DriveState.EMPTY, None, None)):
+                # Run poll loop for one iteration
+                task = asyncio.create_task(dm.poll_loop())
+                await asyncio.sleep(0.1)
+                dm.stop()
+                await asyncio.sleep(0.1)
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+                d = dm.get_drive("/dev/sr0")
+                assert d.state == "empty"
+                assert d.disc_label is None
+
+
+def test_drive_manager_profile_confirmed():
+    dm = DriveManager(default_device="/dev/sr0")
+    with patch("glob.glob", return_value=["/dev/sr0"]), \
+         patch("pathlib.Path.exists", return_value=False):
+        dm.scan_drives()
+        drv = dm.get_drive("/dev/sr0")
+        assert drv.profile_confirmed is True
+
+        # Custom checker that returns False for unconfirmed titles
+        dm.set_profile_confirmed_checker(lambda label, dtype: label == "CONFIRMED_TITLE")
+
+        drv.state = DriveState.DISC_DETECTED.value
+        drv.disc_label = "RANDOM_UNKNOWN_DISC"
+        drv.disc_type = "DVD"
+        drv.profile_confirmed = None
+        # get_drive should evaluate checker
+        d = dm.get_drive("/dev/sr0")
+        assert d.profile_confirmed is False
+
+        # When confirmed title
+        drv.disc_label = "CONFIRMED_TITLE"
+        drv.profile_confirmed = None
+        d = dm.get_drive("/dev/sr0")
+        assert d.profile_confirmed is True
+
+        # When manually overridden, profile_confirmed is set to True
+        drv.disc_label = "RANDOM_UNKNOWN_DISC"
+        drv.profile_confirmed = False
+        dm.set_profile_override("/dev/sr0", "dvd_live_action")
+        d = dm.get_drive("/dev/sr0")
+        assert d.profile_confirmed is True
+
+
+def test_drive_manager_firmware_revision():
+    dm = DriveManager(default_device="/dev/sr0")
+
+    def mock_exists(self):
+        return str(self).endswith("/device/rev") or str(self).endswith("/device/model")
+
+    def mock_read_text(self):
+        if str(self).endswith("/device/rev"):
+            return "1.03\n"
+        if str(self).endswith("/device/model"):
+            return "BH16NS40\n"
+        return ""
+
+    with patch("glob.glob", return_value=["/dev/sr0"]), \
+         patch("pathlib.Path.exists", mock_exists), \
+         patch("pathlib.Path.read_text", mock_read_text):
+        drives = dm.scan_drives()
+        assert len(drives) == 1
+        assert drives[0].firmware_revision == "1.03"
+        assert "BH16NS40" in drives[0].model
+
+
+def test_custom_drive_labels():
+    with patch("glob.glob", return_value=["/dev/sr0", "/dev/sr1"]):
+        with patch("pathlib.Path.exists", return_value=False):
+            dm = DriveManager(drive_labels={"/dev/sr0": "BD", "/dev/sr1": "04"})
+            drives = dm.scan_drives()
+            d0 = dm.get_drive("/dev/sr0")
+            d1 = dm.get_drive("/dev/sr1")
+            assert d0.tray_label == "BD"
+            assert d1.tray_label == "04"
+            assert d1.tower_slot == 4
+
+            # Update label dynamically
+            dm.set_drive_label("/dev/sr0", "A1")
+            assert dm.get_drive("/dev/sr0").tray_label == "A1"
+
+            # Clear label resets to default sequential mapping
+            dm.set_drive_label("/dev/sr1", "")
+            # /dev/sr1 default fallback is slot 1, label "01"
+            assert dm.get_drive("/dev/sr1").tray_label == "01"
+
+
+def test_api_set_drive_label():
+    from fastapi.testclient import TestClient
+    from backend.api.main import app, drive_manager
+    from backend.api.schemas import DriveInfo
+
+    client = TestClient(app)
+    mock_drv = DriveInfo(
+        device_path="/dev/sr0",
+        state="empty",
+        serial_number="TESTSERIAL123",
+        tray_label="07"
+    )
+    with patch.object(drive_manager, "get_drive", return_value=mock_drv):
+        with patch.object(drive_manager, "set_drive_label", return_value="BD"):
+            res = client.post("/api/drive/label", json={"device_path": "/dev/sr0", "tray_label": "BD"})
+            assert res.status_code == 200
+            data = res.json()
+            assert data["status"] == "ok"
+            assert data["tray_label"] == "BD"
+
+
+def test_active_job_preserves_profile_when_disc_label_missing():
+    from backend.api.schemas import DriveInfo
+
+    dm = DriveManager()
+    dm._profile_resolver = lambda disc_type, disc_label: (
+        "dvd_animation" if "GRAVITY_FALLS" in (disc_label or "") else "dvd_live_action"
+    )
+    dm._drives["/dev/sr7"] = DriveInfo(
+        device_path="/dev/sr7",
+        state=DriveState.TRAY_OPEN.value,
+        disc_label=None,
+        disc_type=None,
+        active_job_id="d789ffd9",
+        active_profile="dvd_animation",
+    )
+
+    drv = dm.get_drive("/dev/sr7")
+    assert drv is not None
+    assert drv.state == DriveState.BUSY.value
+    assert drv.active_profile == "dvd_animation"
+
+    drives_by_path = {d.device_path: d for d in dm.get_drives()}
+    assert "/dev/sr7" in drives_by_path
+    assert drives_by_path["/dev/sr7"].active_profile == "dvd_animation"
+
+    # Manual override also applies even when disc_label is None
+    dm.set_profile_override("/dev/sr7", "dvd_live_action")
+    drv_overridden = dm.get_drive("/dev/sr7")
+    assert drv_overridden.active_profile == "dvd_live_action"
+    assert drv_overridden.profile_confirmed is True
+
+
+def test_api_drives_recovers_active_job_metadata_and_quality_profile_persists():
+    from unittest.mock import AsyncMock
+    from fastapi.testclient import TestClient
+    from backend.api.main import app, drive_manager, job_store
+    from backend.api.schemas import DriveInfo
+
+    client = TestClient(app)
+    drv = DriveInfo(
+        device_path="/dev/sr7",
+        state=DriveState.BUSY.value,
+        disc_label=None,
+        disc_type=None,
+        active_job_id="job-anim-1",
+        active_profile=None,
+    )
+
+    with patch.object(drive_manager, "_drives", {"/dev/sr7": drv}), \
+         patch.object(drive_manager, "_profile_overrides", {}), \
+         patch.object(drive_manager, "_profile_resolver", return_value="dvd_animation"), \
+         patch.object(job_store, "get_job", new=AsyncMock(return_value={
+             "id": "job-anim-1",
+             "disc_label": "GRAVITY_FALLS_S1_D2",
+             "disc_type": "DVD",
+             "active_profile": "dvd_animation",
+         })):
+        res = client.get("/api/drives")
+        assert res.status_code == 200
+        payload = res.json()
+        assert len(payload) == 1
+        assert payload[0]["disc_label"] == "GRAVITY_FALLS_S1_D2"
+        assert payload[0]["disc_type"] == "DVD"
+        assert payload[0]["active_profile"] == "dvd_animation"
+
+    with patch.object(drive_manager, "_drives", {"/dev/sr7": drv}), \
+         patch.object(drive_manager, "_profile_overrides", {}), \
+         patch.object(job_store, "update_job", new=AsyncMock()) as mock_update_job, \
+         patch.object(job_store, "get_transcoding_tracks", new=AsyncMock(return_value=[])):
+        res = client.post(
+            "/api/drive/quality-profile",
+            json={"device_path": "/dev/sr7", "profile_id": "dvd_animation"},
+        )
+        assert res.status_code == 200
+        assert res.json()["active_profile"] == "dvd_animation"
+        mock_update_job.assert_awaited_once_with("job-anim-1", active_profile="dvd_animation")
+
+
+def test_identify_and_confirm_discovered_title():
+    import asyncio
+    from unittest.mock import AsyncMock
+    from backend.api.main import _identify_and_confirm_drive_title, drive_manager, job_store, metadata_fetcher
+    from backend.api.schemas import DriveInfo
+
+    drv = DriveInfo(
+        device_path="/dev/sr7",
+        state=DriveState.BUSY.value,
+        disc_label="Jurassic Park",
+        disc_type="BD",
+        active_job_id="job-jp-1",
+        active_profile="bluray_live_action",
+        profile_confirmed=False,
+    )
+
+    with patch.object(drive_manager, "_drives", {"/dev/sr7": drv}), \
+         patch.object(drive_manager, "_profile_overrides", {}), \
+         patch.object(drive_manager, "_profile_confirmed_checker", None), \
+         patch.object(metadata_fetcher, "is_show_animated", new=AsyncMock(return_value=False)), \
+         patch.object(metadata_fetcher, "search_show", new=AsyncMock(return_value=None)), \
+         patch("backend.api.main.is_title_confirmed", return_value=True), \
+         patch("backend.api.main.broadcast_ws", new=AsyncMock()), \
+         patch.object(job_store, "update_job", new=AsyncMock()):
+        asyncio.run(_identify_and_confirm_drive_title("/dev/sr7", "Jurassic Park", "BD", job_id="job-jp-1"))
+        assert drv.profile_confirmed is True
+        assert drv.active_profile == "bluray_live_action"
+
+    # When animated title is discovered late, auto-switches to animation and updates job
+    drv_anim = DriveInfo(
+        device_path="/dev/sr6",
+        state=DriveState.BUSY.value,
+        disc_label="TOY_STORY",
+        disc_type="DVD",
+        active_job_id="job-ts-1",
+        active_profile="dvd_live_action",
+        profile_confirmed=False,
+    )
+    with patch.object(drive_manager, "_drives", {"/dev/sr6": drv_anim}), \
+         patch.object(drive_manager, "_profile_overrides", {}), \
+         patch.dict(metadata_fetcher._cache, {}, clear=False), \
+         patch.object(metadata_fetcher, "is_show_animated", new=AsyncMock(return_value=True)), \
+         patch.object(metadata_fetcher, "search_show", new=AsyncMock(return_value=None)), \
+         patch("backend.api.main.broadcast_ws", new=AsyncMock()), \
+         patch("backend.api.main.emit_log", new=AsyncMock()), \
+         patch.object(job_store, "update_job", new=AsyncMock()) as mock_upd:
+        asyncio.run(_identify_and_confirm_drive_title("/dev/sr6", "TOY_STORY", "DVD", job_id="job-ts-1"))
+        assert drv_anim.active_profile == "dvd_animation"
+        assert drv_anim.profile_confirmed is True
+        mock_upd.assert_awaited_once_with("job-ts-1", active_profile="dvd_animation")
+
+
+def test_completed_disc_match_handles_disc_placeholder_and_title_variants():
+    dm = DriveManager()
+    dm._completed_disc_fingerprints = {
+        "DISC:92414208": {
+            "job_id": "bc6d9f5b",
+            "disc_label": "Jurassic Park",
+            "fingerprint": "DISC:92414208",
+        },
+        "GRAVITY_FALLS_S1_D1:9144448": {
+            "job_id": "f4b96acb",
+            "disc_label": "GRAVITY_FALLS_S1_D1",
+            "fingerprint": "GRAVITY_FALLS_S1_D1:9144448",
+        },
+    }
+
+    with patch.object(dm, "get_disc_fingerprint", return_value="JURASSIC_PARK_DOM:92414208"):
+        match = dm.get_completed_disc_match("/dev/sr7", "JURASSIC_PARK_DOM")
+        assert match is not None
+        assert match["job_id"] == "bc6d9f5b"
+
+    with patch.object(dm, "get_disc_fingerprint", return_value="DISC:9144448"):
+        match = dm.get_completed_disc_match("/dev/sr5", "DISC")
+        assert match is not None
+        assert match["job_id"] == "f4b96acb"
+
+    # Same sector count but distinct disc label must NOT falsely match
+    with patch.object(dm, "get_disc_fingerprint", return_value="GRAVITY_FALLS_S2_D1:9144448"):
+        assert dm.get_completed_disc_match("/dev/sr6", "GRAVITY_FALLS_S2_D1") is None
+
+    # Same volume label with a DIFFERENT sector count (studio duplicate label, e.g. Zim D3 vs D5)
+    dm._completed_disc_fingerprints["ZIM VOL 02 DISC 03:16378304"] = {
+        "job_id": "38ecfe6e",
+        "disc_label": "Zim Vol 02 Disc 03",
+        "fingerprint": "ZIM VOL 02 DISC 03:16378304",
+    }
+    with patch.object(dm, "get_disc_fingerprint", return_value="ZIM VOL 02 DISC 03:16310976"):
+        assert dm.get_completed_disc_match("/dev/sr8", "Zim Vol 02 Disc 03") is None
+        assert dm.has_distinct_completed_fingerprint("/dev/sr8", "Zim Vol 02 Disc 03") is True
+    with patch.object(dm, "get_disc_fingerprint", return_value="ZIM VOL 02 DISC 03:16378304"):
+        assert dm.get_completed_disc_match("/dev/sr3", "Zim Vol 02 Disc 03") is not None
+        assert dm.has_distinct_completed_fingerprint("/dev/sr3", "Zim Vol 02 Disc 03") is False
+    assert dm.get_fingerprint_for_job("38ecfe6e") == "ZIM VOL 02 DISC 03:16378304"
+    assert dm.get_fingerprint_for_job("missing") is None
+
+
+def test_load_completed_fingerprints_from_disk(tmp_path):
+    """Ensures persisted fingerprints on disk load cleanly for job lookups."""
+    import json
+    from pathlib import Path
+    fp_path = tmp_path / "completed_disc_fingerprints.json"
+    fp_path.write_text(json.dumps({
+        "ZIM VOL 02 DISC 03:16310976": {
+            "job_id": "d0cc862c",
+            "disc_label": "Zim Vol 02 Disc 03",
+            "fingerprint": "ZIM VOL 02 DISC 03:16310976",
+        }
+    }))
+    dm = DriveManager.__new__(DriveManager)
+    dm._completed_disc_fingerprints = {}
+    real_path = Path
+    with patch(
+        "backend.core.drive_manager.Path",
+        side_effect=lambda p: fp_path if str(p) == "/config/completed_disc_fingerprints.json" else real_path(p),
+    ):
+        assert dm.get_fingerprint_for_job("d0cc862c") == "ZIM VOL 02 DISC 03:16310976"
+
+
+def test_eject_cancels_ripper_and_is_drive_ejected_detects_open_or_cooldown():
+    import time
+    from unittest.mock import AsyncMock
+    from fastapi.testclient import TestClient
+    from backend.api.main import app, drive_manager, ripper, _is_drive_ejected
+
+    client = TestClient(app)
+    with patch.object(drive_manager, "clear_drive_error") as mock_clear, \
+         patch.object(ripper, "cancel", new=AsyncMock()) as mock_cancel, \
+         patch.object(drive_manager, "unlock_and_eject", return_value=True) as mock_eject:
+        res = client.post("/api/drive/eject", json={"device_path": "/dev/sr7"})
+        assert res.status_code == 200
+        assert res.json()["success"] is True
+        mock_clear.assert_called_once_with("/dev/sr7")
+        mock_cancel.assert_awaited_once_with("/dev/sr7")
+        mock_eject.assert_called_once_with("/dev/sr7")
+
+    with patch.dict(drive_manager._eject_cooldown, {"/dev/sr7": time.time() + 10.0}, clear=False):
+        assert _is_drive_ejected("/dev/sr7") is True
+
+    with patch.dict(drive_manager._eject_cooldown, {"/dev/sr7": 0.0}, clear=False), \
+         patch.object(drive_manager, "get_hardware_status", return_value=(DriveState.TRAY_OPEN, None, None)):
+        assert _is_drive_ejected("/dev/sr7") is True
+
+    with patch.dict(drive_manager._eject_cooldown, {"/dev/sr7": 0.0}, clear=False), \
+         patch.object(drive_manager, "get_hardware_status", return_value=(DriveState.DISC_DETECTED, "DISC", "BD")):
+        assert _is_drive_ejected("/dev/sr7") is False
+
+
+def test_poll_loop_removes_powered_off_drives_and_recovers_from_timeout():
+    import asyncio
+    from backend.api.schemas import DriveInfo
+
+    dm = DriveManager()
+    dm._drives = {
+        "/dev/sr0": DriveInfo(device_path="/dev/sr0", state=DriveState.EMPTY.value),
+        "/dev/sr7": DriveInfo(device_path="/dev/sr7", state=DriveState.EMPTY.value),
+    }
+
+    async def run_one_iteration():
+        async def fake_sleep(_sec):
+            dm._running = False
+
+        def fake_scan():
+            dm._drives.pop("/dev/sr0", None)
+            return list(dm._drives.values())
+
+        with patch("backend.core.drive_manager.glob.glob", return_value=["/dev/sr7"]), \
+             patch.object(dm, "scan_drives", side_effect=fake_scan) as mock_scan, \
+             patch("backend.core.drive_manager.os.path.exists", side_effect=lambda p: p == "/dev/sr7"), \
+             patch.object(dm, "get_hardware_status", return_value=(DriveState.EMPTY, None, None)), \
+             patch("backend.core.drive_manager.asyncio.sleep", side_effect=fake_sleep):
+            await dm.poll_loop()
+            assert mock_scan.called
+            assert "/dev/sr0" not in dm._drives
+            assert "/dev/sr7" in dm._drives
+
+    asyncio.run(run_one_iteration())
+
+    # Verify TimeoutError on hardware poll does not wedge poll_loop
+    dm2 = DriveManager()
+    dm2._drives = {"/dev/sr0": DriveInfo(device_path="/dev/sr0", state=DriveState.EMPTY.value)}
+
+    async def run_timeout_iteration():
+        polls = 0
+        orig_wait_for = asyncio.wait_for
+
+        async def fake_sleep(_sec):
+            dm2._running = False
+
+        async def fake_wait_for(coro, timeout=None):
+            nonlocal polls
+            polls += 1
+            if hasattr(coro, "close"):
+                coro.close()
+            raise asyncio.TimeoutError()
+
+        with patch("backend.core.drive_manager.glob.glob", return_value=["/dev/sr0"]), \
+             patch("backend.core.drive_manager.os.path.exists", return_value=True), \
+             patch.object(dm2, "get_hardware_status", return_value=(DriveState.EMPTY, None, None)), \
+             patch("backend.core.drive_manager.asyncio.wait_for", side_effect=fake_wait_for), \
+             patch("backend.core.drive_manager.asyncio.sleep", side_effect=fake_sleep):
+            await dm2.poll_loop()
+            assert polls == 1
+
+    asyncio.run(run_timeout_iteration())
+
+
+def test_set_drive_read_speed_uses_dvd_base_in_bd_drive():
+    from backend.api.schemas import DriveInfo
+
+    dm = DriveManager(default_device="/dev/sr6")
+    dm._drives = {
+        "/dev/sr6": DriveInfo(
+            device_path="/dev/sr6",
+            model="HL-DT-ST BD-RE  BH16NS40",
+            state=DriveState.DISC_DETECTED.value,
+            disc_type="DVD",
+        ),
+        "/dev/sr8": DriveInfo(
+            device_path="/dev/sr8",
+            model="PIONEER BD-RW  BDR-XD08U",
+            state=DriveState.DISC_DETECTED.value,
+            disc_type="BD",
+        ),
+    }
+
+    with patch("backend.core.drive_manager.subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(returncode=0)
+
+        # DVD inside BD drive uses 1385 KB/s base: 2x -> 2770 KB/s (0x0ad2)
+        assert dm.set_drive_read_speed("/dev/sr6", 2) is True
+        dvd_cmd = mock_run.call_args_list[0][0][0]
+        assert dvd_cmd[2:6] == ["bb", "00", "0a", "d2"]
+
+        # BD inside BD drive uses 4495 KB/s base: 2x -> 8990 KB/s (0x231e)
+        assert dm.set_drive_read_speed("/dev/sr8", 2) is True
+        bd_cmd = mock_run.call_args_list[1][0][0]
+        assert bd_cmd[2:6] == ["bb", "00", "23", "1e"]
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,1011 @@
+{
+  "series_name": "Star Trek: The Next Generation",
+  "aliases": [
+    "TNG",
+    "STNG",
+    "NEXTGEN",
+    "STAR TREK THE NEXT GENERATION",
+    "STAR TREK TNG"
+  ],
+  "label_patterns": [
+    "^(?:STNG|TNG)[_S\\s]*(\\d+)[_D\\s]*(\\d+)$",
+    "^STNGD?(\\d+)$",
+    "^NEXTGEN(\\d*)$"
+  ],
+  "seasons": {
+    "1": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Encounter at Farpoint",
+          "min_duration": 4800
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "The Naked Now",
+          "min_duration": 2200
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Code of Honor",
+          "min_duration": 2200
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 4,
+          "title": "The Last Outpost"
+        },
+        {
+          "index": 1,
+          "episode": 5,
+          "title": "Where No One Has Gone Before"
+        },
+        {
+          "index": 2,
+          "episode": 6,
+          "title": "Lonely Among Us"
+        },
+        {
+          "index": 3,
+          "episode": 7,
+          "title": "Justice"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 8,
+          "title": "The Battle"
+        },
+        {
+          "index": 1,
+          "episode": 9,
+          "title": "Hide and Q"
+        },
+        {
+          "index": 2,
+          "episode": 10,
+          "title": "Haven"
+        },
+        {
+          "index": 3,
+          "episode": 11,
+          "title": "The Big Goodbye"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 12,
+          "title": "Datalore"
+        },
+        {
+          "index": 1,
+          "episode": 13,
+          "title": "Angel One"
+        },
+        {
+          "index": 2,
+          "episode": 14,
+          "title": "11001001"
+        },
+        {
+          "index": 3,
+          "episode": 15,
+          "title": "Too Short a Season"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 16,
+          "title": "When the Bough Breaks"
+        },
+        {
+          "index": 1,
+          "episode": 17,
+          "title": "Home Soil"
+        },
+        {
+          "index": 2,
+          "episode": 18,
+          "title": "Coming of Age"
+        },
+        {
+          "index": 3,
+          "episode": 19,
+          "title": "Heart of Glory"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 20,
+          "title": "The Arsenal of Freedom"
+        },
+        {
+          "index": 1,
+          "episode": 21,
+          "title": "Symbiosis"
+        },
+        {
+          "index": 2,
+          "episode": 22,
+          "title": "Skin of Evil"
+        },
+        {
+          "index": 3,
+          "episode": 23,
+          "title": "We'll Always Have Paris"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 24,
+          "title": "Conspiracy"
+        },
+        {
+          "index": 1,
+          "episode": 25,
+          "title": "The Neutral Zone"
+        }
+      ]
+    },
+    "2": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "The Child"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Where Silence Has Lease"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Elementary, Dear Data"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "The Outrageous Okona"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "Loud as a Whisper"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "The Schizoid Man"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "Unnatural Selection"
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "A Matter of Honor"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "title": "The Measure of a Man"
+        },
+        {
+          "index": 1,
+          "episode": 10,
+          "title": "The Dauphin"
+        },
+        {
+          "index": 2,
+          "episode": 11,
+          "title": "Contagion"
+        },
+        {
+          "index": 3,
+          "episode": 12,
+          "title": "The Royale"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "Time Squared"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "The Icarus Factor"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "Pen Pals"
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "Q Who"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 17,
+          "title": "Samaritan Snare"
+        },
+        {
+          "index": 1,
+          "episode": 18,
+          "title": "Up the Long Ladder"
+        },
+        {
+          "index": 2,
+          "episode": 19,
+          "title": "Manhunt"
+        },
+        {
+          "index": 3,
+          "episode": 20,
+          "title": "The Emissary"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 21,
+          "title": "Peak Performance"
+        },
+        {
+          "index": 1,
+          "episode": 22,
+          "title": "Shades of Gray"
+        }
+      ]
+    },
+    "3": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Evolution"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "The Ensigns of Command"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "The Survivors"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "Who Watches the Watchers"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "The Bonding"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "Booby Trap"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "The Enemy"
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "The Price"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "title": "The Vengeance Factor"
+        },
+        {
+          "index": 1,
+          "episode": 10,
+          "title": "The Defector"
+        },
+        {
+          "index": 2,
+          "episode": 11,
+          "title": "The Hunted"
+        },
+        {
+          "index": 3,
+          "episode": 12,
+          "title": "The High Ground"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "Deja Q"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "A Matter of Perspective"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "Yesterday's Enterprise"
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "The Offspring"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 17,
+          "title": "Sins of the Father"
+        },
+        {
+          "index": 1,
+          "episode": 18,
+          "title": "Allegiance"
+        },
+        {
+          "index": 2,
+          "episode": 19,
+          "title": "Captain's Holiday"
+        },
+        {
+          "index": 3,
+          "episode": 20,
+          "title": "Tin Man"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 21,
+          "title": "Hollow Pursuits"
+        },
+        {
+          "index": 1,
+          "episode": 22,
+          "title": "The Most Toys"
+        },
+        {
+          "index": 2,
+          "episode": 23,
+          "title": "Sarek"
+        },
+        {
+          "index": 3,
+          "episode": 24,
+          "title": "M\u00e9nage \u00e0 Troi"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 25,
+          "title": "Transfigurations"
+        },
+        {
+          "index": 1,
+          "episode": 26,
+          "title": "The Best of Both Worlds, Part I"
+        }
+      ]
+    },
+    "4": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "The Best of Both Worlds, Part II"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Family"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Brothers"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "Suddenly Human"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "Remember Me"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "Legacy"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "Reunion"
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "Future Imperfect"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "title": "Final Mission"
+        },
+        {
+          "index": 1,
+          "episode": 10,
+          "title": "The Loss"
+        },
+        {
+          "index": 2,
+          "episode": 11,
+          "title": "Data's Day"
+        },
+        {
+          "index": 3,
+          "episode": 12,
+          "title": "The Wounded"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "Devil's Due"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "Clues"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "First Contact"
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "Galaxy's Child"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 17,
+          "title": "Night Terrors"
+        },
+        {
+          "index": 1,
+          "episode": 18,
+          "title": "Identity Crisis"
+        },
+        {
+          "index": 2,
+          "episode": 19,
+          "title": "The Nth Degree"
+        },
+        {
+          "index": 3,
+          "episode": 20,
+          "title": "Qpid"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 21,
+          "title": "The Drumhead"
+        },
+        {
+          "index": 1,
+          "episode": 22,
+          "title": "Half a Life"
+        },
+        {
+          "index": 2,
+          "episode": 23,
+          "title": "The Host"
+        },
+        {
+          "index": 3,
+          "episode": 24,
+          "title": "The Mind's Eye"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 25,
+          "title": "In Theory"
+        },
+        {
+          "index": 1,
+          "episode": 26,
+          "title": "Redemption, Part I"
+        }
+      ]
+    },
+    "5": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Redemption, Part II"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Darmok"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Ensign Ro"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "Silicon Avatar"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "Disaster"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "The Game"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "Unification, Part I"
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "Unification, Part II"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "title": "A Matter of Time"
+        },
+        {
+          "index": 1,
+          "episode": 10,
+          "title": "New Ground"
+        },
+        {
+          "index": 2,
+          "episode": 11,
+          "title": "Hero Worship"
+        },
+        {
+          "index": 3,
+          "episode": 12,
+          "title": "Violations"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "The Masterpiece Society"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "Conundrum"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "Power Play"
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "Ethics"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 17,
+          "title": "The Outcast"
+        },
+        {
+          "index": 1,
+          "episode": 18,
+          "title": "Cause and Effect"
+        },
+        {
+          "index": 2,
+          "episode": 19,
+          "title": "The First Duty"
+        },
+        {
+          "index": 3,
+          "episode": 20,
+          "title": "Cost of Living"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 21,
+          "title": "The Perfect Mate"
+        },
+        {
+          "index": 1,
+          "episode": 22,
+          "title": "Imaginary Friend"
+        },
+        {
+          "index": 2,
+          "episode": 23,
+          "title": "I, Borg"
+        },
+        {
+          "index": 3,
+          "episode": 24,
+          "title": "The Next Phase"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 25,
+          "title": "The Inner Light"
+        },
+        {
+          "index": 1,
+          "episode": 26,
+          "title": "Time's Arrow, Part I"
+        }
+      ]
+    },
+    "6": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Time's Arrow, Part II"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Realm of Fear"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Man of the People"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "Relics"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "Schisms"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "True Q"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "Rascals"
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "A Fistful of Datas"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "title": "The Quality of Life"
+        },
+        {
+          "index": 1,
+          "episode": 10,
+          "title": "Chain of Command, Part I"
+        },
+        {
+          "index": 2,
+          "episode": 11,
+          "title": "Chain of Command, Part II"
+        },
+        {
+          "index": 3,
+          "episode": 12,
+          "title": "Ship in a Bottle"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "Aquiel"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "Face of the Enemy"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "Tapestry"
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "Birthright, Part I"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 17,
+          "title": "Birthright, Part II"
+        },
+        {
+          "index": 1,
+          "episode": 18,
+          "title": "Starship Mine"
+        },
+        {
+          "index": 2,
+          "episode": 19,
+          "title": "Lessons"
+        },
+        {
+          "index": 3,
+          "episode": 20,
+          "title": "The Chase"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 21,
+          "title": "Frame of Mind"
+        },
+        {
+          "index": 1,
+          "episode": 22,
+          "title": "Suspicions"
+        },
+        {
+          "index": 2,
+          "episode": 23,
+          "title": "Rightful Heir"
+        },
+        {
+          "index": 3,
+          "episode": 24,
+          "title": "Second Chances"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 25,
+          "title": "Timescape"
+        },
+        {
+          "index": 1,
+          "episode": 26,
+          "title": "Descent, Part I"
+        }
+      ]
+    },
+    "7": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Descent, Part II"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Liaisons"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Interface"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "Gambit, Part I"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "Gambit, Part II"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "Phantasms"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "Dark Page"
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "Attached"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "title": "Force of Nature"
+        },
+        {
+          "index": 1,
+          "episode": 10,
+          "title": "Inheritance"
+        },
+        {
+          "index": 2,
+          "episode": 11,
+          "title": "Parallels"
+        },
+        {
+          "index": 3,
+          "episode": 12,
+          "title": "The Pegasus"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "Homeward"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "Sub Rosa"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "Lower Decks"
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "Thine Own Self"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 17,
+          "title": "Masks"
+        },
+        {
+          "index": 1,
+          "episode": 18,
+          "title": "Eye of the Beholder"
+        },
+        {
+          "index": 2,
+          "episode": 19,
+          "title": "Genesis"
+        },
+        {
+          "index": 3,
+          "episode": 20,
+          "title": "Journey's End"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 21,
+          "title": "Firstborn"
+        },
+        {
+          "index": 1,
+          "episode": 22,
+          "title": "Bloodlines"
+        },
+        {
+          "index": 2,
+          "episode": 23,
+          "title": "Emergence"
+        },
+        {
+          "index": 3,
+          "episode": 24,
+          "title": "Preemptive Strike"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 25,
+          "title": "All Good Things...",
+          "min_duration": 4800
+        }
+      ]
+    }
+  }
+}

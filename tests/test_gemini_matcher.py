@@ -1,0 +1,294 @@
+import pytest
+from pathlib import Path
+from backend.intelligence.gemini_matcher import GeminiMatcher, IdentificationResult
+
+
+@pytest.mark.asyncio
+async def test_gemini_matcher_fallback():
+    # Test matcher without API key fails cleanly without corrupting track assignments
+    matcher = GeminiMatcher(api_key="")
+
+    canonical_eps = [
+        {"season": 4, "episode": 1, "title": "Edge of Tomorty: Rick Die Rickpeat"},
+        {"season": 4, "episode": 2, "title": "The Old Man and the Seat"},
+        {"season": 4, "episode": 8, "title": "The Vat of Acid Episode"}
+    ]
+
+    with pytest.raises(ValueError, match="Gemini API key is not configured"):
+        await matcher.match_track(
+            show_hint="Rick and Morty",
+            season_hint=4,
+            track_index=2,
+            duration_seconds=1320,
+            subtitles_sample="Morty: A vat of acid? Are you dying of dementia?",
+            title_card_images=[],
+            canonical_episodes=canonical_eps
+        )
+
+
+@pytest.mark.asyncio
+async def test_gemini_matcher_batch_fallback():
+    matcher = GeminiMatcher(api_key="")
+
+    canonical_eps = [
+        {"season": 1, "episode": 1, "title": "No Pain, No Gain"},
+        {"season": 1, "episode": 2, "title": "Who Gives a Buck?"},
+        {"season": 1, "episode": 3, "title": "Leap Frogs"},
+        {"season": 1, "episode": 4, "title": "Bedfellows"},
+    ]
+
+    tracks = [
+        {"id": "t1", "track_index": 0, "duration_seconds": 1500, "subtitles_sample": "Sample dialogue 1"},
+        {"id": "t2", "track_index": 1, "duration_seconds": 1520, "subtitles_sample": "Sample dialogue 2"},
+    ]
+
+    with pytest.raises(ValueError, match="Gemini API key is not configured"):
+        await matcher.match_tracks_batch(
+            show_hint="Rockos Modern Life",
+            season_hint=1,
+            tracks=tracks,
+            canonical_episodes=canonical_eps
+        )
+
+
+def test_fetch_available_gemini_models_defaults():
+    from backend.intelligence.gemini_matcher import fetch_available_gemini_models
+    models = fetch_available_gemini_models(api_key="")
+    assert len(models) > 0
+    ids = [m["id"] for m in models]
+    assert "gemini-3.8-flash" in ids
+    assert "gemini-3.6-flash" in ids
+    assert "gemini-2.5-flash" in ids
+    # Top model should be recommended
+    assert models[0]["is_recommended"] is True
+
+
+def test_get_gemini_models_endpoint():
+    from starlette.testclient import TestClient
+    from backend.api.main import app
+
+    client = TestClient(app)
+    response = client.get("/api/gemini/models")
+    assert response.status_code == 200
+    data = response.json()
+    assert isinstance(data, list)
+    assert len(data) > 0
+    assert "id" in data[0]
+    assert "name" in data[0]
+    assert "display_name" in data[0]
+    assert "is_recommended" in data[0]
+
+
+def test_hydrogen_models_recommended_and_ranked_first():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from backend.intelligence.gemini_matcher import fetch_available_gemini_models, _MODEL_CACHE
+
+    _MODEL_CACHE.clear()
+    fake_models = [
+        SimpleNamespace(name="models/gemini-3.8-flash", display_name="Gemini 3.8 Flash", supported_actions=["generateContent"], description=""),
+        SimpleNamespace(name="models/gemini-4-argon", display_name="Gemini 4 Argon", supported_actions=["generateContent"], description=""),
+        SimpleNamespace(name="models/gemini-4-hydrogen", display_name="Gemini 4 Hydrogen", supported_actions=["generateContent"], description=""),
+        SimpleNamespace(name="models/gemini-2.5-flash", display_name="Gemini 2.5 Flash", supported_actions=["generateContent"], description=""),
+    ]
+    fake_client = MagicMock()
+    fake_client.models.list.return_value = fake_models
+
+    with patch("google.genai.Client", return_value=fake_client):
+        res = fetch_available_gemini_models(api_key="test-key-123456", force_refresh=True)
+
+    assert res[0]["id"] == "gemini-4-hydrogen"
+    assert res[0]["is_recommended"] is True
+    assert res[1]["id"] == "gemini-3.8-flash"
+    assert res[1]["is_recommended"] is True
+
+
+@pytest.mark.asyncio
+async def test_match_tracks_batch_runs_per_track_with_progress_callback(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    matcher = GeminiMatcher(api_key="")
+    matcher.api_key = "test-key"
+    mock_client = MagicMock()
+    matcher.client = mock_client
+
+    imgs = []
+    for i in range(5):
+        p = tmp_path / f"f{i}.jpg"
+        p.write_bytes(b"jpgdata")
+        imgs.append(p)
+
+    mock_client.models.generate_content.side_effect = [
+        SimpleNamespace(text='{"media_type": "tv", "show_title": "Gravity Falls", "season": 2, "episode": 15, "episode_title": "The Last Mabelcorn", "confidence": 0.99, "is_multi_segment": false, "reasoning": "Unicorn"}'),
+        SimpleNamespace(text='{"media_type": "tv", "show_title": "Gravity Falls", "season": 2, "episode": 16, "episode_title": "Roadside Attraction", "confidence": 0.98, "is_multi_segment": false, "reasoning": "RV"}'),
+    ]
+
+    progress_events = []
+    async def on_prog(done, total, res):
+        progress_events.append((done, total, res.episode))
+
+    tracks = [
+        {"track_id": "t1", "track_index": 0, "duration_seconds": 1320, "title_card_images": imgs},
+        {"track_id": "t2", "track_index": 1, "duration_seconds": 1324, "title_card_images": imgs[:2]},
+    ]
+    results = await matcher.match_tracks_batch(
+        show_hint="Gravity Falls",
+        season_hint=2,
+        tracks=tracks,
+        canonical_episodes=[
+            {"season": 2, "episode": 15, "title": "The Last Mabelcorn", "runtime": 22, "summary": ""},
+            {"season": 2, "episode": 16, "title": "Roadside Attraction", "runtime": 22, "summary": ""},
+        ],
+        progress_callback=on_prog,
+    )
+
+    assert len(results) == 2
+    assert mock_client.models.generate_content.call_count == 2
+    # First track attached prompt + all 5 frames
+    first_call_contents = mock_client.models.generate_content.call_args_list[0].kwargs["contents"]
+    assert len(first_call_contents) == 6
+    # Second track prompt includes S02E15 in claimed context
+    second_prompt = mock_client.models.generate_content.call_args_list[1].kwargs["contents"][0]
+    assert "S02E15" in second_prompt
+    assert progress_events == [(1, 2, 15), (2, 2, 16)]
+
+
+@pytest.mark.asyncio
+async def test_match_track_retries_empty_json_response():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    matcher = GeminiMatcher(api_key="")
+    matcher.api_key = "test-key"
+    matcher.model_name = "gemini-4-hydrogen"
+    mock_client = MagicMock()
+    matcher.client = mock_client
+
+    mock_client.models.generate_content.side_effect = [
+        SimpleNamespace(text=""),
+        SimpleNamespace(
+            text='{"media_type": "tv", "show_title": "The Pink Panther", "season": 7, "episode": 9, '
+                 '"episode_title": "Pink 8 Ball", "confidence": 0.99, "is_multi_segment": false, "reasoning": "Retry succeeded"}'
+        ),
+    ]
+
+    with patch("backend.intelligence.gemini_matcher.asyncio.sleep", new=AsyncMock()):
+        res = await matcher.match_track(
+            show_hint="The Pink Panther",
+            season_hint=7,
+            track_index=16,
+            duration_seconds=388,
+            subtitles_sample="",
+            title_card_images=[],
+            canonical_episodes=[],
+        )
+
+    assert mock_client.models.generate_content.call_count == 2
+    assert mock_client.models.generate_content.call_args_list[0].kwargs["model"] == "gemini-4-hydrogen"
+    assert mock_client.models.generate_content.call_args_list[1].kwargs["model"] == "gemini-4-hydrogen"
+    assert res.episode == 9
+    assert res.episode_title == "Pink 8 Ball"
+
+
+@pytest.mark.asyncio
+async def test_match_tracks_batch_preserves_partial_results_on_single_track_failure():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    matcher = GeminiMatcher(api_key="")
+    matcher.api_key = "test-key"
+    matcher.model_name = "gemini-4-hydrogen"
+    mock_client = MagicMock()
+    matcher.client = mock_client
+
+    # Track 1 fails across primary retry + fallback (3 empty responses), Track 2 succeeds
+    mock_client.models.generate_content.side_effect = [
+        SimpleNamespace(text=""),
+        SimpleNamespace(text=""),
+        SimpleNamespace(text="   "),
+        SimpleNamespace(
+            text='{"media_type": "tv", "show_title": "The Pink Panther", "season": 7, "episode": 10, '
+                 '"episode_title": "Pink Pipes", "confidence": 0.98, "is_multi_segment": false, "reasoning": "Matched track 2"}'
+        ),
+    ]
+
+    progress_events = []
+
+    async def on_prog(done, total, res):
+        progress_events.append((done, total, res.episode if res else None))
+
+    tracks = [
+        {"track_id": "t1", "track_index": 0, "duration_seconds": 388},
+        {"track_id": "t2", "track_index": 1, "duration_seconds": 387},
+    ]
+
+    with patch("backend.intelligence.gemini_matcher.asyncio.sleep", new=AsyncMock()):
+        results = await matcher.match_tracks_batch(
+            show_hint="The Pink Panther",
+            season_hint=7,
+            tracks=tracks,
+            canonical_episodes=[],
+            progress_callback=on_prog,
+        )
+
+    assert len(results) == 1
+    assert results[0].track_id == "t2"
+    assert results[0].episode == 10
+    assert mock_client.models.generate_content.call_count == 4
+    assert mock_client.models.generate_content.call_args_list[2].kwargs["model"] == "gemini-3.8-flash"
+    assert progress_events == [(1, 2, None), (2, 2, 10)]
+
+    # If all tracks fail, error is still surfaced
+    mock_client.models.generate_content.side_effect = [
+        SimpleNamespace(text=""),
+        SimpleNamespace(text=""),
+        SimpleNamespace(text=""),
+    ]
+    with patch("backend.intelligence.gemini_matcher.asyncio.sleep", new=AsyncMock()):
+        with pytest.raises(ValueError, match="Empty response text"):
+            await matcher.match_tracks_batch(
+                show_hint="The Pink Panther",
+                season_hint=7,
+                tracks=[{"track_id": "t1", "track_index": 0, "duration_seconds": 388}],
+                canonical_episodes=[],
+            )
+
+
+@pytest.mark.asyncio
+async def test_extract_title_card_frames_duration_tiers(tmp_path):
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from backend.intelligence.media_analyzer import MediaAnalyzer
+
+    ma = MediaAnalyzer()
+    seen_ss = []
+
+    async def _fake_exec(*cmd, **kwargs):
+        if "-ss" in cmd:
+            seen_ss.append(int(cmd[cmd.index("-ss") + 1]))
+        proc = MagicMock()
+        proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    vid = tmp_path / "sample.mkv"
+    vid.write_bytes(b"0")
+
+    with patch("asyncio.create_subprocess_exec", side_effect=_fake_exec):
+        with patch.object(ma, "get_duration", new=AsyncMock(return_value=388)):
+            seen_ss.clear()
+            await ma.extract_title_card_frames(vid, tmp_path / "out1")
+            assert seen_ss == [18, 45, 90, 180, 270]
+
+        with patch.object(ma, "get_duration", new=AsyncMock(return_value=1320)):
+            seen_ss.clear()
+            await ma.extract_title_card_frames(vid, tmp_path / "out2")
+            assert seen_ss == [45, 75, 120, 240, 420]
+
+        with patch.object(ma, "get_duration", new=AsyncMock(return_value=2700)):
+            seen_ss.clear()
+            await ma.extract_title_card_frames(vid, tmp_path / "out3")
+            assert seen_ss == [60, 180, 300, 600, 900]
+
+
+
+

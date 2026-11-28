@@ -1,0 +1,2100 @@
+import asyncio
+import logging
+import os
+import re
+import shutil
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from backend.api.schemas import DriveInfo, TrackResponse
+from backend.core.drive_manager import DriveState
+from backend.core.ripper import PartialExtractionError
+from backend.core.tasks import spawn
+from backend.intelligence.play_all_detector import detect_play_all_tracks
+
+logger = logging.getLogger("agrm.pipeline")
+
+
+def _api():
+    from backend.api import main as api_main
+    return api_main
+
+
+def on_drive_changed(drive: DriveInfo, old_state: DriveState, new_state: DriveState):
+    api = _api()
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    spawn(api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()]))
+    spawn(api.broadcast_ws("drive_status", drive.model_dump()))
+
+    if new_state == DriveState.DISC_DETECTED and drive.disc_label:
+        spawn(handle_disc_inserted(drive), name=f"disc_inserted:{drive.device_path}")
+
+
+async def _identify_and_confirm_drive_title(
+    dev: str,
+    disc_label: str,
+    disc_type: Optional[str],
+    drive: Optional[DriveInfo] = None,
+    job_id: Optional[str] = None,
+    emit_unconfirmed_warning: bool = False,
+) -> None:
+    """Runs async metadata lookup (TVMaze/Gemini) to detect animation & confirm disc title."""
+    api = _api()
+    show_hint, _, _ = api.metadata_fetcher.clean_disc_title(disc_label)
+    if not show_hint:
+        return
+    try:
+        is_anim = await api.metadata_fetcher.is_show_animated(show_hint)
+        show_data = await api.metadata_fetcher.search_show(show_hint)
+        cache = getattr(api.metadata_fetcher, "_cache", None)
+        if isinstance(cache, dict):
+            if is_anim:
+                cache[f"is_anim_{show_hint.lower().strip()}"] = {"is_animated": True}
+            elif show_data:
+                cache[f"is_anim_{show_hint.lower().strip()}"] = {"is_animated": bool(show_data.get("is_animated"))}
+        real_drv = api.drive_manager.get_drive(dev)
+        if real_drv and real_drv.profile_override:
+            return
+        if real_drv and job_id and real_drv.active_job_id and real_drv.active_job_id != job_id:
+            return
+        if is_anim:
+            anim_prof = "bluray_animation" if "BD" in (disc_type or "").upper() else "dvd_animation"
+            if drive:
+                drive.active_profile = anim_prof
+                drive.profile_confirmed = True
+            if real_drv:
+                real_drv.active_profile = anim_prof
+                real_drv.profile_confirmed = True
+            if job_id:
+                await api.job_store.update_job(job_id, active_profile=anim_prof)
+            await api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()])
+            await api.emit_log(f"[{dev}] Identified '{show_hint}' as Animation -> Auto-selected '{anim_prof}'", "ai")
+        elif show_data or api.is_title_confirmed(disc_label, disc_type):
+            if drive:
+                drive.profile_confirmed = True
+            if real_drv:
+                real_drv.profile_confirmed = True
+            await api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()])
+        else:
+            if drive:
+                drive.profile_confirmed = False
+            if real_drv:
+                real_drv.profile_confirmed = False
+            if emit_unconfirmed_warning:
+                await api.emit_log(
+                    f"[{dev}] Disc title '{disc_label}' was not automatically confirmed. Applied default fallback profile.",
+                    "warning",
+                )
+            await api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()])
+    except Exception as e:
+        logger.debug("[%s] Error in async title identification/confirmation: %s", dev, e)
+
+
+def _should_skip_label_only_history(device_path: str, disc_label: Optional[str]) -> bool:
+    """Returns True when physical fingerprinting distinguishes this disc from previously ripped discs with the same label."""
+    api = _api()
+    if api.drive_manager.has_distinct_completed_fingerprint(device_path, disc_label):
+        return True
+    boxset_reg = getattr(api.metadata_fetcher, "boxset_registry", None)
+    if boxset_reg and disc_label:
+        fp = api.drive_manager.get_disc_fingerprint(device_path, disc_label)
+        if fp and boxset_reg.has_fingerprint_override(fp):
+            return True
+    return False
+
+
+async def handle_disc_inserted(drive: DriveInfo):
+    """Handles newly detected discs: checks if already ripped, prompts or auto-ejects/auto-rips."""
+    api = _api()
+    dev = drive.device_path
+    if dev in api.active_pipeline_drives:
+        logger.info("Ignoring duplicate disc insert trigger for active drive %s", dev)
+        return
+
+    if drive.last_error:
+        logger.info("[%s] Optical drive has active error ('%s'); pausing auto-rip awaiting user action.", dev, drive.last_error)
+        return
+
+    # 1. Check physical disc fingerprint (prevents auto-closing drives from re-ripping the same physical disc)
+    fp_match = api.drive_manager.get_completed_disc_match(dev, drive.disc_label)
+    if fp_match:
+        api.drive_manager.set_already_ripped(dev, True, fp_match)
+        await api.emit_log(
+            f"[{dev}] Same physical disc '{drive.disc_label}' detected after tray close "
+            f"(fingerprint {fp_match.get('fingerprint')}, job {fp_match.get('job_id')}). "
+            f"Skipping duplicate auto-rip (Awaiting user action: Eject / Re-rip / Ignore).",
+            "warning",
+        )
+        await api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()])
+        await api.broadcast_ws("drive_status", drive.model_dump())
+        return
+
+    # Check if this disc's show is marked for re-ripping
+    show_hint, _, _ = api.metadata_fetcher.clean_disc_title(drive.disc_label)
+
+    # Immediate async check for Animation genre & title confirmation at disc insertion
+    if show_hint and not drive.profile_override:
+        await _identify_and_confirm_drive_title(
+            dev,
+            drive.disc_label,
+            drive.disc_type,
+            drive=drive,
+            emit_unconfirmed_warning=True,
+        )
+
+    is_show_allowed = False
+    if api.settings.allowed_rerip_series and show_hint:
+        norm_show = re.sub(r'[^a-z0-9]', '', show_hint.lower())
+        for allowed in api.settings.allowed_rerip_series:
+            norm_allowed = re.sub(r'[^a-z0-9]', '', (allowed or '').lower())
+            if norm_allowed and (norm_allowed == norm_show or norm_allowed in norm_show or norm_show in norm_allowed):
+                is_show_allowed = True
+                break
+
+    # Check database to see if this disc label was previously ripped / staged / exported
+    history = None
+    if not is_show_allowed and not _should_skip_label_only_history(dev, drive.disc_label):
+        history = await api.job_store.get_disc_history(drive.disc_label, api.settings.allowed_rerip_series)
+    if not is_show_allowed and history and history.get("track_count", 0) > 0:
+        api.drive_manager.set_already_ripped(dev, True, history)
+        tracks_summary = f"{history.get('track_count')} track(s)"
+        if history.get("canonical_show"):
+            ep_info = f": {history['canonical_show']}"
+            if history.get("canonical_season"):
+                ep_info += f" S{history['canonical_season']:02d}"
+            tracks_summary += ep_info
+
+        await api.emit_log(
+            f"[{dev}] Disc '{drive.disc_label}' was previously ripped ({tracks_summary}). "
+            f"Pausing auto-rip (Awaiting user action: Eject / Re-rip / Ignore).",
+            "warning",
+        )
+        if api.settings.auto_eject_already_ripped:
+            await api.emit_log(f"[{dev}] Auto-ejecting already-ripped disc '{drive.disc_label}'...", "info")
+            api.drive_manager.unlock_and_eject(dev)
+
+        await api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()])
+        await api.broadcast_ws("drive_status", drive.model_dump())
+        return
+
+    if is_show_allowed and history:
+        await api.emit_log(
+            f"[{dev}] Disc '{drive.disc_label}' ({show_hint}) is marked for re-ripping. Bypassing 'already ripped' lock.",
+            "info",
+        )
+
+    # If new disc and auto-rip enabled, start ingestion pipeline
+    if api.settings.auto_rip_on_insert:
+        if drive.state != DriveState.BUSY.value:
+            api.drive_manager.set_drive_busy(dev, True)
+            spawn(run_disc_pipeline(drive.disc_label, drive.disc_type or "DVD", dev), name=f"pipeline:{dev}")
+
+
+def _is_drive_ejected(dev: str) -> bool:
+    """Returns True when a drive tray was recently ejected or physically reports open/empty."""
+    api = _api()
+    cooldown = api.drive_manager._eject_cooldown.get(dev, 0)
+    if time.time() < cooldown:
+        return True
+    hw_st, _, _ = api.drive_manager.get_hardware_status(dev)
+    return hw_st in (DriveState.TRAY_OPEN, DriveState.EMPTY)
+
+
+def _is_movie_extra_track(
+    canonical_show: Optional[str],
+    canonical_title: Optional[str],
+    reasoning: Optional[str] = None,
+) -> bool:
+    """Returns True when a movie track is a bonus extra, featurette, or alternate cut rather than the main feature."""
+    c_title = (canonical_title or "").strip()
+    c_show = (canonical_show or "").strip()
+    r_low = (reasoning or "").lower()
+
+    if any(k in r_low for k in ("duplicate cut", "identical thumbnail")):
+        return True
+
+    extra_keywords = (
+        "Duplicate / Alternate Cut",
+        "Special Feature",
+        "Alternate Cut",
+        "Behind the Scenes",
+        "Featurette",
+        "Deleted",
+        "Bonus",
+    )
+    if any(k in c_title for k in extra_keywords):
+        return True
+
+    if not c_title:
+        return False
+
+    t_low = c_title.lower()
+    s_low = c_show.lower()
+    if t_low in ("movie", "main feature", "main feature film", "feature film"):
+        return False
+    if s_low and t_low == s_low:
+        return False
+    if any(k in r_low for k in ("main feature", "theatrical running time", "feature presentation")):
+        return False
+
+    return bool(s_low)
+
+
+def _resolve_ai_match_classification(match_obj, season_hint: Optional[int], exclude_extras: bool) -> dict:
+    """Normalizes media type, episode/season, extra flag, and staging status for a Gemini track match."""
+    is_movie = getattr(match_obj, "media_type", "tv") == "movie"
+    target_year = getattr(match_obj, "year", None)
+    ep_title = getattr(match_obj, "episode_title", None) or ""
+    if is_movie:
+        is_extra = _is_movie_extra_track(
+            getattr(match_obj, "show_title", None),
+            ep_title,
+            getattr(match_obj, "reasoning", None),
+        )
+        return {
+            "is_movie": True,
+            "is_play_all": False,
+            "is_extra": is_extra,
+            "status": "ignored" if (is_extra and exclude_extras) else "staged",
+            "season": None,
+            "episode": None,
+            "media_type": "movie",
+            "year": target_year,
+        }
+
+    is_play_all = any(k in ep_title for k in ("Play All", "Compilation"))
+    is_extra = (getattr(match_obj, "episode", None) is None and not is_play_all) or ("Special Feature" in ep_title)
+    return {
+        "is_movie": False,
+        "is_play_all": is_play_all,
+        "is_extra": is_extra,
+        "status": "ignored" if (is_extra and exclude_extras) or is_play_all else "staged",
+        "season": getattr(match_obj, "season", None) or season_hint or 1,
+        "episode": getattr(match_obj, "episode", None),
+        "media_type": "tv",
+        "year": target_year,
+    }
+
+
+async def _probe_duration_seconds(file_path: Path) -> int:
+    """Returns rounded duration in seconds for a media file via ffprobe, or 0 on error."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(file_path),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+        return max(0, int(float(stdout.decode().strip() or 0)))
+    except Exception:
+        return 0
+
+
+async def _validate_or_salvage_boxset_rip(
+    *,
+    dev: str,
+    disc_label: str,
+    disc_type: str,
+    raw_output_dir: Path,
+    ripped_files: list[Path],
+    salvaged_filenames: set[str],
+    resolve_profile_fn: Callable[[], Any],
+    progress_callback: Callable[[float, str, Optional[int]], Any],
+    emit_log_fn: Callable[[str, str], Any],
+    is_drive_ejected_fn: Callable[[str], bool],
+    disc_fingerprint: Optional[str] = None,
+) -> list[Path]:
+    """Validates extracted track count against a box set profile, recovering via marathon detection or HandBrake salvage."""
+    api = _api()
+    if not (api.metadata_fetcher and getattr(api.metadata_fetcher, "boxset_registry", None)):
+        return ripped_files
+
+    chapter_splits = api.metadata_fetcher.boxset_registry.get_chapter_splits(
+        disc_label, disc_label, disc_fingerprint=disc_fingerprint
+    )
+    if chapter_splits:
+        if len(ripped_files) < 1:
+            raise RuntimeError(
+                f"Incomplete rip for '{disc_label}': extracted 0 tracks. "
+                "Drive encountered read/decryption errors."
+            )
+        await emit_log_fn(
+            f"[{dev}] Disc '{disc_label}' is configured as a marathon title ({len(chapter_splits)} episodes across chapters). "
+            "Master track will be transcoded and split losslessly by chapters.",
+            "info",
+        )
+        return ripped_files
+
+    match = api.metadata_fetcher.boxset_registry.match_disc(
+        disc_label, disc_label, disc_fingerprint=disc_fingerprint
+    )
+    if not match:
+        return ripped_files
+
+    profile, s_num, d_num = match
+    profile_tracks = profile.get("seasons", {}).get(str(s_num), {}).get(str(d_num), [])
+    expected_main_eps = [t for t in profile_tracks if not t.get("is_extra")]
+    if len(ripped_files) >= len(expected_main_eps):
+        return ripped_files
+
+    # Detect unconfigured marathon masters (e.g. a 97m track holding 4 episodes) before failing
+    marathon_threshold_sec = max(2400, len(expected_main_eps) * 900)
+    durations = await asyncio.gather(*(api._probe_duration_seconds(p) for p in ripped_files))
+    max_dur = max(durations, default=0)
+    if max_dur >= marathon_threshold_sec:
+        await emit_log_fn(
+            f"[{dev}] Disc '{disc_label}' extracted a combined marathon track ({max_dur // 60}m for "
+            f"{len(expected_main_eps)} expected episodes). Proceeding to transcode and chapter-split.",
+            "info",
+        )
+        return ripped_files
+
+    if not is_drive_ejected_fn(dev):
+        disc_profile, show_hint_prof = await resolve_profile_fn()
+        await emit_log_fn(
+            f"[{dev}] MakeMKV extracted {len(ripped_files)} of {len(expected_main_eps)} expected episodes for "
+            f"'{disc_label}'. Scanning via HandBrake ({disc_profile.name}) to salvage missing episode(s)...",
+            "warning",
+        )
+        min_sec = getattr(api.settings, "min_title_length_seconds", 120)
+        salvaged = await api.transcoder.salvage_failed_dvd_titles(
+            device=dev,
+            output_dir=raw_output_dir,
+            saved_files=list(ripped_files),
+            min_duration_sec=min_sec,
+            preset=disc_profile.preset,
+            quality=getattr(api.settings, "handbrake_quality", disc_profile.quality),
+            series_hint=show_hint_prof,
+            profile=disc_profile,
+            include_commentary=getattr(api.settings, "include_commentary_tracks", False),
+            progress_callback=progress_callback,
+            base_progress=50.0,
+            disc_type=disc_type,
+        )
+        if salvaged:
+            salvaged_filenames.update(p.name for p in salvaged)
+            seen_paths: dict[Path, Path] = {}
+            for f in list(ripped_files) + list(salvaged):
+                seen_paths[f.resolve()] = f
+            ripped_files = list(seen_paths.values())
+            await emit_log_fn(
+                f"[{dev}] HandBrake salvaged {len(salvaged)} missing episode(s) for '{disc_label}' "
+                f"({len(ripped_files)} total track(s)).",
+                "ai",
+            )
+
+    if len(ripped_files) < len(expected_main_eps):
+        missing_count = len(expected_main_eps) - len(ripped_files)
+        raise RuntimeError(
+            f"Incomplete rip for '{disc_label}': extracted {len(ripped_files)} of {len(expected_main_eps)} "
+            f"expected episodes ({missing_count} missing). Drive encountered read/decryption errors. "
+            "The tray will not eject automatically; please move the disc to another drive bay (e.g. /dev/sr0 or /dev/sr1)."
+        )
+
+    return ripped_files
+
+
+async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Optional[str] = None):
+    """Full end-to-end ingestion pipeline: Rip -> Transcode -> Gemini Match -> Export/Stage."""
+    api = _api()
+    dev = device_path or api.drive_manager.device_path
+    if dev in api.active_pipeline_drives:
+        logger.warning("[%s] Pipeline already running for this drive. Skipping duplicate request.", dev)
+        return
+
+    api.active_pipeline_drives.add(dev)
+    job_id = str(uuid.uuid4())[:8]
+    disc_fingerprint = api.drive_manager.get_disc_fingerprint(dev, disc_label)
+
+    await api.emit_log(f"[{dev}] Disc detected: '{disc_label}' ({disc_type}). Starting ingestion pipeline...", "info")
+
+    # Check if this show is animated to apply profile before job creation
+    show_hint, _, _ = api.metadata_fetcher.clean_disc_title(disc_label)
+    anim_prof = None
+    if show_hint:
+        try:
+            is_anim = await api.metadata_fetcher.is_show_animated(show_hint)
+            drv = api.drive_manager.get_drive(dev)
+            if is_anim and drv and not drv.profile_override:
+                anim_prof = "bluray_animation" if "BD" in (disc_type or "").upper() else "dvd_animation"
+                drv.active_profile = anim_prof
+        except Exception as e:
+            logger.debug("[%s] Error checking animation in run_disc_pipeline: %s", dev, e)
+
+    api.drive_manager.set_drive_busy(dev, True, job_id)
+    drv = api.drive_manager.get_drive(dev)
+    chosen_profile = (drv.active_profile if drv else None) or anim_prof
+    await api.job_store.create_job(
+        job_id,
+        disc_label,
+        disc_type,
+        dev,
+        active_profile=chosen_profile,
+        serial_number=drv.serial_number if drv else None,
+    )
+    api.drive_manager.lock_tray(dev)
+    await api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()])
+    await api.broadcast_ws("job_progress", {
+        "job_id": job_id,
+        "optical_device": dev,
+        "stage": "ripping",
+        "progress": 0.0,
+        "operation": f"Opening disc '{disc_label}'...",
+        "eta": 0,
+    })
+
+    try:
+        raw_output_dir = api.settings.staging_dir / "raw" / f"{job_id}_{disc_label}"
+        raw_output_dir.mkdir(parents=True, exist_ok=True)
+
+        await api.emit_log(f"[{dev}] Starting MakeMKV extraction for '{disc_label}'...", "info")
+
+        last_db_time = 0.0
+        last_ws_time = 0.0
+        rip_start_time = time.time()
+        rip_speed_tracker = {
+            "max_mult": 0.0,
+            "max_mb": 0.0,
+            "sum_mult": 0.0,
+            "count_mult": 0,
+            "sum_mb": 0.0,
+            "count_mb": 0,
+        }
+
+        def rip_progress(
+            pct: float,
+            op: str,
+            eta: Optional[int],
+            fps_or_rate: Optional[float] = None,
+            read_speed_mb: Optional[float] = None,
+            read_speed_multiplier: Optional[float] = None,
+        ):
+            nonlocal last_db_time, last_ws_time
+            now = time.monotonic()
+            if now - last_db_time >= 1.5 or pct >= 100.0:
+                last_db_time = now
+                spawn(api.job_store.update_job(job_id, progress=pct, eta_seconds=eta or 0))
+
+            if now - last_ws_time >= 0.4 or pct >= 100.0 or last_ws_time == 0.0:
+                last_ws_time = now
+                payload = {
+                    "job_id": job_id,
+                    "optical_device": dev,
+                    "stage": "ripping",
+                    "progress": pct,
+                    "operation": op,
+                    "eta": eta or 0,
+                }
+
+                speed_mb = read_speed_mb
+                speed_mult = read_speed_multiplier
+
+                if speed_mb is None and fps_or_rate is not None:
+                    op_l = op.lower()
+                    if "dumping" in op_l or "saving" in op_l or "mkv" in op_l or "rip" in op_l:
+                        speed_mb = fps_or_rate
+                    else:
+                        payload["fps"] = round(fps_or_rate, 1)
+
+                if speed_mb is not None and speed_mult is None and speed_mb > 0:
+                    base_1x = 4.5 if (disc_type and "BD" in disc_type.upper()) else 1.385
+                    speed_mult = speed_mb / base_1x
+
+                if speed_mult is not None and speed_mult > 0:
+                    payload["read_speed_multiplier"] = round(speed_mult, 1)
+                    rip_speed_tracker["max_mult"] = max(rip_speed_tracker["max_mult"], speed_mult)
+                    rip_speed_tracker["sum_mult"] += speed_mult
+                    rip_speed_tracker["count_mult"] += 1
+                if speed_mb is not None and speed_mb > 0:
+                    payload["read_speed_mb"] = round(speed_mb, 1)
+                    rip_speed_tracker["max_mb"] = max(rip_speed_tracker["max_mb"], speed_mb)
+                    rip_speed_tracker["sum_mb"] += speed_mb
+                    rip_speed_tracker["count_mb"] += 1
+
+                if "fps" not in payload and fps_or_rate is not None and speed_mb is None:
+                    payload["fps"] = round(fps_or_rate, 1)
+
+                api.drive_manager.set_drive_read_speed_telemetry(
+                    dev,
+                    payload.get("read_speed_multiplier"),
+                    payload.get("read_speed_mb"),
+                )
+                spawn(api.broadcast_ws("job_progress", payload))
+
+        max_rip_attempts = 3
+        ripped_files = []
+        salvaged_filenames: set[str] = set()
+        last_extract_err = None
+
+        async def _resolve_extraction_profile() -> tuple[Any, str]:
+            from backend.core.quality_profiles import resolve_quality_profile
+            show_hint_prof, _, _ = api.metadata_fetcher.clean_disc_title(disc_label)
+            is_anim_prof = await api.metadata_fetcher.is_show_animated(show_hint_prof) if show_hint_prof else False
+            override_prof = api.drive_manager.get_profile_override(dev)
+            prof = resolve_quality_profile(
+                requested_profile=override_prof or getattr(api.settings, "quality_profile", "auto"),
+                disc_type=disc_type,
+                series_name=show_hint_prof,
+                disc_label=disc_label,
+                is_animated_hint=is_anim_prof if is_anim_prof else None,
+            )
+            return prof, show_hint_prof
+
+        for rip_attempt in range(1, max_rip_attempts + 1):
+            try:
+                if rip_attempt > 1:
+                    drv = api.drive_manager.get_drive(dev)
+                    if drv:
+                        restored = False
+                        if not drv.disc_label and disc_label:
+                            drv.disc_label = disc_label
+                            restored = True
+                        if not drv.disc_type and disc_type:
+                            drv.disc_type = disc_type
+                            restored = True
+                        if drv.active_job_id != job_id:
+                            drv.active_job_id = job_id
+                            drv.state = DriveState.BUSY.value
+                            restored = True
+                        if restored:
+                            await api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()])
+
+                user_max_speed = getattr(api.settings, "max_read_speed", 0)
+                if rip_attempt == 1:
+                    if user_max_speed > 0:
+                        api.drive_manager.set_drive_read_speed(dev, user_max_speed)
+                        await api.emit_log(
+                            f"[{dev}] Setting optical read speed to {user_max_speed}x (Max Read Speed setting) to reduce heat and laser jitter...",
+                            "info",
+                        )
+                    else:
+                        api.drive_manager.set_drive_read_speed(dev, 0)
+                elif rip_attempt == 2:
+                    retry_speed = min(8, user_max_speed) if user_max_speed > 0 else 8
+                    api.drive_manager.set_drive_read_speed(dev, retry_speed)
+                    await api.emit_log(
+                        f"[{dev}] Retrying rip (Attempt {rip_attempt}/{max_rip_attempts}) for '{disc_label}'. "
+                        f"Throttling optical read speed to {retry_speed}x to stabilize laser tracking...",
+                        "warning",
+                    )
+                elif rip_attempt >= 3:
+                    deep_speed = min(4, user_max_speed) if user_max_speed > 0 else 4
+                    api.drive_manager.set_drive_read_speed(dev, deep_speed)
+                    await api.emit_log(
+                        f"[{dev}] Retrying rip (Attempt {rip_attempt}/{max_rip_attempts}) for '{disc_label}'. "
+                        f"Throttling optical read speed to {deep_speed}x (deep-clean recovery speed)...",
+                        "warning",
+                    )
+
+                def handle_discovered_disc_title(discovered_title: str):
+                    nonlocal disc_label, disc_fingerprint
+                    if not discovered_title:
+                        return
+                    cleaned_title = re.sub(r'[-_][A-Za-z]\d*$', '', discovered_title).strip()
+                    if api.is_generic_disc_label(disc_label) and not api.is_generic_disc_label(cleaned_title):
+                        logger.info("[%s] Recovered true disc title: '%s' (replacing generic '%s')", dev, cleaned_title, disc_label)
+                        disc_label = cleaned_title
+                        updated_fp = api.drive_manager.get_disc_fingerprint(dev, disc_label)
+                        if updated_fp:
+                            disc_fingerprint = updated_fp
+                        drv = api.drive_manager.get_drive(dev)
+                        update_kwargs = {"disc_label": disc_label}
+                        if drv:
+                            drv.disc_label = disc_label
+                            if api.drive_manager._profile_resolver and not drv.profile_override:
+                                drv.active_profile = api.drive_manager._profile_resolver(drv.disc_type, disc_label)
+                                if drv.active_profile:
+                                    update_kwargs["active_profile"] = drv.active_profile
+                        spawn(api.job_store.update_job(job_id, **update_kwargs))
+                        spawn(api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()]))
+                        prof_str = f" (Active Profile: {drv.active_profile})" if drv and drv.active_profile else ""
+                        spawn(api.emit_log(f"[{dev}] Identified disc title: '{disc_label}'{prof_str}", "ai"))
+                        if not (drv and drv.profile_override):
+                            spawn(_identify_and_confirm_drive_title(
+                                dev,
+                                disc_label,
+                                drv.disc_type if drv else disc_type,
+                                job_id=job_id,
+                            ))
+
+                min_sec = getattr(api.settings, "min_title_length_seconds", 120)
+                if disc_type == "DVD":
+                    api.drive_manager.ensure_dvd_region(dev, 1)
+
+                try:
+                    await api.emit_log(f"[{dev}] Starting MakeMKV extraction for '{disc_label}'...", "info")
+                    ripped_files = await api.ripper.rip_disc(
+                        device=dev,
+                        output_dir=raw_output_dir,
+                        min_length_seconds=min_sec,
+                        progress_callback=rip_progress,
+                        disc_type=disc_type,
+                        on_disc_title=handle_discovered_disc_title,
+                    )
+                except Exception as makemkv_err:
+                    err_msg = str(makemkv_err).lower()
+                    if disc_type == "DVD" and ("hardware css" in err_msg or "scrambled" in err_msg):
+                        raise makemkv_err
+                    if disc_type == "DVD" and ("css" in err_msg or "rpc-2" in err_msg):
+                        disc_profile, show_hint_prof = await _resolve_extraction_profile()
+                        await api.emit_log(
+                            f"[{dev}] MakeMKV encountered CSS/drive restriction ({makemkv_err}). "
+                            f"Falling back to direct-from-disc transcode via HandBrake (Profile: '{disc_profile.name}')...",
+                            "warning",
+                        )
+                        ripped_files = await api.transcoder.rip_dvd_titles(
+                            device=dev,
+                            output_dir=raw_output_dir,
+                            preset=disc_profile.preset,
+                            min_duration_sec=min_sec,
+                            progress_callback=lambda p, op, eta: rip_progress(p, op, eta),
+                            quality=getattr(api.settings, "handbrake_quality", disc_profile.quality),
+                            series_hint=show_hint_prof,
+                            profile=disc_profile,
+                            include_commentary=getattr(api.settings, "include_commentary_tracks", False),
+                            disc_type=disc_type,
+                        )
+                        salvaged_filenames.update(p.name for p in ripped_files)
+                    else:
+                        is_salvage_eligible = isinstance(makemkv_err, PartialExtractionError) or any(
+                            k in err_msg for k in ("read error", "failed to save", "incomplete extraction")
+                        )
+                        if rip_attempt >= max_rip_attempts and is_salvage_eligible and not api._is_drive_ejected(dev):
+                            healthy_files = list(getattr(makemkv_err, "saved_files", []) or [])
+                            if not healthy_files:
+                                healthy_files = sorted(
+                                    f for f in raw_output_dir.glob("*.mkv")
+                                    if f.is_file() and not f.name.startswith(".") and f.stat().st_size > 10 * 1024 * 1024
+                                )
+                            makemkv_titles = getattr(makemkv_err, "makemkv_titles", None)
+                            total_mkv_titles = getattr(makemkv_err, "total_titles", 0) or len(healthy_files)
+                            disc_profile, show_hint_prof = await _resolve_extraction_profile()
+                            await api.emit_log(
+                                f"[{dev}] Final throttled MakeMKV attempt hit read/extraction errors ({len(healthy_files)} healthy title(s) preserved). "
+                                f"Falling back to HandBrake direct-from-disc salvage with profile '{disc_profile.name}'...",
+                                "warning",
+                            )
+                            base_pct = (
+                                min(80.0, (len(healthy_files) / total_mkv_titles) * 100.0)
+                                if healthy_files and total_mkv_titles > 0
+                                else 0.0
+                            )
+                            salvaged = await api.transcoder.salvage_failed_dvd_titles(
+                                device=dev,
+                                output_dir=raw_output_dir,
+                                saved_files=healthy_files,
+                                makemkv_titles=makemkv_titles,
+                                min_duration_sec=min_sec,
+                                preset=disc_profile.preset,
+                                quality=getattr(api.settings, "handbrake_quality", disc_profile.quality),
+                                series_hint=show_hint_prof,
+                                profile=disc_profile,
+                                include_commentary=getattr(api.settings, "include_commentary_tracks", False),
+                                progress_callback=lambda p, op, eta: rip_progress(p, op, eta),
+                                base_progress=base_pct,
+                                disc_type=disc_type,
+                            )
+                            if salvaged or healthy_files:
+                                salvaged_filenames.update(p.name for p in salvaged)
+                                seen_paths: dict[Path, Path] = {}
+                                for f in healthy_files + salvaged:
+                                    seen_paths[f.resolve()] = f
+                                ripped_files = list(seen_paths.values())
+                                if salvaged:
+                                    await api.emit_log(
+                                        f"[{dev}] HandBrake salvaged {len(salvaged)} missing/damaged title(s) alongside "
+                                        f"{len(healthy_files)} healthy MakeMKV title(s).",
+                                        "ai",
+                                    )
+                                else:
+                                    await api.emit_log(
+                                        f"[{dev}] HandBrake could not recover additional titles; proceeding with "
+                                        f"{len(healthy_files)} healthy MakeMKV title(s).",
+                                        "warning",
+                                    )
+                            else:
+                                raise makemkv_err
+                        else:
+                            raise makemkv_err
+
+                if not ripped_files:
+                    raise RuntimeError("Extraction completed without generating any video tracks.")
+
+                # Success!
+                api.drive_manager.clear_drive_error(dev)
+                break
+
+            except Exception as extract_err:
+                last_extract_err = extract_err
+                for partial_f in raw_output_dir.iterdir():
+                    try:
+                        partial_f.unlink()
+                    except Exception:
+                        pass
+
+                if any(k in str(extract_err).lower() for k in ("hardware rpc-2", "hardware css", "scrambled")):
+                    raise last_extract_err
+
+                if api._is_drive_ejected(dev):
+                    raise last_extract_err
+
+                if rip_attempt < max_rip_attempts:
+                    await api.emit_log(
+                        f"[{dev}] Extraction attempt {rip_attempt}/{max_rip_attempts} failed: {extract_err}. "
+                        f"Retrying at throttled read speed...",
+                        "warning",
+                    )
+                    await asyncio.sleep(2.0)
+                else:
+                    raise last_extract_err
+
+        # Validate extracted track count against box set profile (with marathon / HandBrake salvage fallback)
+        ripped_files = await _validate_or_salvage_boxset_rip(
+            dev=dev,
+            disc_label=disc_label,
+            disc_type=disc_type,
+            raw_output_dir=raw_output_dir,
+            ripped_files=ripped_files,
+            salvaged_filenames=salvaged_filenames,
+            resolve_profile_fn=_resolve_extraction_profile,
+            progress_callback=lambda p, op, eta: rip_progress(p, op, eta),
+            emit_log_fn=api.emit_log,
+            is_drive_ejected_fn=api._is_drive_ejected,
+            disc_fingerprint=disc_fingerprint,
+        )
+
+        await api.emit_log(
+            f"[{dev}] Raw optical extraction complete: extracted {len(ripped_files)} track(s) for '{disc_label}'.",
+            "ai",
+        )
+        await api.job_store.update_job(job_id, progress=100.0, eta_seconds=0)
+
+        # Record lifetime drive telemetry and speeds asynchronously
+        rip_duration = time.time() - rip_start_time
+        avg_mult = (rip_speed_tracker["sum_mult"] / rip_speed_tracker["count_mult"]) if rip_speed_tracker["count_mult"] > 0 else None
+        avg_mb = (rip_speed_tracker["sum_mb"] / rip_speed_tracker["count_mb"]) if rip_speed_tracker["count_mb"] > 0 else None
+        active_drv = api.drive_manager.get_drive(dev)
+        spawn(api.job_store.record_drive_rip_result(
+            device_path=dev,
+            serial_number=active_drv.serial_number if active_drv else None,
+            model=active_drv.model if active_drv else None,
+            firmware_revision=active_drv.firmware_revision if active_drv else None,
+            success=True,
+            job_id=job_id,
+            disc_label=disc_label,
+            disc_type=disc_type,
+            duration_seconds=rip_duration,
+            max_speed_mult=rip_speed_tracker["max_mult"] if rip_speed_tracker["max_mult"] > 0 else None,
+            max_speed_mb=rip_speed_tracker["max_mb"] if rip_speed_tracker["max_mb"] > 0 else None,
+            avg_speed_mult=avg_mult,
+            avg_speed_mb=avg_mb,
+            track_count=len(ripped_files),
+        ))
+
+        # Reset optical drive read speed to configured max_read_speed
+        api.drive_manager.set_drive_read_speed(dev, getattr(api.settings, "max_read_speed", 0))
+
+        # Record physical disc fingerprint so auto-closing trays never re-rip the same disc
+        show_hint_done, _, _ = api.metadata_fetcher.clean_disc_title(disc_label)
+        api.drive_manager.record_completed_disc(
+            dev,
+            disc_label,
+            job_id=job_id,
+            track_count=len(ripped_files),
+            canonical_show=show_hint_done,
+            fingerprint=disc_fingerprint,
+        )
+
+        # Optical rip complete: free drive bay IMMEDIATELY and eject so user can change discs!
+        api.drive_manager.set_drive_busy(dev, False)
+        api.active_pipeline_drives.discard(dev)
+        if api.settings.auto_eject_on_finish:
+            await api.emit_log(f"[{dev}] Extraction complete! Auto-ejecting bay for disc swap...", "ai")
+            api.drive_manager.unlock_and_eject(dev)
+        await api.broadcast_ws("rip_completed", {"device_path": dev, "disc_label": disc_label})
+        await api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()])
+
+        # Process tracks through AI intelligence and background transcoding from SSD
+        spawn(
+            process_ripped_tracks(
+                job_id,
+                disc_label,
+                disc_type,
+                raw_output_dir,
+                dev,
+                salvaged_filenames=salvaged_filenames,
+                disc_fingerprint=disc_fingerprint,
+            ),
+            name=f"process_tracks:{job_id}",
+        )
+
+    except Exception as e:
+        is_manual_eject = api._is_drive_ejected(dev)
+
+        if is_manual_eject:
+            await api.emit_log(f"[{dev}] Disc '{disc_label}' ejected before rip completed. Operation cancelled.", "warning")
+            await api.job_store.update_job(job_id, status="cancelled", error_message="Rip aborted: Disc was ejected during extraction")
+            api.drive_manager.clear_drive_error(dev)
+            await api.broadcast_ws("rip_aborted", {"device_path": dev, "disc_label": disc_label})
+            await api.broadcast_ws("job_finished", {"job_id": job_id})
+        else:
+            await api.emit_log(f"[{dev}] Job failed for '{disc_label}': {e}", "error")
+            await api.job_store.update_job(job_id, status="failed", error_message=str(e))
+            api.drive_manager.set_drive_error(dev, str(e))
+            await api.broadcast_ws("job_finished", {"job_id": job_id})
+
+        rip_duration = time.time() - rip_start_time
+        avg_mult = (rip_speed_tracker["sum_mult"] / rip_speed_tracker["count_mult"]) if rip_speed_tracker["count_mult"] > 0 else None
+        avg_mb = (rip_speed_tracker["sum_mb"] / rip_speed_tracker["count_mb"]) if rip_speed_tracker["count_mb"] > 0 else None
+        active_drv = api.drive_manager.get_drive(dev)
+        spawn(api.job_store.record_drive_rip_result(
+            device_path=dev,
+            serial_number=active_drv.serial_number if active_drv else None,
+            model=active_drv.model if active_drv else None,
+            firmware_revision=active_drv.firmware_revision if active_drv else None,
+            success=False,
+            job_id=job_id,
+            disc_label=disc_label,
+            disc_type=disc_type,
+            duration_seconds=rip_duration,
+            max_speed_mult=rip_speed_tracker["max_mult"] if rip_speed_tracker["max_mult"] > 0 else None,
+            max_speed_mb=rip_speed_tracker["max_mb"] if rip_speed_tracker["max_mb"] > 0 else None,
+            avg_speed_mult=avg_mult,
+            avg_speed_mb=avg_mb,
+            track_count=len(ripped_files),
+            error_message="Rip aborted: Disc ejected" if is_manual_eject else str(e),
+        ))
+    finally:
+        api.active_pipeline_drives.discard(dev)
+        api.drive_manager.set_drive_read_speed(dev, getattr(api.settings, "max_read_speed", 0))
+        drive = api.drive_manager.get_drive(dev)
+        cooldown = api.drive_manager._eject_cooldown.get(dev, 0)
+        is_ejected = (drive and drive.state == DriveState.TRAY_OPEN.value) or (time.time() < cooldown)
+        if is_ejected:
+            api.drive_manager.set_drive_busy(dev, False)
+            if drive:
+                drive.state = DriveState.TRAY_OPEN.value
+                drive.disc_label = None
+                drive.disc_type = None
+        else:
+            api.drive_manager.set_drive_busy(dev, False)
+            api.drive_manager.unlock_tray(dev)
+        await api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()])
+
+        # Refresh frontend queue and jobs
+        staged = await api.job_store.get_staged_tracks()
+        await api.broadcast_ws("staging_update", [TrackResponse(**t).model_dump() for t in staged])
+
+
+def cleanup_track_staging_files(
+    staging_dir: Path,
+    track_id: str,
+    job_id: Optional[str] = None,
+    raw_filename: Optional[str] = None,
+    extra_paths: Optional[list[Optional[Path | str]]] = None,
+) -> None:
+    """Safely unlinks raw, transcoded, partial, and thumbnail staging files for an ignored track."""
+    resolved_staging = staging_dir.resolve()
+
+    def _safe_unlink(candidate: Optional[Path | str]) -> None:
+        if not candidate:
+            return
+        p = Path(candidate)
+        try:
+            resolved = p.resolve()
+            if not (resolved.is_relative_to(resolved_staging) or "staging" in str(p)):
+                return
+            if p.exists() or p.is_symlink():
+                p.unlink(missing_ok=True)
+        except Exception as err:
+            logger.warning("Failed to unlink staging file %s: %s", p, err)
+
+    for path in extra_paths or []:
+        _safe_unlink(path)
+
+    thumbs_dir = staging_dir / "thumbnails"
+    _safe_unlink(thumbs_dir / f"{track_id}.jpg")
+    if thumbs_dir.exists():
+        for scrub_p in thumbs_dir.glob(f"{track_id}_*.jpg"):
+            _safe_unlink(scrub_p)
+
+    if job_id and raw_filename:
+        raw_stem = Path(raw_filename).stem
+        transcoded_dir = staging_dir / "transcoded"
+        if transcoded_dir.exists():
+            for match in transcoded_dir.glob(f"{job_id}_{raw_stem}*.mkv*"):
+                _safe_unlink(match)
+
+
+async def process_ripped_tracks(
+    job_id: str,
+    disc_label: str,
+    disc_type: str,
+    raw_output_dir: Path,
+    device_path: Optional[str] = None,
+    salvaged_filenames: Optional[set[str]] = None,
+    disc_fingerprint: Optional[str] = None,
+):
+    api = _api()
+    dev_tag = f"[{device_path}] " if device_path else ""
+    salvaged_set = set(salvaged_filenames or set())
+    try:
+        def track_sort_key(p: Path) -> int:
+            m = re.search(r'_t(\d+)', p.stem)
+            if m:
+                return int(m.group(1))
+            m = re.search(r'title_(\d+)', p.stem)
+            if m:
+                return int(m.group(1))
+            m = re.search(r'(\d+)', p.stem)
+            return int(m.group(1)) if m else 999
+
+        ripped_files = sorted(
+            [f for f in raw_output_dir.iterdir() if f.is_file() and f.suffix.lower() in ('.mkv', '.vob', '.mp4')],
+            key=track_sort_key,
+        )
+        if not ripped_files:
+            raise RuntimeError(f"No video tracks found in {raw_output_dir}")
+
+        # If disc_label is generic, recover the internal title from MakeMKV's output filename if present
+        if api.is_generic_disc_label(disc_label) and ripped_files:
+            non_salvaged_files = [f for f in ripped_files if not f.name.startswith("salvaged_t")]
+            if non_salvaged_files:
+                stem_prefix = re.sub(r'_t\d+$', '', non_salvaged_files[0].stem).strip()
+                clean_stem = re.sub(r'[-_][A-Za-z]\d*$', '', stem_prefix).strip()
+                if len(clean_stem) > 2 and clean_stem.lower() != "salvaged" and not api.is_generic_disc_label(clean_stem):
+                    disc_label = clean_stem
+                    await api.job_store.update_job(job_id, disc_label=disc_label)
+
+        await api.job_store.update_job(job_id, status="transcoding", progress=0.0)
+
+        # 1. Probe ripped tracks up front (durations, resolutions, raw sizes)
+        track_durations = []
+        for idx, raw_file in enumerate(ripped_files):
+            m = re.search(r'_t(\d+)', raw_file.stem)
+            actual_track_idx = int(m.group(1)) if m else idx
+            dur = await api.media_analyzer.get_duration(raw_file)
+            v_bytes = 0
+            v_frames = 0
+            v_width = 0
+            v_height = 0
+            raw_size_bytes = 0
+            try:
+                raw_size_bytes = int(raw_file.stat().st_size)
+            except Exception:
+                pass
+            try:
+                probe_info = await api.media_analyzer.probe(raw_file)
+                if isinstance(probe_info, dict):
+                    v_stream = next(
+                        (s for s in probe_info.get("streams", []) if s.get("codec_type") == "video"),
+                        None,
+                    )
+                    if isinstance(v_stream, dict):
+                        v_width = int(v_stream.get("width") or 0)
+                        v_height = int(v_stream.get("height") or 0)
+                        tags = v_stream.get("tags") or {}
+                        for tk, tv in tags.items():
+                            if tk.startswith("NUMBER_OF_BYTES"):
+                                v_bytes = int(tv or 0)
+                            elif tk.startswith("NUMBER_OF_FRAMES"):
+                                v_frames = int(tv or 0)
+            except Exception:
+                pass
+            res_str = f"{v_width}x{v_height}" if (v_width > 0 and v_height > 0) else None
+            track_durations.append({
+                "id": f"{job_id}_t{actual_track_idx+1:02d}",
+                "duration_seconds": dur,
+                "track_index": actual_track_idx,
+                "raw_filename": raw_file.name,
+                "video_bytes": v_bytes,
+                "video_frames": v_frames,
+                "video_width": v_width,
+                "video_height": v_height,
+                "resolution": res_str,
+                "raw_size_bytes": raw_size_bytes,
+            })
+
+        # Determine disc resolution tier across all probed tracks (fallback to _probe_video_size)
+        job = await api.job_store.get_job(job_id)
+        effective_disc_type = (job.get("disc_type") if job else None) or disc_type
+        max_w = max((t.get("video_width") or 0 for t in track_durations), default=0)
+        max_h = max((t.get("video_height") or 0 for t in track_durations), default=0)
+        if max_w == 0 and max_h == 0 and ripped_files:
+            try:
+                max_w, max_h = await asyncio.to_thread(api._probe_video_size, ripped_files[0])
+            except Exception as e:
+                logger.warning("Could not probe resolution of %s: %s", ripped_files[0], e)
+        if max_h >= 1440 or max_w >= 2560:
+            effective_disc_type = "4K"
+            await api.job_store.update_job(job_id, disc_type="4K")
+        elif max_h >= 720 or max_w >= 1280:
+            if effective_disc_type != "4K":
+                effective_disc_type = "BD"
+                await api.job_store.update_job(job_id, disc_type="BD")
+
+        # 2. Pre-Transcode AI Disc Triage (best-effort, never fails the job)
+        from backend.intelligence.disc_triage import TriagePlan, build_triage_plan
+
+        triage_plan = TriagePlan()
+        gemini_matcher = getattr(api, "gemini_matcher", None)
+        gemini_ready = bool(
+            getattr(api.settings, "pre_transcode_ai_triage", True)
+            and getattr(api.settings, "gemini_api_key", "")
+            and gemini_matcher is not None
+            and getattr(gemini_matcher, "api_key", "")
+            and (getattr(gemini_matcher, "client", None) is not None or hasattr(gemini_matcher, "legacy_model"))
+        )
+        if gemini_ready:
+            await api.emit_log(
+                f"{dev_tag}Running pre-transcode AI disc triage for '{disc_label}' ({len(track_durations)} track(s))...",
+                "ai",
+            )
+            try:
+                raw_triage = await gemini_matcher.triage_disc(disc_label, effective_disc_type, track_durations)
+                triage_plan = build_triage_plan(
+                    raw_triage,
+                    track_durations,
+                    exclude_extras=getattr(api.settings, "exclude_extras", True),
+                    skip_play_all_tracks=getattr(api.settings, "skip_play_all_tracks", True),
+                )
+                triage_kind = "Movie" if triage_plan.is_movie_disc else (
+                    raw_triage.media_type.upper() if raw_triage else "UNKNOWN"
+                )
+                triage_year_tag = f" ({triage_plan.year_override})" if triage_plan.year_override else ""
+                await api.emit_log(
+                    f"{dev_tag}AI disc triage: {triage_kind} '{triage_plan.title_override or disc_label}'{triage_year_tag} "
+                    f"(conf {triage_plan.confidence*100:.0f}%, pre-skip extras={len(triage_plan.skipped_extra_indices)}, "
+                    f"play-all={len(triage_plan.ai_play_all_indices)}).",
+                    "ai",
+                )
+            except Exception as triage_err:
+                logger.warning("Pre-transcode AI disc triage failed for '%s': %s", disc_label, triage_err)
+                await api.emit_log(
+                    f"{dev_tag}Pre-transcode AI disc triage skipped due to error ({triage_err}); using deterministic catalog matching.",
+                    "warning",
+                )
+
+        # 3. Disc Metadata Lookup & Quality Profile Resolution
+        show_hint, season_hint, disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
+        if triage_plan.is_movie_disc:
+            show_hint = triage_plan.title_override or show_hint
+            season_hint = None
+            canonical_eps = []
+            show_meta = None
+            show_year = triage_plan.year_override
+            from backend.core.quality_profiles import is_series_animated
+            is_anim = (
+                triage_plan.is_animated_override
+                if triage_plan.is_animated_override is not None
+                else is_series_animated(show_hint)
+            )
+            year_note = f" ({show_year})" if show_year else ""
+            await api.emit_log(
+                f"{dev_tag}Pre-transcode triage identified Movie: '{show_hint}'{year_note}. "
+                f"Bypassing TV catalog lookup and TV Play-All detection.",
+                "ai",
+            )
+        else:
+            bs_registry = getattr(api.metadata_fetcher, "boxset_registry", None)
+            if bs_registry is not None:
+                boxset_hit = bs_registry.match_disc(
+                    show_hint, disc_label, season_hint, disc_num, disc_fingerprint=disc_fingerprint
+                )
+                if isinstance(boxset_hit, tuple) and len(boxset_hit) == 3:
+                    bs_profile, bs_season, bs_disc = boxset_hit
+                    if isinstance(bs_profile, dict) and bs_profile.get("series_name"):
+                        show_hint = bs_profile["series_name"]
+                    if bs_season is not None:
+                        season_hint = bs_season
+                    if bs_disc is not None:
+                        disc_num = bs_disc
+            await api.emit_log(f"{dev_tag}Querying TV episode catalogs for '{show_hint}'...", "info")
+            canonical_eps = await api.metadata_fetcher.get_canonical_episodes(show_hint, None)
+            await api.emit_log(f"{dev_tag}Found {len(canonical_eps)} canonical episodes for {show_hint}.", "info")
+            show_meta = await api.metadata_fetcher.search_show(show_hint) if show_hint else None
+            if (
+                not canonical_eps
+                and triage_plan.title_override
+                and triage_plan.title_override.lower() != (show_hint or "").lower()
+            ):
+                alt_eps = await api.metadata_fetcher.get_canonical_episodes(triage_plan.title_override, None)
+                alt_meta = await api.metadata_fetcher.search_show(triage_plan.title_override)
+                if alt_eps or alt_meta:
+                    show_hint = triage_plan.title_override
+                    canonical_eps = alt_eps
+                    show_meta = alt_meta
+                    await api.emit_log(
+                        f"{dev_tag}Adopted AI triage show title '{show_hint}' ({len(canonical_eps)} canonical episodes).",
+                        "ai",
+                    )
+            show_year = (show_meta.get("year") if show_meta else None) or triage_plan.year_override
+            if season_hint is None and triage_plan.season_override is not None:
+                season_hint = triage_plan.season_override
+            is_anim = await api.metadata_fetcher.is_show_animated(show_hint)
+            if not is_anim and triage_plan.is_animated_override is True:
+                is_anim = True
+
+        # Resolve Quality Profile for this disc
+        from backend.core.quality_profiles import resolve_quality_profile
+        override_prof = api.drive_manager.get_profile_override(device_path) if device_path else None
+        active_profile = resolve_quality_profile(
+            requested_profile=override_prof or getattr(api.settings, "quality_profile", "auto"),
+            disc_type=effective_disc_type,
+            series_name=show_hint,
+            disc_label=disc_label,
+            is_animated_hint=is_anim if is_anim else None,
+        )
+        await api.job_store.update_job(job_id, active_profile=active_profile.id)
+        anim_note = " [Auto-detected Animation]" if is_anim else ""
+        await api.emit_log(
+            f"{dev_tag}Applied Quality Profile: '{active_profile.name}' "
+            f"({active_profile.encoder.upper()} {'CRF' if active_profile.encoder_type == 'cpu' else 'CQ'} {active_profile.quality}){anim_note}",
+            "info",
+        )
+
+        # 4. Pre-compute deterministic catalog mapping & Play-All / Extra skips
+        if triage_plan.is_movie_disc:
+            catalog_map = {}
+            play_all_indices: set[int] = set()
+        else:
+            catalog_matches = api.metadata_fetcher.map_disc_tracks_deterministically(
+                show_hint, season_hint or 1, disc_num, track_durations, canonical_eps,
+                raw_label=disc_label, disc_fingerprint=disc_fingerprint,
+            )
+            catalog_map = {m["track_id"]: m for m in catalog_matches}
+
+            # Detect redundant Play-All marathon compilations to skip transcoding
+            play_all_indices = set()
+            if getattr(api.settings, "skip_play_all_tracks", True):
+                play_all_indices = detect_play_all_tracks(track_durations, catalog_map, effective_disc_type)
+                play_all_indices.update(triage_plan.ai_play_all_indices)
+                if play_all_indices:
+                    non_play_all_tracks = [
+                        t for t in track_durations if t["track_index"] not in play_all_indices
+                    ]
+                    if non_play_all_tracks:
+                        remapped = api.metadata_fetcher.map_disc_tracks_deterministically(
+                            show_hint, season_hint or 1, disc_num, non_play_all_tracks, canonical_eps,
+                            raw_label=disc_label, disc_fingerprint=disc_fingerprint,
+                        )
+                        for rm in remapped:
+                            catalog_map[rm["track_id"]] = rm
+
+        ai_skipped_extra_indices = set(triage_plan.skipped_extra_indices) - play_all_indices
+
+        def _is_skipped_entry(td: dict) -> bool:
+            if td["track_index"] in play_all_indices:
+                return True
+            if td["track_index"] in ai_skipped_extra_indices:
+                return True
+            ce = catalog_map.get(td["id"]) or {}
+            return bool(ce.get("is_duplicate_cut")) or (
+                "Duplicate Play-All Track" in (ce.get("canonical_title") or "")
+            )
+
+        total_tracks = len(ripped_files)
+        track_weights: list[float] = [
+            api.compute_track_transcode_weight(
+                td["duration_seconds"],
+                td.get("video_width", 0),
+                td.get("video_height", 0),
+                effective_disc_type,
+            )
+            for td in track_durations
+        ]
+        skipped_track_positions: set[int] = {
+            i for i in range(total_tracks) if _is_skipped_entry(track_durations[i])
+        }
+        track_progresses: dict[int, float] = {
+            i: (100.0 if _is_skipped_entry(track_durations[i]) else 0.0)
+            for i in range(total_tracks)
+        }
+        track_fps: dict[int, float] = {}
+        track_etas: dict[int, int] = {}
+        active_track_indices: set[int] = set()
+        remote_track_indices: set[int] = set()
+        progress_lock = asyncio.Lock()
+        last_ws_time = 0.0
+        manually_ignored_tracks: set[str] = set()
+        track_tasks: dict[str, asyncio.Task] = {}
+        track_meta_by_id: dict[str, dict] = {}
+        for i, raw_f in enumerate(ripped_files):
+            td = track_durations[i]
+            track_meta_by_id[td["id"]] = {
+                "idx": i,
+                "track_index": td["track_index"],
+                "raw_file": raw_f,
+                "duration_seconds": td["duration_seconds"],
+                "transcode_out": api.settings.staging_dir / "transcoded" / f"{job_id}_{raw_f.stem}_h265.mkv",
+            }
+
+        async def emit_disc_progress(
+            force_active: Optional[bool] = None,
+            custom_op: Optional[str] = None,
+            force_progress_update: bool = False,
+        ):
+            nonlocal last_ws_time
+            now = time.monotonic()
+            overall_pct = api.compute_weighted_overall_progress(
+                track_progresses,
+                track_weights,
+                skipped_indices=skipped_track_positions,
+            )
+            total_fps = sum(track_fps.values())
+            track_eta = max(track_etas.values(), default=0)
+            curr_active = sorted(list(active_track_indices))
+            curr_remote = sorted(list(remote_track_indices))
+            is_active = force_active if force_active is not None else (len(curr_active) > 0)
+            completed_tracks_count = sum(1 for p in track_progresses.values() if p >= 99.9)
+
+            if overall_pct >= 99.9 or not is_active:
+                disc_eta = 0 if overall_pct >= 99.9 else track_eta
+            else:
+                if total_fps > 5.0:
+                    speed_ratio = max(0.2, total_fps / 24.0)
+                elif active_profile.encoder_type == "nvenc":
+                    speed_ratio = 4.5
+                else:
+                    speed_ratio = 1.0
+
+                total_rem_sec = 0.0
+                for i in range(total_tracks):
+                    pct = track_progresses.get(i, 0.0)
+                    if pct >= 99.9 or i in skipped_track_positions:
+                        continue
+                    dur = track_durations[i]["duration_seconds"] if i < len(track_durations) else 1500
+                    if (i + 1) in active_track_indices:
+                        t_eta = track_etas.get(i, 0)
+                        if t_eta > 0:
+                            total_rem_sec += t_eta
+                        else:
+                            rem_ratio = max(0.0, (100.0 - pct) / 100.0)
+                            total_rem_sec += (dur * rem_ratio) / speed_ratio
+                    else:
+                        total_rem_sec += dur / speed_ratio
+
+                disc_eta = max(track_eta, int(total_rem_sec))
+
+            if len(curr_active) > 1:
+                track_str = ", ".join(str(t) for t in curr_active)
+                op = custom_op or f"Transcoding tracks {track_str} of {total_tracks} ({total_fps:.0f} fps total)"
+                display_track_pct = sum(track_progresses[t - 1] for t in curr_active) / len(curr_active)
+                primary_idx = curr_active[0]
+            elif len(curr_active) == 1:
+                primary_idx = curr_active[0]
+                display_track_pct = track_progresses.get(primary_idx - 1, 0.0)
+                op = custom_op or f"Transcoding track {primary_idx}/{total_tracks} ({total_fps:.0f} fps)"
+            else:
+                primary_idx = total_tracks
+                display_track_pct = 100.0 if overall_pct >= 99.9 else 0.0
+                op = custom_op or ("Finalizing tracks..." if overall_pct >= 99.9 else f"Waiting for transcode slot ({total_tracks} tracks)...")
+
+            last_ws_time = now
+            payload = {
+                "job_id": job_id,
+                "optical_device": device_path,
+                "track_id": f"{job_id}_t{primary_idx:02d}",
+                "stage": "transcoding" if overall_pct < 100.0 else "finalizing",
+                "progress": round(overall_pct, 1),
+                "track_progress": round(display_track_pct, 1),
+                "tracks_progress": [round(track_progresses.get(i, 0.0), 1) for i in range(total_tracks)],
+                "tracks_eta": [track_etas.get(i, 0) for i in range(total_tracks)],
+                "tracks_duration": [int(track_durations[i]["duration_seconds"] or 0) for i in range(total_tracks)],
+                "tracks_weight": [track_weights[i] for i in range(total_tracks)],
+                "tracks_resolution": [track_durations[i].get("resolution") for i in range(total_tracks)],
+                "tracks_size_bytes": [int(track_durations[i].get("raw_size_bytes") or 0) for i in range(total_tracks)],
+                "tracks_id": [track_durations[i]["id"] for i in range(total_tracks)],
+                "tracks_filename": [track_durations[i]["raw_filename"] for i in range(total_tracks)],
+                "tracks_ignored": [i in skipped_track_positions for i in range(total_tracks)],
+                "track_index": primary_idx,
+                "total_tracks": total_tracks,
+                "completed_tracks_count": completed_tracks_count,
+                "active_track_indices": curr_active,
+                "remote_track_indices": curr_remote,
+                "active_transcodes_count": len(curr_active),
+                "fps": round(total_fps, 1),
+                "eta": disc_eta,
+                "track_eta": track_eta,
+                "disc_eta": disc_eta,
+                "total_eta": disc_eta,
+                "is_active_encode": is_active,
+                "operation": op,
+                "disc_label": disc_label,
+                "active_profile": active_profile.id,
+                "profile_id": active_profile.id,
+                "profile_name": active_profile.name,
+                "encoder_type": active_profile.encoder_type,
+                "encoder_name": "NVIDIA NVENC" if active_profile.encoder_type == "nvenc" else "CPU x265",
+                "quality_val": getattr(api.settings, "handbrake_quality", active_profile.quality),
+                "disc_type": effective_disc_type,
+            }
+            if force_progress_update:
+                payload["force_progress_update"] = True
+            api.active_job_progress_cache[job_id] = dict(payload)
+            await api.broadcast_ws("job_progress", payload)
+            await api.job_store.update_job(job_id, progress=overall_pct, eta_seconds=disc_eta)
+
+        async def ignore_track(track_id: str, reason: Optional[str] = None) -> dict:
+            meta = track_meta_by_id.get(track_id)
+            if not meta:
+                raise KeyError(track_id)
+
+            existing = await api.job_store.get_track(track_id)
+            if existing and existing.get("status") == "exported":
+                raise ValueError("Track has already been exported to library")
+
+            idx = meta["idx"]
+            actual_track_idx = meta["track_index"]
+            raw_file = meta["raw_file"]
+            dur = meta["duration_seconds"]
+            transcode_out = meta["transcode_out"]
+
+            if track_id in manually_ignored_tracks or idx in skipped_track_positions:
+                return {"status": "already_ignored", "track_id": track_id, "job_id": job_id}
+
+            manually_ignored_tracks.add(track_id)
+            async with progress_lock:
+                skipped_track_positions.add(idx)
+                track_progresses[idx] = 100.0
+                active_track_indices.discard(idx + 1)
+                remote_track_indices.discard(idx + 1)
+                track_fps.pop(idx, None)
+                track_etas.pop(idx, None)
+
+            await api.transcoder.cancel(raw_file)
+            task = track_tasks.get(track_id)
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
+
+            if not existing:
+                await api.job_store.add_track(
+                    track_id, job_id, actual_track_idx, dur, raw_file.name, str(raw_file)
+                )
+            preserved_title = (
+                existing.get("canonical_title")
+                if existing and existing.get("canonical_title")
+                else "Manually Ignored (Skipped)"
+            )
+            await api.job_store.update_track(
+                track_id,
+                status="ignored",
+                canonical_title=preserved_title,
+                reasoning=reason or "Manually ignored from Transcoding Queue",
+            )
+
+            cleanup_track_staging_files(
+                staging_dir=api.settings.staging_dir,
+                track_id=track_id,
+                job_id=job_id,
+                raw_filename=raw_file.name,
+                extra_paths=[
+                    raw_file,
+                    transcode_out,
+                    transcode_out.with_suffix(".mkv.part"),
+                    existing.get("transcode_path") if existing else None,
+                    existing.get("raw_path") if existing else None,
+                    existing.get("thumbnail_path") if existing else None,
+                ],
+            )
+
+            await api.emit_log(
+                f"{dev_tag}⏭️ Track {idx+1}/{total_tracks} ('{raw_file.name}', {dur//60}m): Manually ignored by user. Skipped transcoding.",
+                "warning",
+            )
+            await emit_disc_progress(force_progress_update=True)
+            try:
+                await api.broadcast_ws(
+                    "transcode_queue_update",
+                    [TrackResponse(**t).model_dump() for t in await api.job_store.get_transcoding_tracks()],
+                )
+            except Exception:
+                pass
+            try:
+                staged = await api.job_store.get_staged_tracks()
+                await api.broadcast_ws("staging_update", [TrackResponse(**t).model_dump() for t in staged])
+            except Exception:
+                pass
+            return {"status": "ignored", "track_id": track_id, "job_id": job_id}
+
+        api.active_transcode_controllers[job_id] = {
+            "ignore_track": ignore_track,
+            "track_ids": set(track_meta_by_id.keys()),
+        }
+
+        # 3. Process Track Worker (Runs concurrently per track, bounded by transcoder._semaphore)
+        async def _process_single_track_impl(idx: int, raw_file: Path):
+            m = re.search(r'_t(\d+)', raw_file.stem)
+            actual_track_idx = int(m.group(1)) if m else idx
+            track_id = f"{job_id}_t{actual_track_idx+1:02d}"
+            dur = track_durations[idx]["duration_seconds"]
+            is_salvaged_track = (raw_file.name in salvaged_set) or raw_file.name.startswith("salvaged_t")
+
+            # Auto-skip redundant Play-All compilation tracks
+            if actual_track_idx in play_all_indices:
+                await api.emit_log(
+                    f"{dev_tag}⏩ Track {actual_track_idx+1}/{total_tracks} ('{raw_file.name}', {dur//60}m): "
+                    f"Auto-detected as redundant 'Play All' compilation of disc episodes. Skipping transcode to save CPU/GPU time.",
+                    "ai",
+                )
+                await api.job_store.add_track(track_id, job_id, actual_track_idx, dur, raw_file.name, str(raw_file))
+                await api.job_store.update_track(
+                    track_id,
+                    status="ignored",
+                    canonical_title="Play All Compilation (Skipped)",
+                    reasoning="Auto-detected redundant 'Play All' compilation of disc episodes",
+                )
+                async with progress_lock:
+                    track_progresses[idx] = 100.0
+                try:
+                    raw_file.unlink(missing_ok=True)
+                except Exception as unlink_err:
+                    logger.warning("Could not unlink redundant Play-All file %s: %s", raw_file, unlink_err)
+                return
+
+            # Auto-skip redundant duplicate DVD title cuts (e.g. A1/B1/C1 triplets)
+            cat_entry = catalog_map.get(track_id) or {}
+            is_dup_cut = bool(cat_entry.get("is_duplicate_cut")) or (
+                "Duplicate Play-All Track" in (cat_entry.get("canonical_title") or "")
+            )
+            if is_dup_cut:
+                await api.emit_log(
+                    f"{dev_tag}⏩ Track {actual_track_idx+1}/{total_tracks} ('{raw_file.name}', {dur//60}m): "
+                    f"Duplicate DVD title cut detected. Skipping transcode to save CPU/GPU time.",
+                    "ai",
+                )
+                await api.job_store.add_track(track_id, job_id, actual_track_idx, dur, raw_file.name, str(raw_file))
+                await api.job_store.update_track(
+                    track_id,
+                    canonical_show=cat_entry.get("canonical_show") or show_hint,
+                    canonical_season=cat_entry.get("canonical_season") or (season_hint or 1),
+                    canonical_episode=None,
+                    canonical_title=cat_entry.get("canonical_title") or f"Duplicate Play-All Track ({raw_file.name})",
+                    status="ignored",
+                    confidence=cat_entry.get("confidence", 0.99),
+                    reasoning=cat_entry.get("reasoning") or "Duplicate DVD title cut detected; excluded in favor of primary track",
+                )
+                async with progress_lock:
+                    track_progresses[idx] = 100.0
+                try:
+                    raw_file.unlink(missing_ok=True)
+                except Exception as unlink_err:
+                    logger.warning("Could not unlink duplicate title cut %s: %s", raw_file, unlink_err)
+                return
+
+            # Auto-skip high-confidence bonus extras identified by pre-transcode AI disc triage
+            if actual_track_idx in ai_skipped_extra_indices:
+                dec = triage_plan.track_decisions.get(actual_track_idx)
+                extra_title = (dec.title if dec and dec.title else None) or "Special Feature (Skipped)"
+                extra_reason = (
+                    f"Pre-transcode AI triage skipped bonus extra: {dec.reasoning}"
+                    if (dec and dec.reasoning)
+                    else "Pre-transcode AI triage identified track as bonus extra (Exclude Extras enabled)"
+                )
+                extra_media_type = "movie" if triage_plan.is_movie_disc else "tv"
+                extra_season = None if triage_plan.is_movie_disc else (season_hint or 1)
+                extra_conf = dec.confidence if dec else triage_plan.confidence
+                cat_show = cat_entry.get("canonical_show") or next(
+                    (cm.get("canonical_show") for cm in catalog_map.values() if cm.get("canonical_show")),
+                    None,
+                )
+                extra_show = (
+                    show_hint
+                    if triage_plan.is_movie_disc
+                    else (cat_show or triage_plan.title_override or show_hint)
+                )
+                await api.emit_log(
+                    f"{dev_tag}⏩ Track {actual_track_idx+1}/{total_tracks} ('{raw_file.name}', {dur//60}m): "
+                    f"Pre-transcode AI triage marked as bonus extra ('{extra_title}'). Skipping transcode.",
+                    "ai",
+                )
+                await api.job_store.add_track(track_id, job_id, actual_track_idx, dur, raw_file.name, str(raw_file))
+                await api.job_store.update_track(
+                    track_id,
+                    status="ignored",
+                    media_type=extra_media_type,
+                    canonical_show=extra_show,
+                    canonical_season=extra_season,
+                    canonical_episode=None,
+                    canonical_title=extra_title,
+                    year=show_year,
+                    confidence=extra_conf,
+                    reasoning=extra_reason,
+                )
+                async with progress_lock:
+                    track_progresses[idx] = 100.0
+                try:
+                    raw_file.unlink(missing_ok=True)
+                except Exception as unlink_err:
+                    logger.warning("Could not unlink skipped bonus extra %s: %s", raw_file, unlink_err)
+                return
+
+            existing_track = await api.job_store.get_track(track_id)
+            if existing_track and existing_track.get("status") in ("staged", "exported", "ignored"):
+                await api.emit_log(
+                    f"{dev_tag}Track {actual_track_idx+1}/{total_tracks} already {existing_track.get('status')}. Skipping.",
+                    "info",
+                )
+                async with progress_lock:
+                    skipped_track_positions.add(idx)
+                    track_progresses[idx] = 100.0
+                return
+
+            if track_id in manually_ignored_tracks:
+                return
+
+            await api.job_store.add_track(track_id, job_id, actual_track_idx, dur, raw_file.name, str(raw_file))
+
+            processed_file = raw_file
+            if api.settings.transcode_enabled:
+                if active_profile and getattr(active_profile, "encoder_type", "") == "passthrough":
+                    await api.emit_log(
+                        f"{dev_tag}Track {idx+1}/{total_tracks} is 4K UHD Remux Passthrough. Keeping original 4K HDR stream without re-encode...",
+                        "info",
+                    )
+                    remux_out = api.settings.staging_dir / "transcoded" / f"{job_id}_{raw_file.stem}.mkv"
+                    remux_out.parent.mkdir(parents=True, exist_ok=True)
+                    if raw_file.resolve() != remux_out.resolve():
+                        shutil.move(str(raw_file), str(remux_out))
+                    processed_file = remux_out
+                    async with progress_lock:
+                        track_progresses[idx] = 100.0
+                else:
+                    transcode_out = api.settings.staging_dir / "transcoded" / f"{job_id}_{raw_file.stem}_h265.mkv"
+                    transcode_out.parent.mkdir(parents=True, exist_ok=True)
+                    is_already_h265 = False
+                    try:
+                        probe = await api.media_analyzer.probe(raw_file)
+                        if any(s.get("codec_name") in ("hevc", "h265") for s in probe.get("streams", [])):
+                            is_already_h265 = True
+                    except Exception:
+                        pass
+
+                    is_valid_existing = False
+                    if transcode_out.exists() and transcode_out.stat().st_size > 10 * 1024 * 1024:
+                        try:
+                            out_dur = await api.media_analyzer.get_duration(transcode_out)
+                            if out_dur > 0 and (dur <= 0 or abs(out_dur - dur) <= 5.0 or out_dur >= dur * 0.95):
+                                is_valid_existing = True
+                            else:
+                                logger.warning(
+                                    "Found partial/corrupted transcode file %s (duration=%.1fs, expected=%.1fs). Discarding.",
+                                    transcode_out, out_dur, dur,
+                                )
+                        except Exception as probe_err:
+                            logger.warning("Could not probe existing transcode %s: %s", transcode_out, probe_err)
+
+                    if is_valid_existing:
+                        await api.emit_log(
+                            f"{dev_tag}Track {idx+1}/{total_tracks} already transcoded. Reusing existing output...",
+                            "info",
+                        )
+                        processed_file = transcode_out
+                        async with progress_lock:
+                            track_progresses[idx] = 100.0
+                    elif is_salvaged_track:
+                        await api.emit_log(
+                            f"{dev_tag}Track {idx+1}/{total_tracks} was already encoded from disc via HandBrake salvage ({active_profile.name}). Skipping duplicate re-encode...",
+                            "info",
+                        )
+                        if raw_file.resolve() != transcode_out.resolve():
+                            shutil.move(str(raw_file), str(transcode_out))
+                        processed_file = transcode_out
+                        async with progress_lock:
+                            track_progresses[idx] = 100.0
+                    elif is_already_h265:
+                        await api.emit_log(
+                            f"{dev_tag}Track {idx+1}/{total_tracks} is already encoded in H.265. Skipping re-encode...",
+                            "info",
+                        )
+                        if raw_file.resolve() != transcode_out.resolve():
+                            shutil.move(str(raw_file), str(transcode_out))
+                        processed_file = transcode_out
+                        async with progress_lock:
+                            track_progresses[idx] = 100.0
+                    else:
+                        if transcode_out.exists():
+                            try:
+                                transcode_out.unlink()
+                                logger.info("Removed incomplete transcode output prior to re-encode: %s", transcode_out)
+                            except Exception as unl_err:
+                                logger.warning("Could not remove partial transcode %s: %s", transcode_out, unl_err)
+
+                        await api.emit_log(
+                            f"{dev_tag}Queued Track {idx+1}/{total_tracks} for transcoding with {api.settings.handbrake_preset}...",
+                            "info",
+                        )
+                        try:
+                            await api.broadcast_ws(
+                                "transcode_queue_update",
+                                [TrackResponse(**t).model_dump() for t in await api.job_store.get_transcoding_tracks()],
+                            )
+                        except Exception:
+                            pass
+
+                        async def on_transcode_start(slot=None):
+                            if track_id in manually_ignored_tracks:
+                                raise asyncio.CancelledError()
+                            await api.job_store.update_track(track_id, status="transcoding")
+                            async with progress_lock:
+                                if track_id in manually_ignored_tracks:
+                                    raise asyncio.CancelledError()
+                                active_track_indices.add(idx + 1)
+                                if slot and slot.get("remote"):
+                                    remote_track_indices.add(idx + 1)
+                                else:
+                                    remote_track_indices.discard(idx + 1)
+                            if slot and slot.get("fallback_from"):
+                                failed_name = slot["fallback_from"].get("name") or slot["fallback_from"].get("host")
+                                if slot.get("remote"):
+                                    target_desc = f"Worker {slot.get('name')}"
+                                elif slot.get("node_id") is not None:
+                                    target_desc = f"NUMA Node {slot['node_id']}, CPUs {slot.get('cpulist')}"
+                                else:
+                                    target_desc = "Local CPU Fallback"
+                                await api.emit_log(
+                                    f"{dev_tag}Remote worker {failed_name} failed for Track {idx+1}/{total_tracks}; "
+                                    f"failing over to [{target_desc}]...",
+                                    "warning",
+                                )
+                            elif slot and slot.get("remote"):
+                                await api.emit_log(
+                                    f"{dev_tag}Started remote CPU transcode for Track {idx+1}/{total_tracks} [Worker {slot.get('name')}]...",
+                                    "info",
+                                )
+                            elif slot and slot.get("node_id") is not None:
+                                await api.emit_log(
+                                    f"{dev_tag}Started CPU transcode for Track {idx+1}/{total_tracks} [NUMA Node {slot['node_id']}, CPUs {slot.get('cpulist')}]...",
+                                    "info",
+                                )
+                            await emit_disc_progress(force_active=True)
+                            try:
+                                await api.broadcast_ws(
+                                    "transcode_queue_update",
+                                    [TrackResponse(**t).model_dump() for t in await api.job_store.get_transcoding_tracks()],
+                                )
+                            except Exception:
+                                pass
+
+                        def transcode_progress(pct: float, fps: float, eta_sec: int):
+                            nonlocal last_ws_time
+                            if track_id in manually_ignored_tracks:
+                                return
+                            track_progresses[idx] = pct
+                            track_fps[idx] = fps
+                            track_etas[idx] = eta_sec
+                            now = time.monotonic()
+                            if now - last_ws_time >= 0.4 or pct >= 100.0:
+                                last_ws_time = now
+                                spawn(emit_disc_progress(force_active=True))
+
+                        async with progress_lock:
+                            has_active = len(active_track_indices) > 0
+                        if not has_active:
+                            await emit_disc_progress(force_active=False)
+
+                        if track_id in manually_ignored_tracks:
+                            return
+
+                        include_commentary = getattr(api.settings, "include_commentary_tracks", False)
+                        processed_file = await api.transcoder.transcode_track(
+                            raw_file,
+                            transcode_out,
+                            preset=active_profile.preset,
+                            progress_callback=transcode_progress,
+                            on_start=on_transcode_start,
+                            quality=getattr(api.settings, "handbrake_quality", active_profile.quality),
+                            series_hint=show_hint,
+                            profile=active_profile,
+                            include_commentary=include_commentary,
+                        )
+
+                        async with progress_lock:
+                            active_track_indices.discard(idx + 1)
+                            remote_track_indices.discard(idx + 1)
+                            track_progresses[idx] = 100.0
+                            track_fps.pop(idx, None)
+                            track_etas.pop(idx, None)
+
+                        if track_id in manually_ignored_tracks:
+                            return
+
+                        await emit_disc_progress()
+
+                true_dur = await api.media_analyzer.get_duration(processed_file)
+                if true_dur > 0:
+                    dur = true_dur
+                    track_durations[idx]["duration_seconds"] = dur
+
+                await api.job_store.update_track(
+                    track_id, transcode_path=str(processed_file), duration_seconds=dur, status="transcoded"
+                )
+                try:
+                    await api.broadcast_ws(
+                        "transcode_queue_update",
+                        [TrackResponse(**t).model_dump() for t in await api.job_store.get_transcoding_tracks()],
+                    )
+                except Exception:
+                    pass
+
+            thumb_path = api.settings.staging_dir / "thumbnails" / f"{track_id}.jpg"
+            await api.media_analyzer.extract_thumbnail(processed_file, thumb_path)
+
+            if triage_plan.is_movie_disc:
+                dec = triage_plan.track_decisions.get(actual_track_idx)
+                is_extra = bool(dec and dec.role == "extra")
+                match_media_type = "movie"
+                match_show = show_hint
+                match_season = None
+                match_episode = None
+                match_title = (dec.title or f"Special Feature {idx + 1}") if is_extra else show_hint
+                raw_conf = dec.confidence if (dec and dec.confidence > 0) else triage_plan.confidence
+                match_confidence = min(raw_conf, 0.90)
+                triage_reason_src = (
+                    dec.reasoning
+                    if (dec and dec.reasoning)
+                    else (triage_plan.triage.reasoning if triage_plan.triage else "Identified as movie")
+                )
+                match_reasoning = f"Pre-transcode AI triage: {triage_reason_src} (Click 'AI Match' for frame/subtitle verification)"
+                second_ep = None
+                second_title = None
+                await api.emit_log(
+                    f"{dev_tag}AI triage staged Movie Track {idx+1}: {match_show} - '{match_title}' (Confidence: {match_confidence*100:.0f}%)",
+                    "ai",
+                )
+            else:
+                match_media_type = "tv"
+                cat_match = catalog_map.get(track_id)
+                if cat_match and cat_match.get("confidence", 0) >= 0.90:
+                    match_show = cat_match["canonical_show"]
+                    match_season = cat_match["canonical_season"]
+                    match_episode = cat_match["canonical_episode"]
+                    match_title = cat_match["canonical_title"]
+                    match_confidence = cat_match["confidence"]
+                    match_reasoning = cat_match["reasoning"]
+                    second_ep = cat_match.get("second_episode")
+                    second_title = cat_match.get("second_title")
+                    ep_tag = f"S{match_season:02d}E{match_episode:02d}" if match_episode else "Extra"
+                    await api.emit_log(
+                        f"{dev_tag}Catalog matched Track {idx+1}: {match_show} {ep_tag} - '{match_title}' (Confidence: {match_confidence*100:.0f}%)",
+                        "ai",
+                    )
+                elif cat_match:
+                    match_show = cat_match["canonical_show"]
+                    match_season = cat_match["canonical_season"]
+                    match_episode = cat_match.get("canonical_episode")
+                    match_title = cat_match.get("canonical_title") or f"Episode {idx + 1}"
+                    match_confidence = cat_match.get("confidence", 0.60)
+                    match_reasoning = f"{cat_match.get('reasoning', '')} (Click 'AI Match' to query Gemini AI on-demand)"
+                    second_ep = cat_match.get("second_episode")
+                    second_title = cat_match.get("second_title")
+                    ep_tag = f"S{match_season:02d}E{match_episode:02d}" if match_episode else "Extra"
+                    await api.emit_log(
+                        f"{dev_tag}Catalog matched Track {idx+1}: {match_show} {ep_tag} - '{match_title}' (Confidence: {match_confidence*100:.0f}%)",
+                        "ai",
+                    )
+                else:
+                    match_show = show_hint
+                    match_season = season_hint or 1
+                    match_episode = idx + 1
+                    match_title = f"Episode {idx + 1}"
+                    match_confidence = 0.50
+                    match_reasoning = "Default sequential assignment (Click 'AI Match' to query Gemini AI on-demand)"
+                    second_ep = None
+                    second_title = None
+
+                is_extra = match_episode is None or (match_title and "Special Feature" in match_title)
+
+            track_year = show_year
+            if (
+                match_media_type == "tv"
+                and match_show
+                and (not show_meta or (show_meta.get("title") or "").lower() != match_show.lower())
+            ):
+                resolved_meta = await api.metadata_fetcher.search_show(match_show)
+                if resolved_meta and resolved_meta.get("year"):
+                    track_year = resolved_meta["year"]
+
+            if is_extra and api.settings.exclude_extras:
+                await api.job_store.update_track(
+                    track_id,
+                    canonical_show=match_show,
+                    canonical_season=match_season,
+                    canonical_episode=None,
+                    canonical_title=match_title,
+                    media_type=match_media_type,
+                    year=track_year,
+                    status="ignored",
+                    confidence=match_confidence,
+                    reasoning=match_reasoning,
+                    thumbnail_path=str(thumb_path),
+                )
+                await api.emit_log(
+                    f"{dev_tag}Track {idx+1} is an Extra ('{match_title}') - Excluded from library as configured in settings.",
+                    "info",
+                )
+                return
+
+            if is_salvaged_track and "[HandBrake Read-Error Salvage]" not in (match_reasoning or ""):
+                salvage_note = "[HandBrake Read-Error Salvage] Ripped and transcoded directly from disc after MakeMKV read errors; inspect playback around potential damaged sectors."
+                match_reasoning = f"{salvage_note} {match_reasoning}".strip() if match_reasoning else salvage_note
+
+            await api.job_store.update_track(
+                track_id,
+                canonical_show=match_show,
+                canonical_season=match_season,
+                canonical_episode=match_episode,
+                canonical_title=match_title,
+                second_episode=second_ep,
+                second_title=second_title,
+                media_type=match_media_type,
+                year=track_year,
+                confidence=match_confidence,
+                reasoning=match_reasoning,
+                thumbnail_path=str(thumb_path),
+                is_salvaged=1 if is_salvaged_track else 0,
+                status="identified",
+            )
+
+            dest = api.file_organizer.build_destination_path(
+                show_title=match_show,
+                season=match_season if match_season is not None else 1,
+                episode=match_episode,
+                episode_title=match_title or (f"Episode {idx+1}" if match_episode else f"Special Feature {idx+1}"),
+                year=track_year,
+                second_episode=second_ep,
+                second_title=second_title,
+                media_type=match_media_type,
+                disc_type=effective_disc_type,
+            )
+
+            expected_dur = 2700
+            if match_episode and canonical_eps:
+                matched_meta = next(
+                    (
+                        e for e in canonical_eps
+                        if e.get("season", match_season) == match_season and e.get("episode") == match_episode
+                    ),
+                    None,
+                )
+                if matched_meta and matched_meta.get("runtime", 0) > 0:
+                    expected_dur = matched_meta["runtime"] * 60
+
+            if match_media_type == "movie":
+                is_suspiciously_short = (not is_extra) and (dur < 1800)
+            else:
+                min_valid_dur = 480 if is_anim else 600
+                is_suspiciously_short = (not is_extra) and (
+                    dur < min_valid_dur or (not is_anim and expected_dur >= 1200 and dur < expected_dur * 0.50)
+                )
+            if is_suspiciously_short:
+                match_reasoning = f"QUALITY WARNING: Track duration ({dur//60}m {dur%60}s) is suspiciously short (expected ~{expected_dur//60}m). Optical read errors likely occurred."
+                match_confidence = min(match_confidence, 0.40)
+                await api.emit_log(
+                    f"{dev_tag}Quality Warning for Track {idx+1}: Duration is only {dur//60}m {dur%60}s. Flagging for review instead of auto-exporting.",
+                    "warning",
+                )
+
+            if not api.settings.review_mode and match_confidence >= api.settings.auto_export_threshold and not is_suspiciously_short and not is_salvaged_track:
+                exported = await asyncio.to_thread(api.file_organizer.move_to_library, processed_file, dest)
+                await api.job_store.update_track(
+                    track_id, export_path=str(exported), status="exported", reasoning=match_reasoning
+                )
+                await api.emit_log(f"{dev_tag}Auto-exported Track {idx+1} to Plex: {dest.name}", "ai")
+            else:
+                await api.job_store.update_track(
+                    track_id, status="staged", reasoning=match_reasoning, confidence=match_confidence
+                )
+                if is_salvaged_track:
+                    await api.emit_log(
+                        f"{dev_tag}HandBrake-salvaged Track {idx+1} placed in Staging Review Queue for spot-check.",
+                        "warning",
+                    )
+                else:
+                    await api.emit_log(f"{dev_tag}Track {idx+1} placed in Staging Review Queue.", "info")
+
+        async def process_single_track(idx: int, raw_file: Path):
+            track_id = track_durations[idx]["id"]
+            if track_id in manually_ignored_tracks:
+                return
+            try:
+                await _process_single_track_impl(idx, raw_file)
+            except (asyncio.CancelledError, Exception):
+                if track_id in manually_ignored_tracks:
+                    async with progress_lock:
+                        active_track_indices.discard(idx + 1)
+                        remote_track_indices.discard(idx + 1)
+                        track_fps.pop(idx, None)
+                        track_etas.pop(idx, None)
+                        skipped_track_positions.add(idx)
+                        track_progresses[idx] = 100.0
+                    return
+                raise
+
+        for idx, f in enumerate(ripped_files):
+            tid = track_durations[idx]["id"]
+            track_tasks[tid] = asyncio.create_task(process_single_track(idx, f), name=f"track:{tid}")
+
+        results = await asyncio.gather(*track_tasks.values(), return_exceptions=True)
+        track_errors = []
+        for idx, res in enumerate(results):
+            if isinstance(res, Exception):
+                track_errors.append((idx + 1, res))
+                await api.emit_log(f"{dev_tag}Track {idx+1} encountered an error during processing: {res}", "error")
+
+        if not track_errors and api.settings.transcode_enabled:
+            shutil.rmtree(raw_output_dir, ignore_errors=True)
+
+        if track_errors:
+            err_summary = f"{len(track_errors)}/{len(ripped_files)} track(s) failed during processing: {track_errors[0][1]}"
+            await api.job_store.update_job(job_id, status="failed", error_message=err_summary)
+            await api.emit_log(
+                f"{dev_tag}Ingestion pipeline failed for '{disc_label}': {err_summary} (raw files preserved in {raw_output_dir})",
+                "error",
+            )
+        else:
+            await api.job_store.update_job(job_id, status="completed", progress=100.0)
+            if api.settings.plex_refresh_on_export:
+                await api.file_organizer.trigger_plex_refresh()
+            await api.emit_log(f"{dev_tag}Ingestion pipeline completed successfully for '{disc_label}'.", "ai")
+
+        await api.broadcast_ws("job_finished", {"job_id": job_id})
+        staged = await api.job_store.get_staged_tracks()
+        await api.broadcast_ws("staging_update", [TrackResponse(**t).model_dump() for t in staged])
+    except Exception as e:
+        await api.emit_log(f"{dev_tag}Processing failed for '{disc_label}': {e}", "error")
+        await api.job_store.update_job(job_id, status="failed", error_message=str(e))
+        await api.broadcast_ws("job_finished", {"job_id": job_id})
+    finally:
+        api.active_transcode_controllers.pop(job_id, None)
+        api.active_job_progress_cache.pop(job_id, None)
+
+
+async def auto_resume_raw_folders():
+    """Scans /staging/raw for any un-transcoded or interrupted folders and queues them."""
+    api = _api()
+    await asyncio.sleep(3.0)
+    raw_base = api.settings.staging_dir / "raw"
+    if not raw_base.exists():
+        return
+    for item in sorted(raw_base.iterdir()):
+        if item.is_dir() and "_" in item.name:
+            raw_mkvs = [f for f in item.glob("*.mkv") if f.stat().st_size > 10 * 1024 * 1024]
+            if raw_mkvs:
+                parts = item.name.split("_", 1)
+                job_id = parts[0]
+                disc_label = parts[1] if len(parts) > 1 else item.name
+                existing_job = await api.job_store.get_job(job_id)
+                if existing_job and existing_job.get("status") in ("completed", "staged", "cancelled", "failed", "ignored"):
+                    continue
+                orig_dev = (existing_job.get("optical_device") if existing_job else None) or "SSD Staging"
+                if orig_dev == "staging":
+                    orig_dev = "SSD Staging"
+                orig_dtype = (existing_job.get("disc_type") if existing_job else None) or "DVD"
+                logger.info(f"Auto-resuming raw rip folder: {item.name} ({len(raw_mkvs)} tracks)")
+                await api.emit_log(f"Auto-resuming transcode queue for '{disc_label}' ({item.name})...", "info")
+                await api.job_store.create_job(
+                    job_id,
+                    disc_label,
+                    orig_dtype,
+                    orig_dev,
+                    active_profile=existing_job.get("active_profile") if existing_job else None,
+                    serial_number=existing_job.get("serial_number") if existing_job else None,
+                )
+                saved_fp = api.drive_manager.get_fingerprint_for_job(job_id)
+                spawn(
+                    process_ripped_tracks(job_id, disc_label, orig_dtype, item, orig_dev, disc_fingerprint=saved_fp),
+                    name=f"process_tracks:{job_id}",
+                )
+
+
+async def sync_extras_staging(exclude_extras: bool) -> int:
+    """
+    Dynamically synchronizes track statuses between 'staged' and 'ignored' in real time
+    when the 'exclude_extras' setting is toggled, provided transcode/raw files exist on disk.
+    Applies to active staging jobs (jobs currently visible or active in staging, or unexported recent jobs).
+    Returns count of tracks updated.
+    """
+    api = _api()
+    async with api.job_store.get_connection() as db:
+        cur = await db.execute("SELECT DISTINCT job_id FROM tracks WHERE status IN ('staged', 'identified')")
+        active_job_ids = {r[0] for r in await cur.fetchall()}
+
+        cur = await db.execute("""
+            SELECT id FROM jobs WHERE id NOT IN (
+                SELECT DISTINCT job_id FROM tracks WHERE status = 'exported'
+            )
+        """)
+        active_job_ids.update({r[0] for r in await cur.fetchall()})
+
+        if not active_job_ids:
+            return 0
+
+        placeholders = ",".join("?" for _ in active_job_ids)
+        params = list(active_job_ids)
+
+        cur = await db.execute(f"""
+            SELECT id, job_id, track_index, status, canonical_show, canonical_season,
+                   canonical_episode, canonical_title, reasoning, transcode_path, raw_path, media_type
+            FROM tracks
+            WHERE job_id IN ({placeholders})
+        """, params)
+        rows = [dict(r) for r in await cur.fetchall()]
+
+        updated_count = 0
+        for t in rows:
+            p = t.get("transcode_path") or t.get("raw_path")
+            file_exists = bool(p and os.path.exists(p))
+            if not file_exists:
+                continue
+
+            c_title = t.get("canonical_title") or ""
+            reasoning = (t.get("reasoning") or "").lower()
+            if "manually ignored" in reasoning:
+                continue
+            is_play_all = "Play All" in c_title or "marathon" in reasoning
+            if is_play_all and api.settings.skip_play_all_tracks:
+                continue
+
+            is_movie = t.get("media_type") == "movie" or (
+                t.get("canonical_season") is None and t.get("canonical_episode") is None and not is_play_all
+            )
+
+            if is_movie:
+                is_extra = _is_movie_extra_track(t.get("canonical_show"), c_title, t.get("reasoning"))
+            else:
+                is_extra = (
+                    t.get("canonical_episode") is None
+                    or "Special Feature" in c_title
+                    or "Animatic" in c_title
+                    or "Commentary" in c_title
+                    or "Extra" in c_title
+                    or "Bonus" in c_title
+                    or "Featurette" in c_title
+                )
+
+            if not is_extra:
+                continue
+
+            target_status = "ignored" if exclude_extras else "staged"
+            if t["status"] != target_status:
+                await db.execute("UPDATE tracks SET status = ? WHERE id = ?", (target_status, t["id"]))
+                updated_count += 1
+
+        if updated_count > 0:
+            await db.commit()
+            logger.info(
+                "sync_extras_staging(exclude_extras=%s) updated %d tracks across active jobs %s",
+                exclude_extras, updated_count, active_job_ids,
+            )
+        return updated_count

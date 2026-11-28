@@ -1,0 +1,672 @@
+import asyncio
+import inspect
+import json
+import logging
+from pathlib import Path
+from typing import Any, Callable, Literal, Optional
+from pydantic import BaseModel, Field
+
+logger = logging.getLogger("agrm.gemini_matcher")
+
+
+class TrackTriageDecision(BaseModel):
+    track_index: int
+    role: Literal["main_feature", "episode", "extra", "play_all", "duplicate_cut", "unknown"] = "unknown"
+    title: str = ""
+    confidence: float = Field(ge=0.0, le=1.0, default=0.0)
+    reasoning: str = ""
+
+    model_config = {"extra": "allow"}
+
+
+class DiscTriageResult(BaseModel):
+    media_type: Literal["movie", "tv", "unknown"] = "unknown"
+    canonical_title: str = ""
+    year: Optional[int] = None
+    season: Optional[int] = None
+    is_animated: Optional[bool] = None
+    confidence: float = Field(ge=0.0, le=1.0, default=0.0)
+    reasoning: str = ""
+    tracks: list[TrackTriageDecision] = Field(default_factory=list)
+
+    model_config = {"extra": "allow"}
+
+
+class IdentificationResult(BaseModel):
+    track_id: Optional[str] = None
+    show_title: str
+    season: Optional[int] = None
+    episode: Optional[int] = None
+    episode_title: str = ""
+    confidence: float = Field(ge=0.0, le=1.0)
+    is_multi_segment: bool = False
+    second_episode: Optional[int] = None
+    second_title: Optional[str] = None
+    media_type: str = "tv"
+    year: Optional[int] = None
+    reasoning: str = ""
+
+    model_config = {"extra": "allow"}
+
+
+class GeminiMatcher:
+    def __init__(self, api_key: str, model_name: str = "gemini-flash-latest"):
+        self.api_key = api_key
+        self.model_name = model_name
+        self.client = None
+
+        if self.api_key:
+            try:
+                from google import genai
+                self.client = genai.Client(api_key=self.api_key)
+                logger.info("Initialized Google GenAI client with model: %s", self.model_name)
+            except Exception as e:
+                logger.warning("Failed to initialize google-genai, trying google.generativeai: %s", e)
+                try:
+                    import google.generativeai as legacy_genai
+                    legacy_genai.configure(api_key=self.api_key)
+                    self.legacy_model = legacy_genai.GenerativeModel(self.model_name)
+                    logger.info("Initialized legacy google-generativeai client.")
+                except Exception as e2:
+                    logger.error("Could not initialize any Gemini client: %s", e2)
+
+    async def match_track(
+        self,
+        show_hint: str,
+        season_hint: Optional[int],
+        track_index: int,
+        duration_seconds: int,
+        subtitles_sample: str,
+        title_card_images: list[Path],
+        canonical_episodes: list[dict],
+        raw_filename: Optional[str] = None,
+        already_claimed_episodes: Optional[list[str]] = None,
+    ) -> IdentificationResult:
+        """
+        Uses Gemini Vision + Text Multimodal capabilities to identify the exact episode or movie.
+        """
+        # If no Gemini API key configured, fail cleanly without corrupting track assignments
+        if not self.api_key or (not self.client and not hasattr(self, "legacy_model")):
+            raise ValueError("Gemini API key is not configured.")
+
+        # Prepare episode options list
+        if canonical_episodes:
+            canon_summary = [
+                f"S{(ep.get('season') or 0):02d}E{(ep.get('episode') or 0):02d}: '{ep.get('title') or ''}' (Runtime: {ep.get('runtime') or 0}m) - Summary: {(ep.get('summary') or '')[:100]}"
+                for ep in canonical_episodes[:120]
+            ]
+            canon_text = "\n".join(canon_summary)
+        else:
+            canon_text = "No official episode list available. Use your internal knowledge of this series or movie."
+
+        claimed_block = ""
+        if already_claimed_episodes:
+            claimed_lines = "\n".join(f"- {item}" for item in already_claimed_episodes)
+            claimed_block = f"\nEPISODES ALREADY CLAIMED BY EARLIER TRACKS ON THIS DISC (avoid assigning the same episode unless this track is a duplicate cut):\n{claimed_lines}\n"
+
+        prompt = f"""
+You are an expert media library identifier for Plex. Your job is to identify the EXACT title, media type, and episode/movie corresponding to a ripped video track.
+
+CONTEXT:
+- Likely Title / Series: {show_hint}
+- Season Hint: {season_hint if season_hint else 'Unknown (or Movie)'}
+- Raw MKV Filename: {raw_filename if raw_filename else 'Unknown'}
+- Track Index on disc: {track_index}
+- Duration: {duration_seconds // 60} minutes ({duration_seconds}s)
+
+CANONICAL EPISODES (IF TV SERIES):
+{canon_text}
+{claimed_block}
+SUBTITLE DIALOGUE SAMPLE:
+\"\"\"
+{(subtitles_sample or '')[:4000] if subtitles_sample else "No text subtitles available."}
+\"\"\"
+
+INSTRUCTIONS:
+1. Carefully inspect the attached video frame images, character dialogue, raw filename, and duration. Look for title cards, opening credit text, scene clues, and distinctive character dialogue lines.
+   - IMPORTANT RECAP GUARD: Multi-part episodes often open with a 30-60s "Previously on..." recap of the prior part. Rely on later main-body frames (2-7m+) and post-opening dialogue rather than opening recap lines.
+2. Determine whether this track is a Feature Film / Standalone Movie ('media_type': 'movie') or a Television Series Episode ('media_type': 'tv').
+   - Standalone Movies (e.g. Close Encounters, Star Wars, Matrix, films):
+     * Set "media_type": "movie"
+     * Set "show_title": "<Full Movie Title>"
+     * Set "episode_title": "<Full Movie Title>"
+     * Set "year": <Release Year as integer, e.g. 1977>
+     * Set "season": null, "episode": null
+   - Television Episodes:
+     * Set "media_type": "tv"
+     * Set "show_title": "<Canonical Series Name>"
+     * Set "season": <Season Number>
+     * Set "episode": <Episode Number>
+     * Set "episode_title": "<Canonical Episode Title>"
+     * Set "year": <Series Premiere Year as integer, or null. DO NOT set the season or episode air year.>
+   - Two-Segment / Split-Episode Cartoons (e.g. 11-minute segments combined in one ~22m track):
+     * Set "is_multi_segment": true, "episode": <first ep>, "episode_title": "<first title>", "second_episode": <second ep>, "second_title": "<second title>".
+   - Bonus Features / Extras (behind the scenes, deleted scenes, gag reel, trailer):
+     * Set "episode": null, "second_episode": null, "episode_title": "Special Feature <N>" (or descriptive name like "Deleted Scenes").
+   - "Play All" Compilation Tracks (duration > 70 minutes on a multi-episode TV disc containing all episodes back-to-back):
+     * Set "episode": null, "second_episode": null, "episode_title": "Play All Compilation".
+3. Set confidence high (0.95 to 1.0) if dialogue, credits, or frames confirm the title.
+4. Output ONLY valid JSON matching this schema:
+{{
+  "media_type": "tv" | "movie",
+  "show_title": "{show_hint}",
+  "year": <int or null>,
+  "season": <int or null>,
+  "episode": <int or null>,
+  "episode_title": "<string>",
+  "confidence": <float 0.0 to 1.0>,
+  "is_multi_segment": <bool>,
+  "second_episode": <int or null>,
+  "second_title": <string or null>,
+  "reasoning": "<explain how title card, credits, raw filename, or dialogue confirms this match>"
+}}
+"""
+        try:
+            # Prepare up to 5 image parts (20s, 45s, 75s, 105s, 150s title-card/scene frames)
+            image_parts = []
+            for img_path in (title_card_images or [])[:5]:
+                if img_path.exists():
+                    with open(img_path, "rb") as f:
+                        img_bytes = f.read()
+                        image_parts.append({
+                            "mime_type": "image/jpeg",
+                            "data": img_bytes
+                        })
+
+            if self.client:
+                # google-genai SDK
+                contents = [prompt]
+                for img in image_parts:
+                    from google.genai import types
+                    contents.append(types.Part.from_bytes(data=img["data"], mime_type=img["mime_type"]))
+
+                # Retry primary model once before falling back if API hangs, errors, or returns empty/invalid JSON
+                models_to_try = [self.model_name, self.model_name]
+                alt_model = "gemini-3.8-flash" if "3.8" not in self.model_name else "gemini-3.6-flash"
+                if alt_model not in models_to_try:
+                    models_to_try.append(alt_model)
+
+                last_err = None
+                result = None
+                for mod in models_to_try:
+                    try:
+                        res = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                self.client.models.generate_content,
+                                model=mod,
+                                contents=contents,
+                                config={
+                                    "response_mime_type": "application/json",
+                                    "thinking_config": {"thinking_budget": 2048},
+                                },
+                            ),
+                            timeout=45.0,
+                        )
+                        response_text = (getattr(res, "text", None) or "").strip()
+                        if not response_text:
+                            raise ValueError("Empty response text returned from Gemini")
+                        result = self._parse_identification_result(response_text)
+                        break
+                    except Exception as err:
+                        err_msg = (
+                            f"Gemini request timed out after 45s ({mod})"
+                            if isinstance(err, asyncio.TimeoutError)
+                            else (str(err) or type(err).__name__)
+                        )
+                        last_err = RuntimeError(err_msg) if isinstance(err, asyncio.TimeoutError) else err
+                        logger.warning("Gemini model %s failed: %s, trying fallback...", mod, err_msg)
+                        await asyncio.sleep(1.0)
+                else:
+                    raise last_err or RuntimeError("All Gemini models failed")
+            elif hasattr(self, "legacy_model"):
+                # legacy google.generativeai
+                contents = [prompt]
+                for img in image_parts:
+                    contents.append({"mime_type": img["mime_type"], "data": img["data"]})
+                res = await asyncio.wait_for(
+                    asyncio.to_thread(self.legacy_model.generate_content, contents),
+                    timeout=45.0,
+                )
+                response_text = (getattr(res, "text", None) or "").strip()
+                if not response_text:
+                    raise ValueError("Empty response text returned from Gemini")
+                result = self._parse_identification_result(response_text)
+            else:
+                raise ValueError("Gemini API key is not configured.")
+
+            has_multi_seasons = len({ep.get("season") for ep in (canonical_episodes or []) if ep.get("season")}) > 1
+            if (
+                result.media_type != "movie"
+                and season_hint is not None
+                and result.season is not None
+                and result.season != season_hint
+                and not has_multi_seasons
+                and result.confidence < 0.90
+            ):
+                logger.warning(
+                    "Clamping Gemini season %d to disc season_hint %d for track_index %d to maintain single-volume disc integrity",
+                    result.season, season_hint, track_index,
+                )
+                result.season = season_hint
+
+            logger.info("Gemini match: S%02dE%02d '%s' (Confidence: %.2f) - %s",
+                        result.season or 0, result.episode or 0, result.episode_title, result.confidence, result.reasoning)
+            return result
+
+        except Exception as e:
+            logger.error("Gemini episode matching failed: %s", str(e) or type(e).__name__)
+            raise
+
+    @staticmethod
+    def _parse_disc_triage_result(response_text: str) -> DiscTriageResult:
+        """Strips optional markdown fences and defensively normalizes DiscTriageResult JSON."""
+        cleaned_json = response_text.strip()
+        if cleaned_json.startswith("```"):
+            cleaned_json = cleaned_json.split("\n", 1)[1]
+            if cleaned_json.endswith("```"):
+                cleaned_json = cleaned_json.rsplit("```", 1)[0]
+
+        data = json.loads(cleaned_json)
+        if isinstance(data, list):
+            if not data:
+                raise ValueError("Empty list returned from Gemini")
+            data = data[0]
+
+        raw_media = str(data.get("media_type") or "unknown").strip().lower()
+        if raw_media in ("film", "feature", "movie"):
+            data["media_type"] = "movie"
+        elif raw_media in ("television", "series", "tv"):
+            data["media_type"] = "tv"
+        else:
+            data["media_type"] = "unknown"
+
+        try:
+            conf_val = float(data.get("confidence", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            conf_val = 0.0
+        data["confidence"] = max(0.0, min(1.0, conf_val))
+
+        role_aliases = {
+            "main_feature": "main_feature",
+            "feature": "main_feature",
+            "movie": "main_feature",
+            "main feature": "main_feature",
+            "feature_film": "main_feature",
+            "main": "main_feature",
+            "episode": "episode",
+            "tv_episode": "episode",
+            "ep": "episode",
+            "extra": "extra",
+            "bonus": "extra",
+            "featurette": "extra",
+            "special_feature": "extra",
+            "special feature": "extra",
+            "bonus_feature": "extra",
+            "behind_the_scenes": "extra",
+            "deleted_scene": "extra",
+            "deleted_scenes": "extra",
+            "trailer": "extra",
+            "interview": "extra",
+            "commentary": "extra",
+            "play_all": "play_all",
+            "play all": "play_all",
+            "compilation": "play_all",
+            "marathon": "play_all",
+            "duplicate_cut": "duplicate_cut",
+            "duplicate": "duplicate_cut",
+            "alternate_cut": "duplicate_cut",
+            "alternate": "duplicate_cut",
+        }
+        norm_tracks = []
+        for item in data.get("tracks") or []:
+            if not isinstance(item, dict):
+                continue
+            raw_role = str(item.get("role") or "unknown").strip().lower()
+            item["role"] = role_aliases.get(raw_role, "unknown")
+            try:
+                t_conf = float(item.get("confidence", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                t_conf = 0.0
+            item["confidence"] = max(0.0, min(1.0, t_conf))
+            norm_tracks.append(item)
+        data["tracks"] = norm_tracks
+
+        return DiscTriageResult(**data)
+
+    async def triage_disc(
+        self,
+        disc_label: str,
+        disc_type: str,
+        tracks: list[dict],
+    ) -> DiscTriageResult:
+        """
+        Performs a single fast metadata-only Gemini disc triage pass right after ripping
+        to classify Movie vs. TV discs and identify bonus extras or Play-All tracks before transcoding.
+        """
+        if not self.api_key or (not self.client and not hasattr(self, "legacy_model")):
+            raise ValueError("Gemini API key is not configured.")
+
+        track_lines = []
+        for t in tracks:
+            tidx = t.get("track_index", 0)
+            dur = int(t.get("duration_seconds") or 0)
+            mins = dur // 60
+            secs = dur % 60
+            raw_fn = t.get("raw_filename") or "Unknown"
+            res_str = t.get("resolution") or "unknown"
+            raw_bytes = int(t.get("raw_size_bytes") or 0)
+            size_str = f"{raw_bytes / (1024 * 1024):.1f} MB" if raw_bytes > 0 else "unknown"
+            track_lines.append(
+                f"- track_index={tidx} | file='{raw_fn}' | duration={mins}m {secs}s ({dur}s) | resolution={res_str} | size={size_str}"
+            )
+        tracks_block = "\n".join(track_lines) if track_lines else "- (no tracks)"
+
+        prompt = f"""
+You are an optical disc analyzer for a Plex ripping pipeline. Classify this newly ripped disc using ONLY its volume metadata and track table so we know whether it is a Movie or TV disc before transcoding begins.
+
+DISC METADATA:
+- Disc Volume Label: {disc_label}
+- Disc Format: {disc_type}
+- Ripped Tracks:
+{tracks_block}
+
+INSTRUCTIONS:
+1. Determine "media_type": "movie", "tv", or "unknown".
+   - Provide clean human-readable "canonical_title" (for example, "BTTF_UPB75" -> "Back to the Future", "BTTF3_UPB75" -> "Back to the Future Part III", "DS9S1D1" -> "Star Trek: Deep Space Nine").
+   - Provide release/premiere "year" (integer or null), TV "season" (integer or null; MUST be null for movies), and "is_animated" (true/false/null).
+2. Classify every track by "track_index" into one of these exact "role" values:
+   - Movie discs:
+     * Full-length feature film(s), including theatrical/extended cuts -> "main_feature". NEVER mark a movie feature film as "play_all".
+     * Short featurettes, behind-the-scenes, deleted scenes, trailers, or SD (480p/576p) extras on HD discs -> "extra".
+   - TV discs:
+     * Uniform-length episodes (including ~2x two-part episodes) -> "episode".
+     * A single long track duplicating multiple individual episodes on the same disc -> "play_all" (ONLY when individual episodes are ALSO present; do NOT mark a single-file marathon disc with no separate episodes as "play_all").
+     * Short behind-the-scenes, promos, or featurettes -> "extra".
+     * Identical/duplicate title cuts -> "duplicate_cut".
+   - If you are unsure about a track, use "role": "unknown" with low confidence so it is transcoded normally.
+3. Output ONLY valid JSON matching this schema:
+{{
+  "media_type": "movie" | "tv" | "unknown",
+  "canonical_title": "<string>",
+  "year": <int or null>,
+  "season": <int or null>,
+  "is_animated": <bool or null>,
+  "confidence": <float 0.0 to 1.0>,
+  "reasoning": "<brief explanation>",
+  "tracks": [
+    {{
+      "track_index": <int>,
+      "role": "main_feature" | "episode" | "extra" | "play_all" | "duplicate_cut" | "unknown",
+      "title": "<short descriptive title or empty string>",
+      "confidence": <float 0.0 to 1.0>,
+      "reasoning": "<brief reason>"
+    }}
+  ]
+}}
+"""
+        try:
+            if self.client:
+                models_to_try = [self.model_name, self.model_name]
+                alt_model = "gemini-3.8-flash" if "3.8" not in self.model_name else "gemini-3.6-flash"
+                if alt_model not in models_to_try:
+                    models_to_try.append(alt_model)
+
+                last_err = None
+                result = None
+                for mod in models_to_try:
+                    try:
+                        res = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                self.client.models.generate_content,
+                                model=mod,
+                                contents=[prompt],
+                                config={
+                                    "response_mime_type": "application/json",
+                                    "thinking_config": {"thinking_budget": 1024},
+                                },
+                            ),
+                            timeout=30.0,
+                        )
+                        response_text = (getattr(res, "text", None) or "").strip()
+                        if not response_text:
+                            raise ValueError("Empty response text returned from Gemini")
+                        result = self._parse_disc_triage_result(response_text)
+                        break
+                    except Exception as err:
+                        err_msg = (
+                            f"Gemini triage timed out after 30s ({mod})"
+                            if isinstance(err, asyncio.TimeoutError)
+                            else (str(err) or type(err).__name__)
+                        )
+                        last_err = RuntimeError(err_msg) if isinstance(err, asyncio.TimeoutError) else err
+                        logger.warning("Gemini triage model %s failed: %s, trying fallback...", mod, err_msg)
+                        await asyncio.sleep(1.0)
+                else:
+                    raise last_err or RuntimeError("All Gemini models failed during triage")
+            elif hasattr(self, "legacy_model"):
+                res = await asyncio.wait_for(
+                    asyncio.to_thread(self.legacy_model.generate_content, [prompt]),
+                    timeout=30.0,
+                )
+                response_text = (getattr(res, "text", None) or "").strip()
+                if not response_text:
+                    raise ValueError("Empty response text returned from Gemini")
+                result = self._parse_disc_triage_result(response_text)
+            else:
+                raise ValueError("Gemini API key is not configured.")
+
+            logger.info(
+                "Gemini disc triage for '%s': type=%s title='%s' conf=%.2f tracks=%d",
+                disc_label, result.media_type, result.canonical_title, result.confidence, len(result.tracks),
+            )
+            return result
+        except Exception as e:
+            logger.error("Gemini disc triage failed: %s", str(e) or type(e).__name__)
+            raise
+
+    @staticmethod
+    def _parse_identification_result(response_text: str) -> IdentificationResult:
+        """Strips optional markdown code fences and parses Gemini JSON into IdentificationResult."""
+        cleaned_json = response_text.strip()
+        if cleaned_json.startswith("```"):
+            cleaned_json = cleaned_json.split("\n", 1)[1]
+            if cleaned_json.endswith("```"):
+                cleaned_json = cleaned_json.rsplit("```", 1)[0]
+
+        data = json.loads(cleaned_json)
+        if isinstance(data, list):
+            if not data:
+                raise ValueError("Empty list returned from Gemini")
+            data = data[0]
+        return IdentificationResult(**data)
+
+    async def match_tracks_batch(
+        self,
+        show_hint: str,
+        season_hint: Optional[int],
+        tracks: list[dict],
+        canonical_episodes: list[dict],
+        progress_callback: Optional[Callable[[int, int, Optional[IdentificationResult]], Any]] = None,
+        initial_claimed_episodes: Optional[list[str]] = None,
+    ) -> list[IdentificationResult]:
+        """
+        Identifies each track individually with Gemini (attaching all title-card/scene frames and
+        4,000 chars of subtitle dialogue per track) while accumulating claimed episodes for context
+        and reporting per-track progress via progress_callback(done, total, result).
+        """
+        if not tracks:
+            return []
+
+        if not self.api_key or (not self.client and not hasattr(self, "legacy_model")):
+            raise ValueError("Gemini API key is not configured.")
+
+        results: list[IdentificationResult] = []
+        already_claimed: list[str] = list(initial_claimed_episodes or [])
+        total_tracks = len(tracks)
+        last_err: Optional[Exception] = None
+
+        for idx, t in enumerate(tracks):
+            tid = t.get("track_id") or t.get("id")
+            tidx = t.get("track_index", idx)
+            dur = t.get("duration_seconds", 0)
+            raw_fn = t.get("raw_filename") or None
+            subtitles = t.get("subtitles_sample") or ""
+
+            images = list(t.get("title_card_images") or [])
+            thumb = t.get("thumbnail_path")
+            if not images and thumb and Path(thumb).exists():
+                images = [Path(thumb)]
+            norm_images = [Path(p) for p in images if isinstance(p, (str, Path))]
+
+            res: Optional[IdentificationResult] = None
+            try:
+                res = await self.match_track(
+                    show_hint=show_hint,
+                    season_hint=season_hint,
+                    track_index=tidx,
+                    duration_seconds=dur,
+                    subtitles_sample=subtitles,
+                    title_card_images=norm_images,
+                    canonical_episodes=canonical_episodes,
+                    raw_filename=raw_fn,
+                    already_claimed_episodes=already_claimed,
+                )
+                res.track_id = tid
+                results.append(res)
+
+                if res.episode is not None:
+                    s_num = res.season or season_hint or 1
+                    ep_label = f"S{s_num:02d}E{res.episode:02d}"
+                    if res.second_episode:
+                        ep_label += f"-E{res.second_episode:02d}"
+                    already_claimed.append(f"{ep_label}: '{res.episode_title}' (Track #{tidx+1})")
+            except Exception as track_err:
+                last_err = track_err
+                logger.warning(
+                    "Gemini per-track match failed for %s after retries (%s); skipping track and preserving existing assignment.",
+                    tid, track_err,
+                )
+
+            if progress_callback:
+                cb_ret = progress_callback(idx + 1, total_tracks, res)
+                if inspect.isawaitable(cb_ret):
+                    await cb_ret
+
+        if not results and last_err is not None:
+            raise last_err
+
+        logger.info("Gemini per-track matched %d/%d track(s) for '%s'.", len(results), total_tracks, show_hint)
+        return results
+
+import re
+import time
+
+_MODEL_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_MODEL_CACHE_TTL = 600.0  # 10 minutes
+
+DEFAULT_GEMINI_MODELS = [
+    {"id": "gemini-4-hydrogen", "name": "gemini-4-hydrogen", "display_name": "Gemini 4 Hydrogen (Fastest & Recommended)", "is_recommended": True},
+    {"id": "gemini-3.8-flash", "name": "gemini-3.8-flash", "display_name": "Gemini 3.8 Flash", "is_recommended": True},
+    {"id": "gemini-3.7-flash", "name": "gemini-3.7-flash", "display_name": "Gemini 3.7 Flash", "is_recommended": True},
+    {"id": "gemini-3.6-flash", "name": "gemini-3.6-flash", "display_name": "Gemini 3.6 Flash (Fast & Accurate)", "is_recommended": True},
+    {"id": "gemini-3.5-flash", "name": "gemini-3.5-flash", "display_name": "Gemini 3.5 Flash", "is_recommended": False},
+    {"id": "gemini-2.5-flash", "name": "gemini-2.5-flash", "display_name": "Gemini 2.5 Flash", "is_recommended": True},
+    {"id": "gemini-2.5-pro", "name": "gemini-2.5-pro", "display_name": "Gemini 2.5 Pro (Deep Reasoning)", "is_recommended": False},
+    {"id": "gemini-flash-latest", "name": "gemini-flash-latest", "display_name": "Gemini Flash Latest", "is_recommended": True},
+]
+
+
+def fetch_available_gemini_models(api_key: Optional[str] = None, force_refresh: bool = False) -> list[dict]:
+    """
+    Dynamically queries Google GenAI for all available multimodal content generation models.
+    Falls back to a curated default list if no key is provided or if network fails.
+    """
+    key = (api_key or "").strip()
+    if not key:
+        return DEFAULT_GEMINI_MODELS
+
+    cache_key = key[:12]
+    now = time.time()
+    if not force_refresh and cache_key in _MODEL_CACHE:
+        cached_time, cached_models = _MODEL_CACHE[cache_key]
+        if now - cached_time < _MODEL_CACHE_TTL:
+            return cached_models
+
+    discovered = []
+    try:
+        from google import genai
+        client = genai.Client(api_key=key)
+        for m in client.models.list():
+            raw_name = getattr(m, "name", "") or ""
+            name = raw_name.removeprefix("models/")
+            actions = getattr(m, "supported_actions", []) or []
+            if "generateContent" not in actions:
+                continue
+            if "gemini" not in name.lower():
+                continue
+            lower = name.lower()
+            if any(x in lower for x in ["embedding", "tts", "robotics", "computer-use", "live-translate", "preview-tts", "image", "transcribe"]):
+                continue
+
+            disp = getattr(m, "display_name", "") or name
+            desc = getattr(m, "description", "") or None
+            is_rec = bool(("flash" in lower and "lite" not in lower) or "hydrogen" in lower)
+            discovered.append({
+                "id": name,
+                "name": name,
+                "display_name": disp if disp != name else name,
+                "description": desc,
+                "is_recommended": is_rec
+            })
+    except Exception as e:
+        logger.warning("Could not dynamically query Gemini models with genai.Client: %s", e)
+        try:
+            import google.generativeai as legacy_genai
+            legacy_genai.configure(api_key=key)
+            for m in legacy_genai.list_models():
+                raw_name = getattr(m, "name", "") or ""
+                name = raw_name.removeprefix("models/")
+                methods = getattr(m, "supported_generation_methods", []) or []
+                if "generateContent" not in methods:
+                    continue
+                if "gemini" not in name.lower():
+                    continue
+                lower = name.lower()
+                if any(x in lower for x in ["embedding", "tts", "robotics", "computer-use", "live-translate", "preview-tts", "image", "transcribe"]):
+                    continue
+                disp = getattr(m, "display_name", "") or name
+                desc = getattr(m, "description", "") or None
+                is_rec = bool(("flash" in lower and "lite" not in lower) or "hydrogen" in lower)
+                discovered.append({
+                    "id": name,
+                    "name": name,
+                    "display_name": disp if disp != name else name,
+                    "description": desc,
+                    "is_recommended": is_rec
+                })
+        except Exception as e2:
+            logger.warning("Could not dynamically query Gemini models with legacy client: %s", e2)
+
+    if not discovered:
+        return DEFAULT_GEMINI_MODELS
+
+    def sort_key(item):
+        name = item["id"].lower()
+        m = re.search(r'gemini-(\d+(?:\.\d+)?)', name)
+        version = float(m.group(1)) if m else 0.0
+        is_flash = ("flash" in name and "lite" not in name) or ("hydrogen" in name)
+        is_pro = "pro" in name or "carbon" in name or "argon" in name
+        tier = 0
+        if is_flash:
+            tier = 3
+        elif is_pro:
+            tier = 2
+        elif "latest" in name:
+            tier = 1
+        return (tier, version, name)
+
+    discovered.sort(key=sort_key, reverse=True)
+    _MODEL_CACHE[cache_key] = (now, discovered)
+    return discovered
+
+

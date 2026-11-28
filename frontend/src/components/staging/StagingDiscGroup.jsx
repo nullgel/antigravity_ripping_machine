@@ -1,0 +1,479 @@
+import React from 'react';
+import { Sparkles, Check, ListOrdered, Clapperboard, Tv, X } from 'lucide-react';
+import OpticalDiscIcon from '../icons/OpticalDiscIcon';
+import FilmCutIcon from '../icons/FilmCutIcon';
+import { DvdLogoIcon, BluRayLogoIcon, UltraHdLogoIcon } from '../icons/MediaFormatLogos';
+import { formatFileSize } from '../../utils/formatters';
+import { getDiscMediaFormat } from '../../utils/stagingHelpers';
+import StagingTrackCard from './StagingTrackCard';
+
+export default function StagingDiscGroup({
+  groupKey,
+  discTracks,
+  isMultiJob,
+  startEpVal,
+  onStartEpChange,
+  movieFormState,
+  onMovieFormChange,
+  reidentifyingTarget,
+  reidentifyProgress,
+  isReidentifying,
+  exportProgress,
+  bulkApproveScope,
+  isQueueBusy,
+  isGlobalExporting,
+  exportingTrackIds,
+  frozenTracksRef,
+  editingId,
+  editForms,
+  showReasoning,
+  episodesCatalog,
+  canApproveAll,
+  canReidentify,
+  canBulkAssign,
+  canDiscard,
+  onEditChange,
+  onStartEditing,
+  onCancelEdit,
+  onSaveEdit,
+  onSelectEpisodeFromDropdown,
+  onToggleReasoning,
+  onTriggerReidentify,
+  onBulkAssign,
+  onBulkAssignDisc,
+  onOpenSplitModal,
+  onRequestApprove,
+  onDiscard,
+}) {
+  const firstTrack = discTracks[0];
+  const isMovieDisc = discTracks.some(t => (t.media_type || '').toLowerCase() === 'movie');
+  const rawLabel = firstTrack.disc_label || 'Unlabeled Disc';
+  const show = firstTrack.canonical_show || rawLabel;
+  const season = firstTrack.canonical_season || 1;
+  const year = firstTrack.year;
+
+  const fmt = getDiscMediaFormat(firstTrack);
+  const is4K = fmt === '4K';
+  const isBd = fmt === 'BD';
+  const isDvd = fmt === 'DVD';
+
+  let defaultStart = 1;
+  const match = rawLabel.match(/D(\d+)/i);
+  if (match) {
+    defaultStart = (parseInt(match[1]) - 1) * 4 + 1;
+  }
+  const currentStartVal = startEpVal !== undefined ? startEpVal : (firstTrack.canonical_episode || defaultStart);
+  const movieForm = movieFormState || { isOpen: false, title: show, year: year || '' };
+
+  const matchesDiscScope = Boolean(
+    reidentifyProgress?.scope === 'disc' && (
+      reidentifyProgress.job_id
+        ? reidentifyProgress.job_id === firstTrack.job_id
+        : reidentifyProgress.disc_label === rawLabel
+    )
+  );
+  const matchesDiscReidentify = Boolean(
+    reidentifyingTarget
+      ? (reidentifyingTarget.scope === 'disc' && reidentifyingTarget.groupKey === groupKey)
+      : (reidentifyProgress?.is_active && matchesDiscScope)
+  );
+  const isDiscCatalogMatching = Boolean(
+    matchesDiscReidentify && (reidentifyingTarget ? reidentifyingTarget.mode === 'deterministic' : reidentifyProgress?.mode === 'deterministic')
+  );
+  const isDiscAiMatching = Boolean(
+    matchesDiscReidentify && (reidentifyingTarget ? reidentifyingTarget.mode === 'ai' : reidentifyProgress?.mode === 'ai')
+  );
+  const isDiscAiComplete = Boolean(matchesDiscScope && reidentifyProgress?.is_complete && reidentifyProgress?.mode === 'ai');
+  const discAiPct = isDiscAiComplete
+    ? 100
+    : Math.min(Math.max(matchesDiscScope ? (reidentifyProgress?.percentage ?? (isDiscAiMatching ? 10 : 0)) : (isDiscAiMatching ? 10 : 0), 0), 100);
+
+  const matchesDiscProgress = Boolean(
+    exportProgress && (exportProgress.disc_label || exportProgress.job_id) && (
+      exportProgress.job_id
+        ? exportProgress.job_id === firstTrack.job_id
+        : exportProgress.disc_label === rawLabel
+    )
+  );
+  const isDiscExporting = Boolean(
+    (bulkApproveScope?.type === 'disc' && bulkApproveScope.groupKey === groupKey) ||
+    (matchesDiscProgress && !exportProgress?.is_complete)
+  );
+
+  const approveBtnColor = is4K
+    ? 'bg-sky-900/90 hover:bg-sky-800 text-sky-100 hover:text-white border border-sky-700/60 shadow-sm'
+    : isBd
+    ? 'bg-blue-900/90 hover:bg-blue-800 text-blue-100 hover:text-white border border-blue-700/60 shadow-sm'
+    : isDvd
+    ? 'bg-purple-900/90 hover:bg-purple-800 text-purple-100 hover:text-white border border-purple-700/60 shadow-sm'
+    : 'bg-orange-900/90 hover:bg-orange-800 text-orange-100 hover:text-white border border-orange-700/60 shadow-sm';
+  const progressFillColor = is4K ? 'bg-sky-600' : isBd ? 'bg-blue-600' : isDvd ? 'bg-purple-600' : 'bg-orange-600';
+
+  return (
+    <div className="bg-surface-950/70 border border-slate-800/80 rounded-xl overflow-hidden shadow-md">
+      {/* Disc Group Header */}
+      <div className="bg-slate-900/90 border-b border-slate-800 px-5 py-3 space-y-2.5">
+        {/* Top Row: Disc Title/Metadata on Left, Approve Disc Button on Far Right */}
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center space-x-3 min-w-0">
+            {is4K ? (
+              <UltraHdLogoIcon className="h-6 w-auto text-white/90 shrink-0" />
+            ) : isBd ? (
+              <BluRayLogoIcon className="h-6 w-auto text-white/90 shrink-0" />
+            ) : isDvd ? (
+              <DvdLogoIcon className="h-6 w-auto text-white/90 shrink-0" />
+            ) : (
+              <div className="p-1.5 border rounded-lg shrink-0 bg-slate-800 border-slate-700 text-slate-300">
+                <OpticalDiscIcon className="w-4 h-4" />
+              </div>
+            )}
+            <div className="min-w-0">
+              <div className="flex items-center space-x-2 flex-wrap gap-y-1">
+                <span className="text-base font-bold text-white tracking-wide font-mono">{rawLabel}</span>
+                <div className="inline-flex items-center -space-x-px rounded-full shadow-sm shrink-0">
+                  {!is4K && !isBd && !isDvd && (
+                    <span className="inline-flex items-center px-2.5 py-0.5 text-[11px] font-mono font-bold bg-slate-800/90 even:bg-slate-900/90 text-slate-300 border border-slate-700/80 shrink-0 rounded-none first:rounded-l-full last:rounded-r-full">
+                      {firstTrack.disc_type || 'DISC'}
+                    </span>
+                  )}
+                  {isMultiJob && (
+                    <span
+                      className="inline-flex items-center px-2.5 py-0.5 text-[11px] font-mono font-semibold bg-slate-800/90 even:bg-slate-900/90 text-slate-300 border border-slate-700/80 shrink-0 rounded-none first:rounded-l-full last:rounded-r-full"
+                      title={`Job ID: ${firstTrack.job_id}`}
+                    >
+                      Disc ({firstTrack.job_id ? firstTrack.job_id.slice(0, 8) : 'Disc'})
+                    </span>
+                  )}
+                  <span className="inline-flex items-center px-2.5 py-0.5 text-[11px] font-mono font-semibold bg-slate-800/90 even:bg-slate-900/90 text-slate-300 border border-slate-700/80 shrink-0 rounded-none first:rounded-l-full last:rounded-r-full">
+                    {discTracks.length} {discTracks.length === 1 ? 'track' : 'tracks'}{(() => {
+                      const totalBytes = discTracks.reduce((acc, t) => acc + (t.file_size_bytes || 0), 0);
+                      const formatted = formatFileSize(totalBytes);
+                      return formatted ? ` • ${formatted}` : '';
+                    })()}
+                  </span>
+                  {isMovieDisc && (
+                    <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 text-[11px] font-mono font-semibold uppercase tracking-wider bg-slate-800/90 even:bg-slate-900/90 text-slate-300 border border-slate-700/80 shrink-0 rounded-none first:rounded-l-full last:rounded-r-full">
+                      <Clapperboard className="w-3 h-3 text-slate-400 shrink-0" />
+                      <span>Movie Mode</span>
+                    </span>
+                  )}
+                </div>
+              </div>
+              <p className={`text-xs font-medium ${
+                is4K ? 'text-sky-400' : isBd ? 'text-blue-400' : isDvd ? 'text-purple-400' : 'text-orange-400'
+              }`}>
+                {isMovieDisc ? (
+                  `${show}${year ? ` (${year})` : ''} • Movie`
+                ) : (
+                  `${show} • Season ${season}`
+                )}
+              </p>
+            </div>
+          </div>
+
+          {/* Right Side: Approve Disc Button */}
+          <div className="flex items-center space-x-3.5 shrink-0">
+            {canApproveAll && (
+              <button
+                onClick={() => onRequestApprove({
+                  type: 'disc',
+                  groupKey,
+                  rawLabel,
+                  show,
+                  tracks: discTracks
+                })}
+                disabled={isQueueBusy}
+                className={`relative overflow-hidden flex items-center justify-center space-x-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg ${approveBtnColor} transition-all duration-200 min-w-[130px] disabled:opacity-50 disabled:cursor-not-allowed`}
+                title={`Export all ${discTracks.length} tracks on this disc to Plex`}
+              >
+                {isDiscExporting && (
+                  <div
+                    className={`absolute inset-y-0 left-0 ${progressFillColor} transition-all duration-300 ease-out`}
+                    style={{ width: `${matchesDiscProgress ? (exportProgress?.percentage || 0) : 10}%` }}
+                  />
+                )}
+                <span className="relative z-10 flex items-center space-x-1 font-medium">
+                  <Check className={`w-3.5 h-3.5 shrink-0 ${isDiscExporting ? 'animate-pulse' : ''}`} />
+                  <span>
+                    {exportProgress && exportProgress.is_complete && matchesDiscProgress ? (
+                      '✓ Complete!'
+                    ) : isDiscExporting ? (
+                      matchesDiscProgress && exportProgress?.total
+                        ? `Exporting (${exportProgress.current || 0}/${exportProgress.total}) • ${Math.round(exportProgress.percentage || 0)}%`
+                        : 'Exporting...'
+                    ) : (
+                      `Approve Disc (${discTracks.length})`
+                    )}
+                  </span>
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Bottom Row: Disc Actions Toolbar */}
+        <div className="flex flex-wrap items-center gap-2">
+          {movieForm.isOpen ? (
+            <div className="flex items-center space-x-2 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 shadow-inner">
+              <span className="text-[11px] font-semibold text-slate-300">Title:</span>
+              <input
+                type="text"
+                disabled={isQueueBusy}
+                value={movieForm.title}
+                onChange={e => onMovieFormChange(groupKey, { ...movieForm, title: e.target.value })}
+                placeholder="Movie Title"
+                className="w-36 bg-slate-800 border border-slate-700 rounded px-2 py-0.5 text-xs text-white focus:outline-none focus:border-orange-500 disabled:opacity-50 disabled:cursor-not-allowed"
+              />
+              <span className="text-[11px] font-semibold text-slate-300">Year:</span>
+              <input
+                type="number"
+                disabled={isQueueBusy}
+                value={movieForm.year}
+                onChange={e => onMovieFormChange(groupKey, { ...movieForm, year: e.target.value })}
+                placeholder="YYYY"
+                className="w-16 bg-slate-800 border border-slate-700 rounded px-1.5 py-0.5 text-xs text-white text-center focus:outline-none focus:border-orange-500 disabled:opacity-50 disabled:cursor-not-allowed"
+              />
+              <button
+                disabled={isQueueBusy}
+                onClick={() => {
+                  if (canBulkAssign) {
+                    onBulkAssign({
+                      disc_label: rawLabel,
+                      job_id: firstTrack.job_id,
+                      track_ids: discTracks.map(t => t.id),
+                      media_type: 'movie',
+                      show_title: movieForm.title || show,
+                      year: parseInt(movieForm.year) || null
+                    });
+                  }
+                  onMovieFormChange(groupKey, { ...movieForm, isOpen: false });
+                }}
+                className="px-2.5 py-0.5 text-xs font-bold bg-black hover:bg-slate-900 text-white border border-slate-700 rounded transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                Apply Movie
+              </button>
+              <button
+                disabled={isQueueBusy}
+                onClick={() => onMovieFormChange(groupKey, { ...movieForm, isOpen: false })}
+                className="p-1 text-slate-400 hover:text-white disabled:opacity-50 disabled:cursor-not-allowed"
+                title="Cancel"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : isMovieDisc ? (
+            <div className="inline-flex items-center -space-x-px rounded-lg shadow-sm">
+              <button
+                disabled={isQueueBusy}
+                onClick={() => onMovieFormChange(groupKey, { isOpen: true, title: show, year: year || '' })}
+                className="h-8 relative flex items-center space-x-1 px-2.5 text-xs font-medium bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 rounded-none first:rounded-l-lg last:rounded-r-lg transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
+                title="Edit movie title and release year for all tracks on this disc"
+              >
+                <Clapperboard className="w-3.5 h-3.5 text-slate-300" />
+                <span>Edit Movie Info</span>
+              </button>
+              <button
+                disabled={isQueueBusy}
+                onClick={() => {
+                  if (canBulkAssign) {
+                    onBulkAssign({
+                      disc_label: rawLabel,
+                      job_id: firstTrack.job_id,
+                      track_ids: discTracks.map(t => t.id),
+                      media_type: 'tv',
+                      start_episode: currentStartVal || 1,
+                      show_title: show,
+                      season: season || 1
+                    });
+                  }
+                }}
+                className="h-8 relative flex items-center space-x-1 px-2.5 text-xs font-medium bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 rounded-none first:rounded-l-lg last:rounded-r-lg transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
+                title="Switch this disc back to TV show mode"
+              >
+                <Tv className="w-3.5 h-3.5 text-slate-300" />
+                <span>Switch to TV</span>
+              </button>
+              {canReidentify && (
+                <>
+                  <button
+                    onClick={() => onTriggerReidentify({ scope: 'disc', useAi: false, groupKey, discLabel: rawLabel, jobId: firstTrack.job_id })}
+                    disabled={isQueueBusy}
+                    className="h-8 relative flex items-center space-x-1 px-2.5 text-xs font-medium bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 rounded-none first:rounded-l-lg last:rounded-r-lg transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
+                    title={`Re-run local TVMaze catalog match for '${rawLabel}' (0 API calls)`}
+                  >
+                    <ListOrdered className={`w-3.5 h-3.5 text-slate-300 ${isDiscCatalogMatching ? 'animate-spin' : ''}`} />
+                    <span>Catalog Match Disc</span>
+                  </button>
+
+                  <button
+                    onClick={() => onTriggerReidentify({ scope: 'disc', useAi: true, groupKey, discLabel: rawLabel, jobId: firstTrack.job_id })}
+                    disabled={isQueueBusy}
+                    className="h-8 relative overflow-hidden flex items-center space-x-1 px-2.5 text-xs font-medium bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 rounded-none first:rounded-l-lg last:rounded-r-lg transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
+                    title={`Run Gemini AI matching on each track of this disc (${discTracks.length} tracks)`}
+                  >
+                    {(isDiscAiMatching || isDiscAiComplete) && (
+                      <div
+                        className={`absolute inset-y-0 left-0 bg-violet-600/70 transition-all duration-300 ease-out ${isDiscAiMatching && (!matchesDiscScope || !reidentifyProgress?.percentage) ? 'animate-pulse' : ''}`}
+                        style={{ width: `${discAiPct}%` }}
+                      />
+                    )}
+                    <span className="relative z-10 flex items-center space-x-1">
+                      <Sparkles className={`w-3.5 h-3.5 text-slate-300 shrink-0 ${isDiscAiMatching ? 'animate-spin' : ''}`} />
+                      <span>
+                        {isDiscAiComplete
+                          ? '✓ AI Matched!'
+                          : isDiscAiMatching
+                          ? (matchesDiscScope && reidentifyProgress?.total
+                              ? `AI Matching (${reidentifyProgress.current || 0}/${reidentifyProgress.total}) • ${Math.round(discAiPct)}%`
+                              : `AI Matching... ${discAiPct > 0 ? `• ${Math.round(discAiPct)}%` : ''}`)
+                          : 'AI Match Disc'}
+                      </span>
+                    </span>
+                  </button>
+                </>
+              )}
+            </div>
+          ) : (
+            <>
+              <div className="h-8 flex items-center space-x-2 bg-slate-950 border border-slate-800 rounded-lg px-2.5">
+                <span className="text-xs text-slate-400 font-normal whitespace-nowrap">Start at Ep:</span>
+                <input
+                  type="number"
+                  min="1"
+                  disabled={isQueueBusy}
+                  value={currentStartVal}
+                  onChange={e => onStartEpChange(groupKey, parseInt(e.target.value) || 1)}
+                  className="w-10 bg-slate-900 border border-slate-700/80 rounded h-5 text-xs text-white font-mono text-center focus:outline-none focus:border-slate-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                />
+                <button
+                  disabled={isQueueBusy}
+                  onClick={() => onBulkAssignDisc(groupKey)}
+                  className="flex items-center space-x-1 px-2 py-0.5 text-xs font-medium bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 rounded transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
+                  title="Sequentially auto-number episodes starting from this episode number"
+                >
+                  <ListOrdered className="w-3.5 h-3.5 text-slate-300" />
+                  <span>Auto-Assign</span>
+                </button>
+              </div>
+
+              <div className="inline-flex items-center -space-x-px rounded-lg shadow-sm">
+                <button
+                  disabled={isQueueBusy}
+                  onClick={() => onMovieFormChange(groupKey, { isOpen: true, title: show, year: year || '' })}
+                  className="h-8 relative flex items-center space-x-1 px-2.5 text-xs font-medium bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 rounded-none first:rounded-l-lg last:rounded-r-lg transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
+                  title="Assign this disc as a Movie (routes feature film to /media/Movies/)"
+                >
+                  <Clapperboard className="w-3.5 h-3.5 text-slate-300" />
+                  <span>Mark as Movie</span>
+                </button>
+
+                <button
+                  disabled={isQueueBusy}
+                  onClick={() => {
+                    const longestTrack = [...discTracks].sort((a, b) => (b.duration_seconds || 0) - (a.duration_seconds || 0))[0] || firstTrack;
+                    onOpenSplitModal(longestTrack, discTracks);
+                  }}
+                  className="h-8 relative flex items-center space-x-1 px-2.5 text-xs font-medium bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 rounded-none first:rounded-l-lg last:rounded-r-lg transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
+                  title={`Split track(s) on '${rawLabel}' by chapter markers into discrete episodes`}
+                >
+                  <FilmCutIcon className="w-3.5 h-3.5 text-slate-300" />
+                  <span>Split</span>
+                </button>
+
+                {canReidentify && (
+                  <>
+                    <button
+                      onClick={() => onTriggerReidentify({ scope: 'disc', useAi: false, groupKey, discLabel: rawLabel, jobId: firstTrack.job_id })}
+                      disabled={isQueueBusy}
+                      className="h-8 relative flex items-center space-x-1 px-2.5 text-xs font-medium bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 rounded-none first:rounded-l-lg last:rounded-r-lg transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
+                      title={`Re-run local TVMaze catalog match for '${rawLabel}' (0 API calls)`}
+                    >
+                      <ListOrdered className={`w-3.5 h-3.5 text-slate-300 ${isDiscCatalogMatching ? 'animate-spin' : ''}`} />
+                      <span>Catalog Match Disc</span>
+                    </button>
+
+                    <button
+                      onClick={() => onTriggerReidentify({ scope: 'disc', useAi: true, groupKey, discLabel: rawLabel, jobId: firstTrack.job_id })}
+                      disabled={isQueueBusy}
+                      className="h-8 relative overflow-hidden flex items-center space-x-1 px-2.5 text-xs font-medium bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 rounded-none first:rounded-l-lg last:rounded-r-lg transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
+                      title={`Run Gemini AI matching on each track of this disc (${discTracks.length} tracks)`}
+                    >
+                      {(isDiscAiMatching || isDiscAiComplete) && (
+                        <div
+                          className={`absolute inset-y-0 left-0 bg-violet-600/70 transition-all duration-300 ease-out ${isDiscAiMatching && (!matchesDiscScope || !reidentifyProgress?.percentage) ? 'animate-pulse' : ''}`}
+                          style={{ width: `${discAiPct}%` }}
+                        />
+                      )}
+                      <span className="relative z-10 flex items-center space-x-1">
+                        <Sparkles className={`w-3.5 h-3.5 text-slate-300 shrink-0 ${isDiscAiMatching ? 'animate-spin' : ''}`} />
+                        <span>
+                          {isDiscAiComplete
+                            ? '✓ AI Matched!'
+                            : isDiscAiMatching
+                            ? (matchesDiscScope && reidentifyProgress?.total
+                                ? `AI Matching (${reidentifyProgress.current || 0}/${reidentifyProgress.total}) • ${Math.round(discAiPct)}%`
+                                : `AI Matching... ${discAiPct > 0 ? `• ${Math.round(discAiPct)}%` : ''}`)
+                            : 'AI Match Disc'}
+                        </span>
+                      </span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Track Cards Grid */}
+      <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-4">
+        {discTracks.map(rawTrack => {
+          const isTrackExporting = Boolean(
+            (exportingTrackIds && exportingTrackIds.has(rawTrack.id)) ||
+            isDiscExporting ||
+            isGlobalExporting
+          );
+          if (!isTrackExporting) {
+            frozenTracksRef.current[rawTrack.id] = rawTrack;
+          }
+          const frozenTrack = frozenTracksRef.current[rawTrack.id];
+          const track = isTrackExporting && frozenTrack ? frozenTrack : rawTrack;
+          const fileSizeBytes = track.file_size_bytes || frozenTrack?.file_size_bytes;
+          const form = editForms[track.id];
+          const formShow = form?.show_title !== undefined ? form.show_title : (track.canonical_show || '');
+          const formSeason = form?.season !== undefined ? form.season : (track.canonical_season || 1);
+          const cacheKey = `${formShow}_${formSeason}`;
+          const seasonCatalog = episodesCatalog[cacheKey] || [];
+
+          return (
+            <StagingTrackCard
+              key={track.id}
+              track={track}
+              fileSizeBytes={fileSizeBytes}
+              isTrackExporting={isTrackExporting}
+              isQueueBusy={isQueueBusy}
+              isReidentifying={isReidentifying}
+              isEditing={editingId === track.id}
+              editForm={form}
+              showReasoning={Boolean(showReasoning[track.id])}
+              seasonCatalog={seasonCatalog}
+              reidentifyingTarget={reidentifyingTarget}
+              reidentifyProgress={reidentifyProgress}
+              canReidentify={canReidentify}
+              canDiscard={canDiscard}
+              onEditChange={onEditChange}
+              onStartEditing={onStartEditing}
+              onCancelEdit={onCancelEdit}
+              onSaveEdit={onSaveEdit}
+              onSelectEpisodeFromDropdown={onSelectEpisodeFromDropdown}
+              onToggleReasoning={onToggleReasoning}
+              onTriggerReidentify={onTriggerReidentify}
+              onDiscard={onDiscard}
+              onRequestApprove={onRequestApprove}
+            />
+          );
+        })}
+      </div>
+    </div>
+  );
+}

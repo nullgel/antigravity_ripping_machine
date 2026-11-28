@@ -1,0 +1,538 @@
+import React, { useState } from 'react';
+import { Sparkles, CheckCheck, ListOrdered } from 'lucide-react';
+import MovieTicketIcon from './icons/MovieTicketIcon';
+import SplitTrackModal from './SplitTrackModal';
+import ApproveConfirmModal from './staging/ApproveConfirmModal';
+import StagingDiscGroup from './staging/StagingDiscGroup';
+import { formatFileSize } from '../utils/formatters';
+import {
+  sanitizeFilename,
+  combineEpisodeTitles,
+  formatDestinationPreview,
+  getDiscMediaFormat,
+  groupAndDeduplicateTracks,
+} from '../utils/stagingHelpers';
+
+export { sanitizeFilename, combineEpisodeTitles, formatDestinationPreview };
+
+export default function StagingQueue({
+  tracks,
+  onApprove,
+  onReidentify,
+  onBulkAssign,
+  onApproveAll,
+  onDiscard,
+  onUpdate,
+  exportProgress,
+  exportingTrackIds,
+  isReidentifying: externalIsReidentifying,
+  reidentifyProgress,
+  settings,
+  onUpdateSettings
+}) {
+  const [editingId, setEditingId] = useState(null);
+  const [editForms, setEditForms] = useState({});
+  const [showReasoning, setShowReasoning] = useState({});
+  const [internalIsReidentifying, setInternalIsReidentifying] = useState(false);
+  const [reidentifyingTarget, setReidentifyingTarget] = useState(null);
+  const isReidentifying = Boolean(
+    (externalIsReidentifying !== undefined ? externalIsReidentifying : internalIsReidentifying) ||
+    internalIsReidentifying ||
+    reidentifyProgress?.is_active
+  );
+  const [discStartEps, setDiscStartEps] = useState({});
+  const [discMovieForms, setDiscMovieForms] = useState({});
+  const [episodesCatalog, setEpisodesCatalog] = useState({});
+  const [isBulkApproving, setIsBulkApproving] = useState(false);
+  const [bulkApproveScope, setBulkApproveScope] = useState(null);
+  const [splittingDisc, setSplittingDisc] = useState(null);
+  const [confirmApproveModal, setConfirmApproveModal] = useState(null);
+  const frozenTracksRef = React.useRef({});
+
+  const triggerReidentify = async ({ scope, useAi, groupKey = null, discLabel = null, jobId = null, trackId = null }) => {
+    if (!onReidentify) return;
+    const mode = useAi ? 'ai' : 'deterministic';
+    setReidentifyingTarget({ scope, mode, groupKey, discLabel, jobId, trackId });
+    setInternalIsReidentifying(true);
+    try {
+      await onReidentify({ discLabel, jobId, trackId, useAi });
+    } finally {
+      setInternalIsReidentifying(false);
+      setReidentifyingTarget(null);
+    }
+  };
+
+  if (!tracks || tracks.length === 0) {
+    return (
+      <section className="bg-surface-900/90 border border-slate-800/90 rounded-2xl p-5 shadow-xl backdrop-blur-sm space-y-4">
+        <div className="flex items-center justify-between pb-3 border-b border-slate-800/60 flex-wrap gap-3">
+          <div className="flex items-center space-x-3">
+            <div className="p-2 bg-surface-800 rounded-xl border border-slate-700/60 text-slate-400 shrink-0 flex items-center justify-center">
+              <MovieTicketIcon className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-white tracking-wide">Review & Staging Queue</h2>
+              <p className="text-xs text-slate-400">Staged tracks ready for Plex library export</p>
+            </div>
+          </div>
+        </div>
+        <div className="py-12 text-center">
+          <MovieTicketIcon className="w-12 h-12 text-slate-600 mx-auto mb-3" />
+          <h3 className="text-slate-300 font-medium text-base">Staging Queue is Empty</h3>
+          <p className="text-xs text-slate-500 max-w-sm mx-auto mt-1">
+            When discs are ripped and transcoded, tracks will appear here grouped by disc with deterministic catalog matches for 1-click review.
+          </p>
+        </div>
+      </section>
+    );
+  }
+
+  const { discs, jobsByLabel } = groupAndDeduplicateTracks(tracks);
+  const allUniqueTracks = Object.values(discs).flatMap(list => list);
+  const totalUniqueTracks = allUniqueTracks.length;
+  const isAnyExporting = Boolean(isBulkApproving || (exportProgress && !exportProgress.is_complete));
+  const isQueueBusy = Boolean(isReidentifying || isAnyExporting);
+  const isGlobalExporting = Boolean(
+    bulkApproveScope?.type === 'all' ||
+    (exportProgress && !exportProgress.disc_label && !exportProgress.job_id && !exportProgress.is_complete)
+  );
+
+  const handleEditChange = (trackId, field, val) => {
+    setEditForms(prev => ({
+      ...prev,
+      [trackId]: { ...prev[trackId], [field]: val }
+    }));
+  };
+
+  const startEditing = async (track) => {
+    setEditingId(track.id);
+    const isMovie = (track.media_type || 'tv').toLowerCase() === 'movie';
+    const isExtra = isMovie
+      ? Boolean(track.canonical_title && track.canonical_title !== track.canonical_show && track.canonical_title.toLowerCase() !== 'movie')
+      : (track.canonical_episode === null || track.canonical_episode === undefined);
+
+    const form = {
+      media_type: track.media_type || 'tv',
+      show_title: track.canonical_show || '',
+      year: track.year || '',
+      season: track.canonical_season || 1,
+      episode: track.canonical_episode !== null && track.canonical_episode !== undefined ? track.canonical_episode : 1,
+      episode_title: track.canonical_title || '',
+      second_episode: track.second_episode || null,
+      second_title: track.second_title || null,
+      is_extra: isExtra
+    };
+    setEditForms(prev => ({
+      ...prev,
+      [track.id]: form
+    }));
+
+    if (form.media_type === 'tv' && form.show_title) {
+      const cacheKey = `${form.show_title}_${form.season}`;
+      if (!episodesCatalog[cacheKey]) {
+        try {
+          const res = await fetch(`/api/shows/episodes?show=${encodeURIComponent(form.show_title)}&season=${form.season}`);
+          if (res.ok) {
+            const eps = await res.json();
+            setEpisodesCatalog(prev => ({ ...prev, [cacheKey]: eps }));
+          }
+        } catch (e) {
+          console.error('Failed to load episodes for dropdown:', e);
+        }
+      }
+    }
+  };
+
+  const handleSaveEdit = async (trackId) => {
+    const form = editForms[trackId];
+    if (!form) {
+      setEditingId(null);
+      return;
+    }
+
+    const isMovie = form.media_type === 'movie';
+    const payload = {
+      media_type: form.media_type,
+      show_title: form.show_title,
+      year: form.year ? parseInt(form.year) : null,
+      season: isMovie ? 1 : (parseInt(form.season) || 1),
+      episode: isMovie ? null : (parseInt(form.episode) || 1),
+      episode_title: isMovie
+        ? (form.is_extra ? (form.episode_title || 'Special Feature') : form.show_title)
+        : form.episode_title,
+      second_episode: isMovie ? null : form.second_episode,
+      second_title: isMovie ? null : form.second_title
+    };
+
+    if (onUpdate) {
+      await onUpdate(trackId, payload);
+    } else {
+      try {
+        await fetch('/api/staging/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ track_id: trackId, ...payload })
+        });
+      } catch (e) {
+        console.error('Failed to update track:', e);
+      }
+    }
+    setEditingId(null);
+  };
+
+  const handleSelectEpisodeFromDropdown = (trackId, episodeNum, catalog) => {
+    const selectedEp = catalog.find(e => e.episode === parseInt(episodeNum));
+    if (selectedEp) {
+      setEditForms(prev => ({
+        ...prev,
+        [trackId]: {
+          ...prev[trackId],
+          episode: selectedEp.episode,
+          episode_title: selectedEp.title
+        }
+      }));
+    }
+  };
+
+  const handleBulkAssignDisc = (groupKey) => {
+    const discTracks = discs[groupKey] || [];
+    if (discTracks.length === 0) return;
+    const firstTrack = discTracks[0];
+    const discLabel = firstTrack.disc_label || 'Disc';
+
+    let defaultStart = 1;
+    const match = discLabel.match(/D(\d+)/i);
+    if (match) {
+      const discNum = parseInt(match[1]);
+      defaultStart = (discNum - 1) * 4 + 1;
+    }
+
+    const startEp = discStartEps[groupKey] !== undefined ? discStartEps[groupKey] : (firstTrack.canonical_episode || defaultStart);
+    if (onBulkAssign) {
+      onBulkAssign({
+        disc_label: discLabel,
+        job_id: firstTrack.job_id,
+        track_ids: discTracks.map(t => t.id),
+        media_type: 'tv',
+        start_episode: parseInt(startEp) || 1,
+        show_title: firstTrack.canonical_show,
+        season: firstTrack.canonical_season || 1
+      });
+    }
+  };
+
+  const handleApproveDisc = async (groupKey) => {
+    const discTracks = discs[groupKey] || [];
+    if (onApproveAll && discTracks.length > 0) {
+      const firstTrack = discTracks[0];
+      setIsBulkApproving(true);
+      setBulkApproveScope({
+        type: 'disc',
+        groupKey,
+        jobId: firstTrack?.job_id,
+        discLabel: firstTrack?.disc_label
+      });
+      try {
+        await onApproveAll({
+          disc_label: firstTrack?.disc_label,
+          job_id: firstTrack?.job_id,
+          track_ids: discTracks.map(t => t.id)
+        });
+      } finally {
+        setIsBulkApproving(false);
+        setBulkApproveScope(null);
+      }
+    }
+  };
+
+  const handleApproveAllTracks = async () => {
+    if (onApproveAll) {
+      setIsBulkApproving(true);
+      setBulkApproveScope({ type: 'all' });
+      try {
+        const allUniqueTrackIds = allUniqueTracks.map(t => t.id);
+        await onApproveAll(allUniqueTrackIds.length > 0 ? { track_ids: allUniqueTrackIds } : null);
+      } finally {
+        setIsBulkApproving(false);
+        setBulkApproveScope(null);
+      }
+    }
+  };
+
+  const handleConfirmApprove = () => {
+    const pending = confirmApproveModal;
+    setConfirmApproveModal(null);
+    if (!pending) return;
+    if (pending.type === 'all') {
+      handleApproveAllTracks();
+    } else if (pending.type === 'disc') {
+      handleApproveDisc(pending.groupKey);
+    } else if (pending.type === 'track') {
+      onApprove(pending.track.id, pending.payload);
+    }
+  };
+
+  return (
+    <section className="bg-surface-900/90 border border-slate-800/90 rounded-2xl p-5 shadow-xl backdrop-blur-sm space-y-4">
+      {/* Global Queue Header */}
+      <div className="flex items-center justify-between pb-3 border-b border-slate-800/60 flex-wrap gap-3">
+        <div className="flex items-center space-x-3">
+          <div className="p-2 bg-gradient-to-br from-brown-500/20 to-brown-700/20 rounded-xl border border-brown-500/30 text-brown-400 shadow-lg shadow-brown-500/10 shrink-0 flex items-center justify-center">
+            <MovieTicketIcon className="w-5 h-5 text-brown-400" />
+          </div>
+          <div>
+            <div className="flex items-center space-x-2">
+              <h2 className="text-base font-bold text-white tracking-wide">Review & Staging Queue</h2>
+              <span className="pill-neutral">
+                {totalUniqueTracks} {totalUniqueTracks === 1 ? 'track' : 'tracks'}{(() => {
+                  const totalBytes = tracks.reduce((acc, t) => acc + (t.file_size_bytes || 0), 0);
+                  const formatted = formatFileSize(totalBytes);
+                  return formatted ? ` • ${formatted}` : '';
+                })()}
+              </span>
+            </div>
+            <p className="text-xs text-slate-400">
+              {Object.keys(discs).length} {Object.keys(discs).length === 1 ? 'disc' : 'discs'} ready for Plex library export
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center space-x-2.5">
+          <div className="inline-flex items-center -space-x-px rounded-lg shadow-sm">
+            {onReidentify && (() => {
+              const isGlobalScope = reidentifyingTarget
+                ? reidentifyingTarget.scope === 'all'
+                : (!reidentifyProgress?.scope || reidentifyProgress.scope === 'all') &&
+                  !reidentifyProgress?.job_id &&
+                  !reidentifyProgress?.disc_label &&
+                  !reidentifyProgress?.track_id;
+
+              const isCatalogMatching = Boolean(
+                isGlobalScope && (
+                  reidentifyingTarget
+                    ? reidentifyingTarget.mode === 'deterministic'
+                    : ((isReidentifying || internalIsReidentifying || (reidentifyProgress && reidentifyProgress.is_active)) && reidentifyProgress?.mode === 'deterministic')
+                )
+              );
+              const isCatalogComplete = Boolean(isGlobalScope && reidentifyProgress && reidentifyProgress.is_complete && reidentifyProgress.mode === 'deterministic');
+              const catalogPct = isCatalogComplete ? 100 : Math.min(Math.max(reidentifyProgress?.percentage ?? (isCatalogMatching ? 15 : 0), 0), 100);
+
+              const isAiMatching = Boolean(
+                isGlobalScope && (
+                  reidentifyingTarget
+                    ? reidentifyingTarget.mode === 'ai'
+                    : ((isReidentifying || internalIsReidentifying || (reidentifyProgress && reidentifyProgress.is_active)) && (!reidentifyProgress || reidentifyProgress.mode === 'ai'))
+                )
+              );
+              const isAiComplete = Boolean(isGlobalScope && reidentifyProgress && reidentifyProgress.is_complete && reidentifyProgress.mode === 'ai');
+              const pct = isAiComplete ? 100 : Math.min(Math.max(reidentifyProgress?.percentage ?? (isAiMatching ? 10 : 0), 0), 100);
+
+              return (
+                <>
+                  <button
+                    onClick={() => triggerReidentify({ scope: 'all', useAi: false })}
+                    disabled={isCatalogMatching || isQueueBusy}
+                    className="h-8 relative overflow-hidden flex items-center justify-center space-x-1.5 px-3 text-xs font-medium first:rounded-l-lg last:rounded-r-lg rounded-none bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 transition shadow-sm min-w-[130px] disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
+                    title="Re-run deterministic TVMaze catalog matching across all staged discs (0 API calls, free local catalog)"
+                  >
+                    {(isCatalogMatching || isCatalogComplete) && (
+                      <div
+                        className="absolute inset-y-0 left-0 bg-orange-600/50 transition-all duration-300 ease-out"
+                        style={{ width: `${catalogPct}%` }}
+                      />
+                    )}
+                    <span className="relative z-10 flex items-center space-x-1.5 font-medium">
+                      <ListOrdered className={`w-3.5 h-3.5 text-slate-300 shrink-0 ${isCatalogMatching ? 'animate-spin' : ''}`} />
+                      <span>
+                        {isCatalogComplete ? (
+                          '✓ Catalog Matched!'
+                        ) : isCatalogMatching ? (
+                          reidentifyProgress?.total
+                            ? `Matching (${reidentifyProgress.current || 0}/${reidentifyProgress.total}) • ${Math.round(catalogPct)}%`
+                            : 'Matching...'
+                        ) : (
+                          'Catalog Match All'
+                        )}
+                      </span>
+                    </span>
+                  </button>
+
+                  <button
+                    onClick={async () => {
+                      const numDiscs = Object.keys(discs).length;
+                      const confirmed = window.confirm(
+                        `Run Gemini AI matching across all staged discs (${numDiscs} ${numDiscs === 1 ? 'disc' : 'discs'}, ${totalUniqueTracks} tracks)?\n\nThis will query Gemini AI per track to inspect subtitles and multiple title-card/scene frames across all discs.`
+                      );
+                      if (confirmed) {
+                        await triggerReidentify({ scope: 'all', useAi: true });
+                      }
+                    }}
+                    disabled={isAiMatching || isQueueBusy}
+                    className="h-8 relative overflow-hidden flex items-center justify-center space-x-1.5 px-3 text-xs font-medium first:rounded-l-lg last:rounded-r-lg rounded-none bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 transition shadow-sm min-w-[120px] disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
+                    title="Query Gemini AI per track across all staged discs"
+                  >
+                    {(isAiMatching || isAiComplete) && (
+                      <div
+                        className={`absolute inset-y-0 left-0 bg-violet-600/70 transition-all duration-300 ease-out ${isAiMatching && (!reidentifyProgress || !reidentifyProgress.percentage) ? 'animate-pulse' : ''}`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    )}
+                    <span className="relative z-10 flex items-center space-x-1.5 font-medium">
+                      <Sparkles className={`w-3.5 h-3.5 text-slate-300 shrink-0 ${isAiMatching ? 'animate-spin' : ''}`} />
+                      <span>
+                        {isAiComplete ? (
+                          '✓ AI Matched!'
+                        ) : isAiMatching ? (
+                          reidentifyProgress?.total
+                            ? `AI Matching (${reidentifyProgress.current || 0}/${reidentifyProgress.total}) • ${Math.round(pct)}%`
+                            : `AI Matching... ${pct > 0 ? `• ${Math.round(pct)}%` : ''}`
+                        ) : (
+                          'AI Match All'
+                        )}
+                      </span>
+                    </span>
+                  </button>
+                </>
+              );
+            })()}
+          </div>
+
+          {onApproveAll && (() => {
+            const has4kTracks = tracks.some(t => getDiscMediaFormat(t) === '4K');
+            const hasBdTracks = tracks.some(t => getDiscMediaFormat(t) === 'BD');
+            const hasDvdTracks = tracks.some(t => getDiscMediaFormat(t) === 'DVD');
+
+            let approveAllColor = 'bg-gradient-to-r from-sky-400 via-blue-600 to-purple-600 hover:from-sky-300 hover:via-blue-500 hover:to-purple-500 text-white shadow-lg shadow-blue-600/25 border border-white/40';
+            let approveAllProgressFill = 'bg-gradient-to-r from-sky-300 via-blue-400 to-purple-400';
+
+            if (has4kTracks && hasBdTracks && hasDvdTracks) {
+              approveAllColor = 'bg-gradient-to-r from-sky-400 via-blue-600 to-purple-600 hover:from-sky-300 hover:via-blue-500 hover:to-purple-500 text-white shadow-lg shadow-blue-600/25 border border-white/40';
+              approveAllProgressFill = 'bg-gradient-to-r from-sky-300 via-blue-400 to-purple-400';
+            } else if (has4kTracks && hasBdTracks && !hasDvdTracks) {
+              approveAllColor = 'bg-gradient-to-r from-sky-400 to-blue-600 hover:from-sky-300 hover:to-blue-500 text-white shadow-lg shadow-sky-600/25 border border-white/40';
+              approveAllProgressFill = 'bg-gradient-to-r from-sky-300 to-blue-400';
+            } else if (has4kTracks && !hasBdTracks && hasDvdTracks) {
+              approveAllColor = 'bg-gradient-to-r from-sky-400 to-purple-600 hover:from-sky-300 hover:to-purple-500 text-white shadow-lg shadow-indigo-600/25 border border-white/40';
+              approveAllProgressFill = 'bg-gradient-to-r from-sky-300 to-purple-400';
+            } else if (!has4kTracks && hasBdTracks && hasDvdTracks) {
+              approveAllColor = 'bg-gradient-to-r from-blue-600 to-purple-600 hover:from-blue-500 hover:to-purple-500 text-white shadow-lg shadow-indigo-600/25 border border-white/40';
+              approveAllProgressFill = 'bg-gradient-to-r from-blue-400 to-purple-400';
+            } else if (has4kTracks && !hasBdTracks && !hasDvdTracks) {
+              approveAllColor = 'bg-sky-500 hover:bg-sky-400 text-white shadow-lg shadow-sky-500/25 border border-white/40';
+              approveAllProgressFill = 'bg-sky-300';
+            } else if (!has4kTracks && hasBdTracks && !hasDvdTracks) {
+              approveAllColor = 'bg-blue-600 hover:bg-blue-500 text-white shadow-lg shadow-blue-600/25 border border-white/40';
+              approveAllProgressFill = 'bg-blue-400';
+            } else if (!has4kTracks && !hasBdTracks && hasDvdTracks) {
+              approveAllColor = 'bg-purple-600 hover:bg-purple-500 text-white shadow-lg shadow-purple-600/25 border border-white/40';
+              approveAllProgressFill = 'bg-purple-400';
+            }
+
+            return (
+              <button
+                onClick={() => setConfirmApproveModal({
+                  type: 'all',
+                  tracks: allUniqueTracks,
+                  discCount: Object.keys(discs).length
+                })}
+                disabled={isGlobalExporting || isQueueBusy}
+                className={`relative overflow-hidden bg-origin-border flex items-center justify-center space-x-1.5 px-4 py-1.5 text-xs font-semibold rounded-lg ${approveAllColor} transition-all duration-200 min-w-[150px] disabled:opacity-50 disabled:cursor-not-allowed`}
+                title="Export all staged tracks to Plex in one click"
+              >
+                {(isGlobalExporting || (exportProgress && !exportProgress.disc_label && !exportProgress.job_id)) && (
+                  <div
+                    className={`absolute inset-y-0 left-0 ${approveAllProgressFill} transition-all duration-300 ease-out`}
+                    style={{ width: `${exportProgress?.percentage ?? (isGlobalExporting ? 10 : 0)}%` }}
+                  />
+                )}
+                <span className="relative z-10 flex items-center space-x-1.5 font-medium">
+                  <CheckCheck className={`w-4 h-4 shrink-0 ${isGlobalExporting ? 'animate-pulse' : ''}`} />
+                  <span>
+                    {exportProgress && exportProgress.is_complete && !exportProgress.disc_label && !exportProgress.job_id ? (
+                      '✓ Export Complete!'
+                    ) : isGlobalExporting ? (
+                      exportProgress?.total
+                        ? `Exporting (${exportProgress.current || 0}/${exportProgress.total}) • ${Math.round(exportProgress.percentage || 0)}%`
+                        : 'Exporting...'
+                    ) : (
+                      `Approve All (${totalUniqueTracks})`
+                    )}
+                  </span>
+                </span>
+              </button>
+            );
+          })()}
+        </div>
+      </div>
+
+      {/* Discs Groups Enclosed Inside the Queue Container */}
+      <div className="space-y-4 pt-1">
+        {Object.entries(discs).map(([groupKey, discTracks]) => {
+          const rawLabel = discTracks[0]?.disc_label || 'Unlabeled Disc';
+          const isMultiJob = (jobsByLabel[rawLabel]?.size || 0) > 1;
+          return (
+            <StagingDiscGroup
+              key={groupKey}
+              groupKey={groupKey}
+              discTracks={discTracks}
+              isMultiJob={isMultiJob}
+              startEpVal={discStartEps[groupKey]}
+              onStartEpChange={(k, val) => setDiscStartEps(prev => ({ ...prev, [k]: val }))}
+              movieFormState={discMovieForms[groupKey]}
+              onMovieFormChange={(k, val) => setDiscMovieForms(prev => ({ ...prev, [k]: val }))}
+              reidentifyingTarget={reidentifyingTarget}
+              reidentifyProgress={reidentifyProgress}
+              isReidentifying={isReidentifying}
+              exportProgress={exportProgress}
+              bulkApproveScope={bulkApproveScope}
+              isQueueBusy={isQueueBusy}
+              isGlobalExporting={isGlobalExporting}
+              exportingTrackIds={exportingTrackIds}
+              frozenTracksRef={frozenTracksRef}
+              editingId={editingId}
+              editForms={editForms}
+              showReasoning={showReasoning}
+              episodesCatalog={episodesCatalog}
+              canApproveAll={Boolean(onApproveAll)}
+              canReidentify={Boolean(onReidentify)}
+              canBulkAssign={Boolean(onBulkAssign)}
+              canDiscard={Boolean(onDiscard)}
+              onEditChange={handleEditChange}
+              onStartEditing={startEditing}
+              onCancelEdit={() => setEditingId(null)}
+              onSaveEdit={handleSaveEdit}
+              onSelectEpisodeFromDropdown={handleSelectEpisodeFromDropdown}
+              onToggleReasoning={(tid) => setShowReasoning(prev => ({ ...prev, [tid]: !prev[tid] }))}
+              onTriggerReidentify={triggerReidentify}
+              onBulkAssign={onBulkAssign}
+              onBulkAssignDisc={handleBulkAssignDisc}
+              onOpenSplitModal={(track, dTracks) => setSplittingDisc({ track, discTracks: dTracks })}
+              onRequestApprove={setConfirmApproveModal}
+              onDiscard={onDiscard}
+            />
+          );
+        })}
+      </div>
+
+      {splittingDisc && (
+        <SplitTrackModal
+          track={splittingDisc.track}
+          discTracks={splittingDisc.discTracks}
+          onClose={() => setSplittingDisc(null)}
+          onSplitSuccess={() => {
+            setSplittingDisc(null);
+            if (onUpdate) {
+              onUpdate();
+            }
+          }}
+        />
+      )}
+
+      <ApproveConfirmModal
+        modal={confirmApproveModal}
+        onClose={() => setConfirmApproveModal(null)}
+        onConfirm={handleConfirmApprove}
+      />
+    </section>
+  );
+}

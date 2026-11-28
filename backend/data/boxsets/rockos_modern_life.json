@@ -1,0 +1,402 @@
+{
+  "series_name": "Rockos Modern Life",
+  "aliases": [
+    "ROCKOSMODERNLIFE",
+    "Rockos Modern Life",
+    "Rocko's Modern Life",
+    "ROCKO"
+  ],
+  "label_patterns": [
+    "^(?:ROCKOSMODERNLIFE|ROCKO)[_]*(?:SEASON|S)?[\\s_]*(\\d+)[\\s_]*(?:DISC|D)[\\s_]*(\\d+)$"
+  ],
+  "seasons": {
+    "1": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "No Pain, No Gain",
+          "second_episode": 2,
+          "second_title": "Who Gives a Buck?"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Leap Frogs",
+          "second_episode": 4,
+          "second_title": "Bedfellows"
+        },
+        {
+          "index": 4,
+          "episode": 5,
+          "title": "Jet Scream",
+          "second_episode": 6,
+          "second_title": "Dirty Dog"
+        },
+        {
+          "index": 6,
+          "episode": 7,
+          "title": "Keeping Up with the Bigheads",
+          "second_episode": 8,
+          "second_title": "Skid Marks"
+        },
+        {
+          "index": 8,
+          "episode": 9,
+          "title": "Power Trip",
+          "second_episode": 10,
+          "second_title": "To Heck and Back"
+        },
+        {
+          "index": 10,
+          "episode": 11,
+          "title": "The Good, the Bad, and the Wallaby",
+          "second_episode": 12,
+          "second_title": "Trash-O-Madness"
+        },
+        {
+          "index": 12,
+          "episode": 13,
+          "title": "Spitballs",
+          "second_episode": 14,
+          "second_title": "Popcorn Pandemonium"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 15,
+          "title": "A Sucker for the Suck-O-Matic",
+          "second_episode": 16,
+          "second_title": "Canned"
+        },
+        {
+          "index": 2,
+          "episode": 17,
+          "title": "Carnival Knowledge",
+          "second_episode": 18,
+          "second_title": "Sand in Your Navel"
+        },
+        {
+          "index": 4,
+          "episode": 19,
+          "title": "Cabin Fever",
+          "second_episode": 20,
+          "second_title": "Rinse and Spit"
+        },
+        {
+          "index": 6,
+          "episode": 21,
+          "title": "Rocko's Happy Sack",
+          "second_episode": 22,
+          "second_title": "Flu-In-U-Enza"
+        },
+        {
+          "index": 8,
+          "episode": 23,
+          "title": "Who's for Dinner?",
+          "second_episode": 24,
+          "second_title": "Love Spanked"
+        },
+        {
+          "index": 10,
+          "episode": 25,
+          "title": "Clean Lovin'",
+          "second_episode": 26,
+          "second_title": "Unbalanced Load"
+        }
+      ]
+    },
+    "2": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "I Have No Son!",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 2,
+          "episode": 2,
+          "title": "Pipe Dreams",
+          "second_episode": 3,
+          "second_title": "Tickled Pinky"
+        },
+        {
+          "index": 4,
+          "episode": 4,
+          "title": "The Lounge Singer",
+          "second_episode": 5,
+          "second_title": "She's the Toad"
+        },
+        {
+          "index": 6,
+          "episode": 11,
+          "title": "Hut Sut Raw",
+          "second_episode": 12,
+          "second_title": "Kiss Me, I'm Foreign"
+        },
+        {
+          "index": 8,
+          "episode": 8,
+          "title": "Boob Tubed",
+          "second_episode": 9,
+          "second_title": "Commuted Sentence"
+        },
+        {
+          "index": 10,
+          "episode": 6,
+          "title": "Down the Hatch",
+          "second_episode": 7,
+          "second_title": "Road Rash"
+        },
+        {
+          "index": 12,
+          "episode": 10,
+          "title": "Rocko's Modern Christmas",
+          "second_episode": null,
+          "second_title": null
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "Cruisin'",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 2,
+          "episode": 14,
+          "title": "Born to Spawn",
+          "second_episode": 15,
+          "second_title": "Uniform Behavior"
+        },
+        {
+          "index": 4,
+          "episode": 16,
+          "title": "Hair Licked",
+          "second_episode": 17,
+          "second_title": "Gutter Balls"
+        },
+        {
+          "index": 6,
+          "episode": 20,
+          "title": "Snowballs",
+          "second_episode": 21,
+          "second_title": "Frog's Best Friend"
+        },
+        {
+          "index": 8,
+          "episode": 18,
+          "title": "Junk Junkies",
+          "second_episode": 19,
+          "second_title": "Day of the Flecko"
+        },
+        {
+          "index": 10,
+          "episode": 22,
+          "title": "Short Story",
+          "second_episode": 23,
+          "second_title": "Eyes Capades"
+        }
+      ]
+    },
+    "3": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Bye, Bye Birdie",
+          "second_episode": 2,
+          "second_title": "Belch of Destiny"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "The Emperor's New Joe",
+          "second_episode": 4,
+          "second_title": "Schnit-Heads"
+        },
+        {
+          "index": 4,
+          "episode": 5,
+          "title": "Sugar-Frosted Frights",
+          "second_episode": 6,
+          "second_title": "Ed is Dead: A Thriller!"
+        },
+        {
+          "index": 6,
+          "episode": 7,
+          "title": "Fish-N-Chumps",
+          "second_episode": 8,
+          "second_title": "Camera Shy"
+        },
+        {
+          "index": 8,
+          "episode": 9,
+          "title": "Nothing to Sneeze At",
+          "second_episode": 10,
+          "second_title": "Old Fogey Froggy"
+        },
+        {
+          "index": 10,
+          "episode": 11,
+          "title": "Maniac Mechanic",
+          "second_episode": 12,
+          "second_title": "Rocko's Happy Vermin"
+        },
+        {
+          "index": 12,
+          "episode": 13,
+          "title": "I See London, I See France",
+          "second_episode": 14,
+          "second_title": "The Fatlands"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 15,
+          "title": "Fortune Cookie",
+          "second_episode": 16,
+          "second_title": "Dear John"
+        },
+        {
+          "index": 3,
+          "episode": 17,
+          "title": "Speaking Terms",
+          "second_episode": 18,
+          "second_title": "Tooth and Nail"
+        },
+        {
+          "index": 5,
+          "episode": 20,
+          "title": "The Big Question",
+          "second_episode": 21,
+          "second_title": "The Big Answer"
+        },
+        {
+          "index": 7,
+          "episode": 19,
+          "title": "Wacky Delly",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 9,
+          "episode": 22,
+          "title": "An Elk for Heffer",
+          "second_episode": 23,
+          "second_title": "Scrubbin' Down Under"
+        },
+        {
+          "index": 11,
+          "episode": 24,
+          "title": "Zanzibar!",
+          "second_episode": 25,
+          "second_title": "Fatal Contraption"
+        }
+      ]
+    },
+    "4": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "With Friends Like These",
+          "second_episode": 2,
+          "second_title": "Sailing the Seven Zzzz's"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Pranksters",
+          "second_episode": 4,
+          "second_title": "From Here to Maternity"
+        },
+        {
+          "index": 4,
+          "episode": 5,
+          "title": "Ed Good, Rocko Bad",
+          "second_episode": 6,
+          "second_title": "Teed Off"
+        },
+        {
+          "index": 6,
+          "episode": 7,
+          "title": "Wimp on the Barbie",
+          "second_episode": 8,
+          "second_title": "Yarnbenders"
+        },
+        {
+          "index": 8,
+          "episode": 9,
+          "title": "Mama's Boy",
+          "second_episode": 10,
+          "second_title": "Feisty Geist"
+        },
+        {
+          "index": 10,
+          "episode": 11,
+          "title": "S.W.A.K.",
+          "second_episode": 12,
+          "second_title": "Magic Meatball"
+        },
+        {
+          "index": 12,
+          "episode": 13,
+          "title": "Closet Clown",
+          "second_episode": 14,
+          "second_title": "Seat to Stardom"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 15,
+          "title": "The High-Five of Doom",
+          "second_episode": 16,
+          "second_title": "Fly Burgers"
+        },
+        {
+          "index": 2,
+          "episode": 17,
+          "title": "Heff in a Handbasket",
+          "second_episode": 18,
+          "second_title": "Wallaby on Wheels"
+        },
+        {
+          "index": 4,
+          "episode": 19,
+          "title": "Dumbells",
+          "second_episode": 20,
+          "second_title": "Rug Birds"
+        },
+        {
+          "index": 6,
+          "episode": 21,
+          "title": "Hypno-Puppy Luv",
+          "second_episode": 22,
+          "second_title": "Driving Mrs. Wolfe"
+        },
+        {
+          "index": 8,
+          "episode": 23,
+          "title": "Put Out to Pasture",
+          "second_episode": 24,
+          "second_title": "Future Schlock"
+        },
+        {
+          "index": 10,
+          "episode": 25,
+          "title": "Turkey Time",
+          "second_episode": 26,
+          "second_title": "Floundering Fathers"
+        }
+      ]
+    }
+  }
+}

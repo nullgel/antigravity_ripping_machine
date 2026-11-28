@@ -1,0 +1,1057 @@
+import asyncio
+import glob
+import json
+import logging
+import os
+import re
+import shlex
+import shutil
+import time
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Callable, Optional, Any
+
+from backend.core.quality_profiles import is_series_animated
+from backend.core.salvage_ripper import HandBrakeSalvageRipper
+
+logger = logging.getLogger("agrm.transcoder")
+
+
+def detect_numa_nodes() -> list[dict]:
+    """
+    Detects physical NUMA nodes and their CPU thread allocations from /sys/devices/system/node.
+    Returns list of dicts: [{'node_id': 0, 'cpulist': '0,2,4,6,...'}, ...]
+    """
+    nodes = []
+    for node_dir in sorted(glob.glob("/sys/devices/system/node/node[0-9]*")):
+        try:
+            m = re.search(r"node(\d+)", os.path.basename(node_dir))
+            if not m:
+                continue
+            node_id = int(m.group(1))
+            cpulist_path = os.path.join(node_dir, "cpulist")
+            if os.path.exists(cpulist_path):
+                with open(cpulist_path, "r") as f:
+                    cpulist = f.read().strip()
+                if cpulist:
+                    nodes.append({
+                        "node_id": node_id,
+                        "cpulist": cpulist,
+                    })
+        except Exception:
+            pass
+    return nodes
+
+
+async def _stream_lines(stream):
+    """
+    Yields lines from an async byte stream delimited by either \r or \n.
+    HandBrakeCLI outputs real-time progress updates using \r without \n.
+    Supports both real streams and mock readline() in unit tests.
+    """
+    buf = bytearray()
+    while True:
+        try:
+            chunk = await stream.read(512)
+        except Exception:
+            chunk = None
+        if not chunk or not isinstance(chunk, (bytes, bytearray)):
+            if hasattr(stream, "readline"):
+                line = await stream.readline()
+                if not line or not isinstance(line, (bytes, bytearray, str)):
+                    break
+                if isinstance(line, (bytes, bytearray)):
+                    line = line.decode("utf-8", errors="ignore")
+                for part in line.replace("\r", "\n").split("\n"):
+                    part = part.strip()
+                    if part:
+                        yield part
+                continue
+            break
+        buf.extend(chunk)
+        while True:
+            idx_cr = buf.find(b"\r")
+            idx_lf = buf.find(b"\n")
+            if idx_cr == -1 and idx_lf == -1:
+                break
+            if idx_cr != -1 and (idx_lf == -1 or idx_cr < idx_lf):
+                line = buf[:idx_cr]
+                buf = buf[idx_cr + 1:]
+            else:
+                line = buf[:idx_lf]
+                buf = buf[idx_lf + 1:]
+            decoded = line.decode("utf-8", errors="ignore").strip()
+            if decoded:
+                yield decoded
+
+
+class HandBrakeTranscoder:
+    def __init__(
+        self,
+        handbrake_bin: str = "HandBrakeCLI",
+        encoder_type: str = "nvenc",
+        max_concurrent_transcodes: int = 3,
+        quality: int = 20,
+        audio_passthrough: bool = True,
+        max_cpu_transcodes: Optional[int] = None,
+        max_gpu_transcodes: Optional[int] = None,
+        remote_nodes: Optional[list[dict]] = None,
+        ssh_key_path: str = "/config/ssh/id_ed25519",
+        remote_failure_cooldown_sec: float = 120.0,
+    ):
+        self.handbrake_bin = handbrake_bin
+        self.encoder_type = encoder_type.lower()
+        self.quality = quality
+        self.max_concurrent_transcodes = max_concurrent_transcodes
+        self.max_cpu_transcodes = max_cpu_transcodes if max_cpu_transcodes is not None else max_concurrent_transcodes
+        self.max_gpu_transcodes = max_gpu_transcodes if max_gpu_transcodes is not None else max_concurrent_transcodes
+        self.audio_passthrough = audio_passthrough
+        self._active_processes: dict[str, asyncio.subprocess.Process] = {}
+        self._active_node_jobs: dict[str, int] = {}
+        self._cancelled_keys: set[str] = set()
+        self.remote_failure_cooldown_sec = max(0.0, float(remote_failure_cooldown_sec))
+        self._remote_node_cooldown_until: dict[str, float] = {}
+        self._cpu_slot_released: asyncio.Event = asyncio.Event()
+
+        self.remote_nodes = list(remote_nodes or [])
+        self.ssh_key_path = ssh_key_path
+        self.ssh_known_hosts_path = (
+            str(Path(ssh_key_path).parent / "known_hosts") if ssh_key_path else "/config/ssh/known_hosts"
+        )
+        self._remote_slot_templates: list[dict] = self._build_remote_slot_templates(self.remote_nodes)
+
+        # NUMA topology detection & CPU socket pinning
+        self._numa_nodes = detect_numa_nodes()
+        self._has_numa = len(self._numa_nodes) >= 2 and shutil.which("taskset") is not None
+        if self._has_numa:
+            logger.info(
+                "NUMA hardware detected (%d sockets): %s. Enabling per-socket CPU affinity & memory pool isolation.",
+                len(self._numa_nodes),
+                ", ".join(f"Socket {n['node_id']} (CPUs {n['cpulist']})" for n in self._numa_nodes)
+            )
+        else:
+            logger.info("NUMA topology: single node or taskset not available; NUMA pinning disabled.")
+
+        if self._remote_slot_templates:
+            logger.info(
+                "Registered %d remote CPU transcode slot(s): %s",
+                len(self._remote_slot_templates),
+                ", ".join(t["name"] for t in self._remote_slot_templates),
+            )
+
+        self._cpu_slots: list[dict] = []
+        self._cpu_slot_queue: asyncio.Queue = asyncio.Queue()
+        self._slot_generation: int = 0
+        self._slot_gen_by_obj: dict[int, int] = {}
+        self._in_flight_cpu_slots: dict[int, dict] = {}
+        self._queued_current_slot_ids: set[int] = set()
+        self._init_cpu_slots(self.max_cpu_transcodes)
+
+        self._cpu_semaphore = asyncio.Semaphore(self.max_cpu_transcodes)
+        self._gpu_semaphore = asyncio.Semaphore(self.max_gpu_transcodes)
+        self._semaphore = self._gpu_semaphore
+        self.salvage_ripper = HandBrakeSalvageRipper(self)
+
+    def _create_slot(self, slot_id: int) -> dict:
+        num_local = len(self._numa_nodes) if self._has_numa else 1
+        if self._remote_slot_templates and slot_id >= num_local:
+            remote_idx = slot_id - num_local
+            if remote_idx < len(self._remote_slot_templates):
+                tmpl = self._remote_slot_templates[remote_idx]
+                return {
+                    "slot_id": slot_id,
+                    "node_id": None,
+                    "cpulist": None,
+                    "pool_spec": None,
+                    **tmpl,
+                }
+
+        num_nodes = len(self._numa_nodes) if self._has_numa else 0
+        if self._has_numa and num_nodes > 0:
+            node = self._numa_nodes[slot_id % num_nodes]
+            # e.g. for 2 nodes: node 0 is "+,-", node 1 is "-,+"
+            pool_spec = ",".join("+" if n["node_id"] == node["node_id"] else "-" for n in self._numa_nodes)
+            return {
+                "slot_id": slot_id,
+                "node_id": node["node_id"],
+                "cpulist": node["cpulist"],
+                "pool_spec": pool_spec,
+                "remote": False,
+            }
+        return {
+            "slot_id": slot_id,
+            "node_id": None,
+            "cpulist": None,
+            "pool_spec": None,
+            "remote": False,
+        }
+
+    def _init_cpu_slots(self, limit: int) -> None:
+        self._slot_generation += 1
+        self._cpu_slots = [self._create_slot(i) for i in range(limit)]
+        for slot in self._cpu_slots:
+            self._slot_gen_by_obj[id(slot)] = self._slot_generation
+
+        while not self._cpu_slot_queue.empty():
+            try:
+                drained = self._cpu_slot_queue.get_nowait()
+                if id(drained) not in self._in_flight_cpu_slots:
+                    self._slot_gen_by_obj.pop(id(drained), None)
+            except asyncio.QueueEmpty:
+                break
+        self._queued_current_slot_ids.clear()
+
+        in_flight_count = len(self._in_flight_cpu_slots)
+        busy_slot_ids = {s.get("slot_id") for s in self._in_flight_cpu_slots.values()}
+        available_budget = max(0, limit - in_flight_count)
+
+        ordered_candidates = [
+            s for s in self._cpu_slots if s.get("slot_id") not in busy_slot_ids
+        ] + [
+            s for s in self._cpu_slots if s.get("slot_id") in busy_slot_ids
+        ]
+        for slot in ordered_candidates:
+            if len(self._queued_current_slot_ids) >= available_budget:
+                break
+            sid = slot["slot_id"]
+            if sid not in self._queued_current_slot_ids:
+                self._queued_current_slot_ids.add(sid)
+                self._cpu_slot_queue.put_nowait(slot)
+
+    @staticmethod
+    def _build_remote_slot_templates(remote_nodes: list[dict]) -> list[dict]:
+        """Builds normalized slot template dicts from enabled remote node configs."""
+        templates: list[dict] = []
+        for node in remote_nodes:
+            if not isinstance(node, dict) or not node.get("enabled", True):
+                continue
+            slot_count = max(1, int(node.get("slots", 1) or 1))
+            for _ in range(slot_count):
+                templates.append({
+                    "remote": True,
+                    "host": node["host"],
+                    "user": node.get("user") or os.getenv("AGRM_REMOTE_USER", "root"),
+                    "name": node.get("name") or node["host"],
+                    "work_dir": node.get("work_dir") or "/tmp/agrm-worker",
+                    "container": node.get("container", "agrm-handbrake-worker"),
+                    "encopts": node.get("encopts"),
+                })
+        return templates
+
+    def set_remote_nodes(self, remote_nodes: Optional[list[dict]]) -> None:
+        """Dynamically updates remote CPU transcode nodes and refreshes the CPU slot pool."""
+        new_nodes = list(remote_nodes or [])
+        new_templates = self._build_remote_slot_templates(new_nodes)
+        if new_templates == self._remote_slot_templates:
+            self.remote_nodes = new_nodes
+            return
+        self.remote_nodes = new_nodes
+        self._remote_slot_templates = new_templates
+        self._init_cpu_slots(self.max_cpu_transcodes)
+        if self._remote_slot_templates:
+            logger.info(
+                "Updated remote CPU transcode slot(s) (%d): %s",
+                len(self._remote_slot_templates),
+                ", ".join(t["name"] for t in self._remote_slot_templates),
+            )
+        else:
+            logger.info("Cleared remote CPU transcode slots.")
+
+    @staticmethod
+    def _adjust_semaphore(sem: asyncio.Semaphore, old_limit: int, new_limit: int) -> None:
+        diff = new_limit - old_limit
+        if diff > 0:
+            for _ in range(diff):
+                sem.release()
+        elif diff < 0:
+            for _ in range(abs(diff)):
+                if sem._value > 0:
+                    sem._value -= 1
+                else:
+                    try:
+                        loop = asyncio.get_running_loop()
+                        loop.create_task(sem.acquire())
+                    except RuntimeError:
+                        pass
+
+    def set_cpu_concurrency(self, new_limit: int) -> None:
+        """Dynamically adjusts the CPU x265 concurrency limit and NUMA slot pool."""
+        if new_limit < 1:
+            new_limit = 1
+        old_limit = self.max_cpu_transcodes
+        if new_limit == old_limit:
+            return
+        self.max_cpu_transcodes = new_limit
+        logger.info("Updating CPU transcode concurrency limit from %d to %d", old_limit, new_limit)
+        self._adjust_semaphore(self._cpu_semaphore, old_limit, new_limit)
+        self._init_cpu_slots(new_limit)
+
+    def set_gpu_concurrency(self, new_limit: int) -> None:
+        """Dynamically adjusts the GPU NVENC concurrency limit."""
+        if new_limit < 1:
+            new_limit = 1
+        old_limit = self.max_gpu_transcodes
+        if new_limit == old_limit:
+            return
+        self.max_gpu_transcodes = new_limit
+        logger.info("Updating GPU transcode concurrency limit from %d to %d", old_limit, new_limit)
+        self._adjust_semaphore(self._gpu_semaphore, old_limit, new_limit)
+
+    def set_concurrency(self, new_limit: int) -> None:
+        """Dynamically adjusts the concurrency limit of both transcoder semaphores."""
+        if new_limit < 1:
+            new_limit = 1
+        self.max_concurrent_transcodes = new_limit
+        self.set_cpu_concurrency(new_limit)
+        self.set_gpu_concurrency(new_limit)
+
+    def _get_semaphore_for_job(self, profile: Optional[Any] = None, preset: str = "") -> tuple[asyncio.Semaphore, str]:
+        """Returns the appropriate semaphore (CPU vs GPU) based on the job's effective encoder."""
+        if profile is not None and hasattr(profile, "encoder_type"):
+            enc = (profile.encoder_type or "").lower()
+        else:
+            enc = getattr(self, "encoder_type", "nvenc").lower()
+            if enc != "cpu" and ("NVENC" not in preset.upper() and "QSV" not in preset.upper()):
+                pass
+        if enc == "cpu":
+            return self._cpu_semaphore, "CPU"
+        return self._gpu_semaphore, "GPU"
+
+    def get_active_node_jobs(self) -> dict[str, int]:
+        """Returns active HandBrake encode counts keyed by `'controller'` or remote host IP."""
+        return dict(self._active_node_jobs)
+
+    @asynccontextmanager
+    async def _track_node_job(self, node_key: str):
+        self._active_node_jobs[node_key] = self._active_node_jobs.get(node_key, 0) + 1
+        try:
+            yield
+        finally:
+            remaining = self._active_node_jobs.get(node_key, 1) - 1
+            if remaining > 0:
+                self._active_node_jobs[node_key] = remaining
+            else:
+                self._active_node_jobs.pop(node_key, None)
+
+    def _mark_remote_host_failed(self, host: Optional[str]) -> None:
+        if not host or self.remote_failure_cooldown_sec <= 0:
+            return
+        self._remote_node_cooldown_until[host] = time.monotonic() + self.remote_failure_cooldown_sec
+        logger.warning(
+            "Remote worker %s put on %.0fs cooldown after failure; routing queued tracks elsewhere.",
+            host, self.remote_failure_cooldown_sec,
+        )
+
+    def _clear_remote_host_cooldown(self, host: Optional[str]) -> None:
+        if host:
+            self._remote_node_cooldown_until.pop(host, None)
+
+    def _is_remote_host_in_cooldown(self, host: str) -> bool:
+        until = self._remote_node_cooldown_until.get(host)
+        if until is None:
+            return False
+        if time.monotonic() >= until:
+            self._remote_node_cooldown_until.pop(host, None)
+            return False
+        return True
+
+    def _is_slot_blocked(self, slot: dict, exclude_hosts: Optional[set[str]] = None) -> bool:
+        if not slot.get("remote"):
+            return False
+        host = slot.get("host", "")
+        if exclude_hosts and host in exclude_hosts:
+            return True
+        return self._is_remote_host_in_cooldown(host)
+
+    def _mark_slot_acquired(self, slot: dict) -> None:
+        if self._slot_gen_by_obj.get(id(slot)) == self._slot_generation:
+            self._queued_current_slot_ids.discard(slot.get("slot_id"))
+        self._in_flight_cpu_slots[id(slot)] = slot
+
+    def _enqueue_replacement_slot_if_needed(self) -> None:
+        while len(self._in_flight_cpu_slots) + self._cpu_slot_queue.qsize() < self.max_cpu_transcodes:
+            current_in_flight_ids = {
+                s.get("slot_id")
+                for obj_id, s in self._in_flight_cpu_slots.items()
+                if self._slot_gen_by_obj.get(obj_id) == self._slot_generation
+            }
+            all_in_flight_ids = {s.get("slot_id") for s in self._in_flight_cpu_slots.values()}
+            eligible = [
+                s for s in self._cpu_slots
+                if s.get("slot_id") not in self._queued_current_slot_ids
+                and s.get("slot_id") not in current_in_flight_ids
+            ]
+            if not eligible:
+                break
+            preferred = [s for s in eligible if s.get("slot_id") not in all_in_flight_ids]
+            next_slot = preferred[0] if preferred else eligible[0]
+            self._queued_current_slot_ids.add(next_slot["slot_id"])
+            self._cpu_slot_queue.put_nowait(next_slot)
+
+    def _try_pop_healthy_cpu_slot(self, exclude_hosts: Optional[set[str]] = None) -> Optional[dict]:
+        """Attempts to pop an immediately available non-cooled-down CPU slot without blocking."""
+        deferred: list[dict] = []
+        chosen: Optional[dict] = None
+        while not self._cpu_slot_queue.empty():
+            cand = self._cpu_slot_queue.get_nowait()
+            if not self._is_slot_blocked(cand, exclude_hosts):
+                chosen = cand
+                break
+            deferred.append(cand)
+        for d in deferred:
+            self._cpu_slot_queue.put_nowait(d)
+        if chosen is not None:
+            self._mark_slot_acquired(chosen)
+        return chosen
+
+    async def _acquire_cpu_slot(self, exclude_hosts: Optional[set[str]] = None) -> dict:
+        """Acquires a local NUMA or healthy remote CPU slot, skipping cooled-down workers."""
+        while True:
+            self._cpu_slot_released.clear()
+            slot = await self._cpu_slot_queue.get()
+            if not self._is_slot_blocked(slot, exclude_hosts):
+                self._mark_slot_acquired(slot)
+                return slot
+
+            deferred = [slot]
+            chosen: Optional[dict] = None
+            while not self._cpu_slot_queue.empty():
+                cand = self._cpu_slot_queue.get_nowait()
+                if not self._is_slot_blocked(cand, exclude_hosts):
+                    chosen = cand
+                    break
+                deferred.append(cand)
+
+            for d in deferred:
+                self._cpu_slot_queue.put_nowait(d)
+            if chosen is not None:
+                self._mark_slot_acquired(chosen)
+                return chosen
+
+            now = time.monotonic()
+            soonest = min(
+                (
+                    max(0.05, until - now)
+                    for host, until in self._remote_node_cooldown_until.items()
+                    if not (exclude_hosts and host in exclude_hosts)
+                ),
+                default=1.0,
+            )
+            try:
+                await asyncio.wait_for(self._cpu_slot_released.wait(), timeout=min(1.0, soonest))
+            except asyncio.TimeoutError:
+                pass
+
+    def _release_cpu_slot(self, slot: dict) -> None:
+        self._in_flight_cpu_slots.pop(id(slot), None)
+        gen = self._slot_gen_by_obj.get(id(slot))
+        if (
+            gen == self._slot_generation
+            and len(self._in_flight_cpu_slots) + self._cpu_slot_queue.qsize() < self.max_cpu_transcodes
+            and slot.get("slot_id") not in self._queued_current_slot_ids
+        ):
+            self._queued_current_slot_ids.add(slot["slot_id"])
+            self._cpu_slot_queue.put_nowait(slot)
+        else:
+            self._slot_gen_by_obj.pop(id(slot), None)
+            self._enqueue_replacement_slot_if_needed()
+        self._cpu_slot_released.set()
+
+    def _effective_encoder_type(self, profile: Optional[Any] = None, preset: str = "") -> str:
+        if profile is not None and hasattr(profile, "encoder_type"):
+            return (profile.encoder_type or "").lower()
+        return getattr(self, "encoder_type", "nvenc").lower()
+
+    @asynccontextmanager
+    async def _acquire_transcode_slot(self, profile: Optional[Any] = None, preset: str = ""):
+        """Acquires either a NUMA-aware CPU slot or a GPU semaphore slot."""
+        enc = self._effective_encoder_type(profile, preset)
+        if enc == "cpu":
+            slot = await self._acquire_cpu_slot()
+            try:
+                yield slot, "CPU"
+            finally:
+                self._release_cpu_slot(slot)
+        else:
+            async with self._gpu_semaphore:
+                yield None, "GPU"
+
+    def set_quality(self, new_quality: int) -> None:
+        """Dynamically adjusts the transcode quality CQ/RF setting."""
+        if new_quality < 0:
+            new_quality = 20
+        old_q = getattr(self, "quality", 20)
+        self.quality = new_quality
+        logger.info("Updating transcode quality from CQ %d to CQ %d", old_q, new_quality)
+
+    def set_audio_passthrough(self, enabled: bool) -> None:
+        """Dynamically adjusts the audio passthrough setting."""
+        old_val = getattr(self, "audio_passthrough", True)
+        self.audio_passthrough = bool(enabled)
+        logger.info("Updating audio passthrough from %s to %s", old_val, self.audio_passthrough)
+
+    def set_encoder_type(self, encoder_type: str) -> None:
+        """Dynamically adjusts the encoder type (nvenc, cpu, qsv, passthrough)."""
+        valid = {"nvenc", "cpu", "qsv", "passthrough"}
+        enc = (encoder_type or "nvenc").lower()
+        if enc in valid:
+            old_enc = getattr(self, "encoder_type", "nvenc")
+            self.encoder_type = enc
+            logger.info("Updating encoder type from %s to %s", old_enc, enc)
+
+    def _resolve_binary(self) -> str:
+        candidates = [
+            self.handbrake_bin,
+            "/usr/bin/HandBrakeCLI",
+            "/usr/local/bin/HandBrakeCLI",
+            shutil.which("HandBrakeCLI") or ""
+        ]
+        for c in candidates:
+            if c and os.path.exists(c) and os.access(c, os.X_OK):
+                return c
+        return self.handbrake_bin
+
+    def build_command(
+        self,
+        input_file: Path,
+        output_file: Path,
+        preset: str = "H.265 NVENC 1080p",
+        quality: Optional[int] = None,
+        encoder_tune: Optional[str] = None,
+        series_hint: Optional[str] = None,
+        profile: Optional[Any] = None,
+        include_commentary: bool = False,
+        slot: Optional[dict] = None,
+        encopts: Optional[str] = None,
+        binary_override: Optional[str] = None,
+    ) -> list[str]:
+        binary = binary_override or self._resolve_binary()
+
+        # Determine effective parameters from profile or defaults
+        effective_profile = profile
+
+        if effective_profile:
+            effective_preset = effective_profile.preset
+            enc = effective_profile.encoder_type
+            q = quality if quality is not None else effective_profile.quality
+            tune = encoder_tune if encoder_tune is not None else effective_profile.encoder_tune
+            do_detelecine = effective_profile.detelecine
+            do_comb_detect = effective_profile.comb_detect
+            do_decomb = effective_profile.decomb
+            audio_mode = effective_profile.audio_mode
+            enc_preset = effective_profile.encoder_preset
+            encoder_name = effective_profile.encoder
+        else:
+            q = quality if quality is not None else getattr(self, "quality", 20)
+            enc = getattr(self, "encoder_type", "nvenc").lower()
+            effective_preset = preset
+            if enc == "cpu":
+                if "NVENC" in preset.upper() or "QSV" in preset.upper():
+                    effective_preset = "H.265 MKV 1080p30"
+            elif enc == "nvenc":
+                if "NVENC" not in preset.upper():
+                    effective_preset = "H.265 NVENC 1080p"
+            tune = encoder_tune
+            do_detelecine = True
+            do_comb_detect = True
+            do_decomb = True
+            if series_hint and is_series_animated(series_hint):
+                if not tune:
+                    tune = "animation"
+                do_detelecine = False
+                do_comb_detect = "permissive"
+                do_decomb = "eedi2"
+            audio_mode = "copy_primary" if not include_commentary else "copy_all"
+            enc_preset = "medium" if enc == "cpu" else "slow"
+            encoder_name = "x265" if enc == "cpu" else ("nvenc_h265" if enc == "nvenc" else "qsv_h265")
+
+        cmd = [
+            binary,
+            "-i", str(input_file),
+            "-o", str(output_file),
+            "--preset", effective_preset,
+        ]
+
+        if do_detelecine:
+            if isinstance(do_detelecine, str):
+                cmd.append(f"--detelecine={do_detelecine}")
+            else:
+                cmd.append("--detelecine")
+        if do_comb_detect:
+            if isinstance(do_comb_detect, str):
+                cmd.append(f"--comb-detect={do_comb_detect}")
+            else:
+                cmd.append("--comb-detect")
+        if do_decomb:
+            if isinstance(do_decomb, str):
+                cmd.append(f"--decomb={do_decomb}")
+            else:
+                cmd.append("--decomb")
+
+        # Audio handling: prefer English, undetermined, or any language fallback instead of blindly picking track 1
+        if not include_commentary:
+            cmd.extend(["--audio-lang-list", "eng,und,any", "--first-audio"])
+        else:
+            cmd.extend(["--audio-lang-list", "eng,und,any", "--all-audio"])
+
+        if getattr(self, "audio_passthrough", True):
+            if audio_mode == "ac3_640k":
+                cmd.extend([
+                    "--aencoder", "copy",
+                    "--audio-copy-mask", "ac3,eac3,dts",
+                    "--audio-fallback", "ac3",
+                    "--ab", "640"
+                ])
+            else:
+                cmd.extend([
+                    "--aencoder", "copy",
+                    "--audio-copy-mask", "aac,ac3,eac3,truehd,dts,dtshd,mp2,mp3,flac,opus",
+                    "--audio-fallback", "ac3"
+                ])
+
+        cmd.extend(["--all-subtitles", "--subtitle-burned=none", "--subtitle-default=none"])
+
+        # Configure encoder type override
+        if enc == "cpu":
+            cpu_cmd = ["--encoder", encoder_name, "--encoder-preset", enc_preset]
+            if tune:
+                cpu_cmd.extend(["--encoder-tune", tune])
+            cpu_cmd.extend(["--quality", str(q)])
+
+            opts = []
+            if encopts:
+                opts.append(encopts)
+            if slot and slot.get("pool_spec") and encoder_name == "x265":
+                opts.append(f"pools={slot['pool_spec']}")
+            if opts:
+                cpu_cmd.extend(["--encopts", ":".join(opts)])
+
+            cmd.extend(cpu_cmd)
+        elif enc == "qsv":
+            cmd.extend(["--encoder", encoder_name or "qsv_h265", "--quality", str(q)])
+        else:
+            cmd.extend(["--encoder", encoder_name or "nvenc_h265", "--encoder-preset", enc_preset, "--quality", str(q)])
+
+        return cmd
+
+    _PCT_REGEX = re.compile(
+        r'Encoding:\s+task\s+(\d+)\s+of\s+(\d+),\s+([\d\.]+)\s+%\s+\(([\d\.]+)\s+fps.*?ETA\s+(\d{2})h(\d{2})m(\d{2})s\)',
+        re.IGNORECASE,
+    )
+
+    def _ssh_base_args(self, include_keepalive: bool = False, connect_timeout: int = 8) -> list[str]:
+        args = [
+            "-i", self.ssh_key_path,
+            "-o", "BatchMode=yes",
+            "-o", f"ConnectTimeout={connect_timeout}",
+            "-o", "StrictHostKeyChecking=accept-new",
+        ]
+        if self.ssh_known_hosts_path:
+            args.extend(["-o", f"UserKnownHostsFile={self.ssh_known_hosts_path}"])
+        if include_keepalive:
+            args.extend(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"])
+        return args
+
+    async def _invoke_on_start(self, on_start: Optional[Callable[..., Any]], slot: Optional[dict]) -> None:
+        if not on_start:
+            return
+        try:
+            import inspect
+            sig = inspect.signature(on_start)
+            if len(sig.parameters) > 0:
+                res = on_start(slot)
+            else:
+                res = on_start()
+            if asyncio.iscoroutine(res):
+                await res
+        except Exception as e:
+            logger.warning("Error in on_start callback: %s", e)
+
+    async def _run_handbrake_stream(
+        self,
+        exec_cmd: list[str],
+        task_key: str,
+        progress_callback: Optional[Callable[[float, float, int], None]] = None,
+    ) -> int:
+        proc = await asyncio.create_subprocess_exec(
+            *exec_cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        self._active_processes[task_key] = proc
+
+        smoothed_eta: Optional[int] = None
+        try:
+            assert proc.stdout is not None
+            async for line in _stream_lines(proc.stdout):
+                m = self._PCT_REGEX.search(line)
+                if m:
+                    try:
+                        task_num = int(m.group(1))
+                        total_tasks = int(m.group(2))
+                        if task_num < total_tasks:
+                            continue
+                        pct = float(m.group(3))
+                        fps = float(m.group(4))
+                        h = int(m.group(5))
+                        mins = int(m.group(6))
+                        s = int(m.group(7))
+                        eta_sec = h * 3600 + mins * 60 + s
+                        if smoothed_eta is not None and pct > 1.0:
+                            smoothed_eta = int(0.7 * eta_sec + 0.3 * smoothed_eta)
+                        else:
+                            smoothed_eta = eta_sec
+                        if progress_callback:
+                            progress_callback(pct, fps, smoothed_eta)
+                    except Exception:
+                        pass
+
+            await proc.wait()
+            return int(proc.returncode or 0)
+        finally:
+            self._active_processes.pop(task_key, None)
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    async def _run_cancellable_cmd(self, cmd: list[str], task_key: str, label: str) -> str:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        self._active_processes[task_key] = proc
+        try:
+            stdout, _ = await proc.communicate()
+            out = (stdout or b"").decode("utf-8", errors="ignore").strip()
+            if proc.returncode != 0:
+                raise RuntimeError(f"{label} failed with return code {proc.returncode}: {out[-400:]}")
+            return out
+        finally:
+            self._active_processes.pop(task_key, None)
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    async def _transcode_local(
+        self,
+        input_file: Path,
+        output_file: Path,
+        preset: str,
+        engine_label: str,
+        progress_callback: Optional[Callable[[float, float, int], None]] = None,
+        quality: Optional[int] = None,
+        encoder_tune: Optional[str] = None,
+        series_hint: Optional[str] = None,
+        profile: Optional[Any] = None,
+        include_commentary: bool = False,
+        slot: Optional[dict] = None,
+    ) -> Path:
+        local_slot = slot if (slot and not slot.get("remote")) else None
+        cmd = self.build_command(
+            input_file,
+            output_file,
+            preset,
+            quality,
+            encoder_tune=encoder_tune,
+            series_hint=series_hint,
+            profile=profile,
+            include_commentary=include_commentary,
+            slot=local_slot,
+        )
+
+        if local_slot and local_slot.get("cpulist") and shutil.which("taskset"):
+            exec_cmd = ["taskset", "-c", local_slot["cpulist"]] + cmd
+            logger.info(
+                "Starting HandBrake CPU transcode [NUMA Socket %s, CPUs %s, pools=%s]: %s",
+                local_slot.get("node_id"), local_slot.get("cpulist"), local_slot.get("pool_spec"), " ".join(cmd)
+            )
+        else:
+            exec_cmd = cmd
+            logger.info("Starting HandBrake %s transcode: %s", engine_label, " ".join(cmd))
+
+        async with self._track_node_job("controller"):
+            rc = await self._run_handbrake_stream(exec_cmd, str(input_file), progress_callback)
+        if rc != 0 or not output_file.exists():
+            raise RuntimeError(f"HandBrake failed with return code {rc}")
+
+        logger.info("Transcode completed: %s", output_file)
+        return output_file
+
+    async def _cleanup_remote_worker(self, slot: dict, remote_id: str) -> None:
+        host = slot["host"]
+        user = slot.get("user") or os.getenv("AGRM_REMOTE_USER", "root")
+        container = slot.get("container") or "agrm-handbrake-worker"
+        target = f"{user}@{host}"
+        cleanup_script = (
+            f"pkill -f {shlex.quote(f'[H]andBrakeCLI.*{remote_id}')} 2>/dev/null || true; "
+            f"rm -f {shlex.quote(f'/work/{remote_id}_in.mkv')} {shlex.quote(f'/work/{remote_id}_out.mkv')}"
+        )
+        cleanup_cmd = [
+            "ssh", *self._ssh_base_args(connect_timeout=4),
+            target, f"sudo docker exec {shlex.quote(container)} sh -c {shlex.quote(cleanup_script)}",
+        ]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cleanup_cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except Exception as err:
+            logger.debug("Remote worker cleanup skipped for %s on %s: %s", remote_id, target, err)
+
+    async def _transcode_remote(
+        self,
+        input_file: Path,
+        output_file: Path,
+        preset: str,
+        slot: dict,
+        progress_callback: Optional[Callable[[float, float, int], None]] = None,
+        quality: Optional[int] = None,
+        encoder_tune: Optional[str] = None,
+        series_hint: Optional[str] = None,
+        profile: Optional[Any] = None,
+        include_commentary: bool = False,
+    ) -> Path:
+        remote_id = f"agrm_{uuid.uuid4().hex[:12]}"
+        host = slot["host"]
+        user = slot.get("user") or os.getenv("AGRM_REMOTE_USER", "root")
+        work_dir = (slot.get("work_dir") or "/tmp/agrm-worker").rstrip("/")
+        container = slot.get("container") or "agrm-handbrake-worker"
+        target = f"{user}@{host}"
+        remote_in_host = f"{work_dir}/{remote_id}_in.mkv"
+        remote_out_host = f"{work_dir}/{remote_id}_out.mkv"
+        container_in = Path(f"/work/{remote_id}_in.mkv")
+        container_out = Path(f"/work/{remote_id}_out.mkv")
+        task_key = str(input_file)
+        part_file = output_file.with_suffix(".mkv.part")
+
+        hb_cmd = self.build_command(
+            container_in,
+            container_out,
+            preset=preset,
+            quality=quality,
+            encoder_tune=encoder_tune,
+            series_hint=series_hint,
+            profile=profile,
+            include_commentary=include_commentary,
+            slot=None,
+            encopts=slot.get("encopts"),
+            binary_override="HandBrakeCLI",
+        )
+        quoted_hb = " ".join(shlex.quote(arg) for arg in hb_cmd)
+        ssh_hb_cmd = [
+            "ssh", *self._ssh_base_args(include_keepalive=True),
+            target, f"sudo docker exec -i {shlex.quote(container)} {quoted_hb}",
+        ]
+
+        logger.info(
+            "Starting remote HandBrake CPU transcode [Worker %s -> %s]: %s",
+            slot.get("name"), target, " ".join(hb_cmd),
+        )
+
+        try:
+            async with self._track_node_job(host):
+                scp_in_cmd = [
+                    "scp", *self._ssh_base_args(include_keepalive=True),
+                    str(input_file), f"{target}:{remote_in_host}",
+                ]
+                await self._run_cancellable_cmd(scp_in_cmd, task_key, f"scp input to {target}")
+
+                rc = await self._run_handbrake_stream(ssh_hb_cmd, task_key, progress_callback)
+                if rc != 0:
+                    raise RuntimeError(f"Remote HandBrake on {slot.get('name')} failed with return code {rc}")
+
+                part_file.unlink(missing_ok=True)
+                scp_out_cmd = [
+                    "scp", *self._ssh_base_args(include_keepalive=True),
+                    f"{target}:{remote_out_host}", str(part_file),
+                ]
+                await self._run_cancellable_cmd(scp_out_cmd, task_key, f"scp output from {target}")
+
+            if not part_file.exists() or part_file.stat().st_size <= 0:
+                raise RuntimeError(f"Remote worker {slot.get('name')} returned empty output file")
+
+            part_file.replace(output_file)
+            logger.info("Remote transcode completed [%s]: %s", slot.get("name"), output_file)
+            return output_file
+        finally:
+            try:
+                part_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+            await self._cleanup_remote_worker(slot, remote_id)
+
+    async def transcode_track(
+        self,
+        input_file: Path,
+        output_file: Path,
+        preset: str = "H.265 NVENC 1080p",
+        progress_callback: Optional[Callable[[float, float, int], None]] = None,
+        on_start: Optional[Callable[..., Any]] = None,
+        quality: Optional[int] = None,
+        encoder_tune: Optional[str] = None,
+        series_hint: Optional[str] = None,
+        profile: Optional[Any] = None,
+        include_commentary: bool = False
+    ) -> Path:
+        """
+        Transcodes a single ripped MKV track using HandBrakeCLI with isolated process per track.
+        Calls progress_callback(progress_pct, current_fps, eta_seconds).
+        For passthrough profiles, performs a direct lossless 1:1 stream copy without re-encoding.
+        """
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        if profile and getattr(profile, "encoder_type", "") == "passthrough":
+            logger.info("Passthrough profile requested: preserving original %s -> %s without re-encode", input_file, output_file)
+            if input_file.resolve() != output_file.resolve():
+                shutil.copy2(str(input_file), str(output_file))
+            if on_start:
+                try:
+                    on_start()
+                except Exception:
+                    pass
+            if progress_callback:
+                try:
+                    progress_callback(100.0, 0.0, 0)
+                except Exception:
+                    pass
+            return output_file
+
+        task_key = str(input_file)
+        self._cancelled_keys.discard(task_key)
+
+        if self._effective_encoder_type(profile, preset) != "cpu":
+            async with self._gpu_semaphore:
+                await self._invoke_on_start(on_start, None)
+                return await self._transcode_local(
+                    input_file,
+                    output_file,
+                    preset,
+                    "GPU",
+                    progress_callback=progress_callback,
+                    quality=quality,
+                    encoder_tune=encoder_tune,
+                    series_hint=series_hint,
+                    profile=profile,
+                    include_commentary=include_commentary,
+                    slot=None,
+                )
+
+        failed_hosts: set[str] = set()
+        slot: Optional[dict] = await self._acquire_cpu_slot()
+        failed_slot_for_ui: Optional[dict] = None
+        try:
+            while slot and slot.get("remote"):
+                ui_slot = (
+                    {**slot, "fallback_from": failed_slot_for_ui}
+                    if failed_slot_for_ui is not None
+                    else slot
+                )
+                await self._invoke_on_start(on_start, ui_slot)
+                try:
+                    res = await self._transcode_remote(
+                        input_file,
+                        output_file,
+                        preset,
+                        slot,
+                        progress_callback=progress_callback,
+                        quality=quality,
+                        encoder_tune=encoder_tune,
+                        series_hint=series_hint,
+                        profile=profile,
+                        include_commentary=include_commentary,
+                    )
+                    self._clear_remote_host_cooldown(slot.get("host"))
+                    return res
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:
+                    if task_key in self._cancelled_keys:
+                        raise
+                    failed_host = slot.get("host") or ""
+                    if failed_host:
+                        failed_hosts.add(failed_host)
+                        self._mark_remote_host_failed(failed_host)
+                    failed_slot_for_ui = slot
+                    output_file.unlink(missing_ok=True)
+                    alt_slot = self._try_pop_healthy_cpu_slot(exclude_hosts=failed_hosts)
+                    self._release_cpu_slot(slot)
+                    slot = alt_slot
+                    if slot is not None:
+                        target_name = slot.get("name") or f"NUMA Node {slot.get('node_id')}"
+                        logger.warning(
+                            "Remote worker %s failed (%s); failing over to %s",
+                            failed_slot_for_ui.get("name"), err, target_name,
+                        )
+                    else:
+                        logger.warning(
+                            "Remote worker %s failed (%s); falling back to local CPU encode",
+                            failed_slot_for_ui.get("name"), err,
+                        )
+
+            ui_slot = (
+                {**(slot or {"remote": False}), "fallback_from": failed_slot_for_ui}
+                if failed_slot_for_ui is not None
+                else slot
+            )
+            await self._invoke_on_start(on_start, ui_slot)
+            return await self._transcode_local(
+                input_file,
+                output_file,
+                preset,
+                "CPU",
+                progress_callback=progress_callback,
+                quality=quality,
+                encoder_tune=encoder_tune,
+                series_hint=series_hint,
+                profile=profile,
+                include_commentary=include_commentary,
+                slot=slot,
+            )
+        finally:
+            if slot is not None:
+                self._release_cpu_slot(slot)
+
+    _is_bluray_disc = staticmethod(HandBrakeSalvageRipper._is_bluray_disc)
+    select_salvage_titles = staticmethod(HandBrakeSalvageRipper.select_salvage_titles)
+
+    async def scan_dvd_titles(self, *args, **kwargs) -> list[dict]:
+        return await self.salvage_ripper.scan_dvd_titles(*args, **kwargs)
+
+    async def rip_dvd_titles(self, *args, **kwargs) -> list[Path]:
+        return await self.salvage_ripper.rip_dvd_titles(*args, **kwargs)
+
+    async def salvage_failed_dvd_titles(self, *args, **kwargs) -> list[Path]:
+        return await self.salvage_ripper.salvage_failed_dvd_titles(*args, **kwargs)
+
+    async def cancel(self, input_file: Optional[Path] = None) -> None:
+        if input_file:
+            task_key = str(input_file)
+            self._cancelled_keys.add(task_key)
+            proc = self._active_processes.pop(task_key, None)
+            if proc:
+                logger.warning("Canceling HandBrake process for %s...", task_key)
+                try:
+                    proc.terminate()
+                    await asyncio.sleep(0.5)
+                    if proc.returncode is None:
+                        proc.kill()
+                except Exception as e:
+                    logger.error("Error killing HandBrake: %s", e)
+        else:
+            self._cancelled_keys.update(self._active_processes.keys())
+            for key, p in list(self._active_processes.items()):
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+            self._active_processes.clear()

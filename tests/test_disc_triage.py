@@ -1,0 +1,532 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from backend.api import main as api_main
+from backend.core.job_store import JobStore
+from backend.intelligence.disc_triage import build_triage_plan
+from backend.intelligence.gemini_matcher import (
+    DiscTriageResult,
+    GeminiMatcher,
+    TrackTriageDecision,
+)
+from backend.services.pipeline import process_ripped_tracks
+
+
+def _make_raw_disc(staging_dir: Path, job_id: str, disc_label: str, track_specs: list[tuple[int, int, int]]) -> Path:
+    """Creates dummy MKV files and returns the raw output directory."""
+    raw_dir = staging_dir / "raw" / f"{job_id}_{disc_label}"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    for tidx, _dur, size_bytes in track_specs:
+        f = raw_dir / f"{disc_label}_t{tidx:02d}.mkv"
+        f.write_bytes(b"x" * max(size_bytes, 64))
+    return raw_dir
+
+
+@pytest.mark.asyncio
+async def test_triage_disc_parses_bttf_movie_and_ds9_tv_responses():
+    matcher = GeminiMatcher(api_key="")
+    matcher.api_key = "test-key"
+    mock_client = MagicMock()
+    matcher.client = mock_client
+
+    bttf_payload = {
+        "media_type": "film",
+        "canonical_title": "Back to the Future",
+        "year": 1985,
+        "season": None,
+        "is_animated": False,
+        "confidence": 1.2,
+        "reasoning": "BTTF_UPB75 label with 116m 1080p main feature and 480p bonus featurettes.",
+        "tracks": [
+            {"track_index": 0, "role": "feature", "title": "Back to the Future", "confidence": 0.99, "reasoning": "116m main feature"},
+            {"track_index": 1, "role": "featurette", "title": "Making the Trilogy", "confidence": 0.96, "reasoning": "18m SD extra"},
+            {"track_index": 2, "role": "WeirdLabel", "title": "Unknown Clip", "confidence": -0.5, "reasoning": "Ambiguous"},
+        ],
+    }
+    mock_client.models.generate_content.return_value = SimpleNamespace(
+        text=f"```json\n{json.dumps(bttf_payload)}\n```"
+    )
+
+    bttf_tracks = [
+        {"track_index": 0, "raw_filename": "BTTF_t00.mkv", "duration_seconds": 6961, "resolution": "1920x1080", "raw_size_bytes": 30 * 1024**3},
+        {"track_index": 1, "raw_filename": "BTTF_t01.mkv", "duration_seconds": 1080, "resolution": "720x480", "raw_size_bytes": 900 * 1024**2},
+        {"track_index": 2, "raw_filename": "BTTF_t02.mkv", "duration_seconds": 420, "resolution": "720x480", "raw_size_bytes": 300 * 1024**2},
+    ]
+    res = await matcher.triage_disc("BTTF_UPB75", "BD", bttf_tracks)
+    assert res.media_type == "movie"
+    assert res.canonical_title == "Back to the Future"
+    assert res.year == 1985
+    assert res.confidence == 1.0
+    assert res.tracks[0].role == "main_feature"
+    assert res.tracks[1].role == "extra"
+    assert res.tracks[2].role == "unknown"
+    assert res.tracks[2].confidence == 0.0
+
+    ds9_payload = {
+        "media_type": "tv",
+        "canonical_title": "Star Trek: Deep Space Nine",
+        "year": 1993,
+        "season": 1,
+        "is_animated": False,
+        "confidence": 0.96,
+        "reasoning": "DS9S1D1 with four ~45m episodes and a 180m play-all title.",
+        "tracks": [
+            {"track_index": 0, "role": "play_all", "title": "Play All", "confidence": 0.95, "reasoning": "180m equals 4x45m"},
+            {"track_index": 1, "role": "episode", "title": "Episode 1", "confidence": 0.96, "reasoning": "45m episode"},
+            {"track_index": 2, "role": "episode", "title": "Episode 2", "confidence": 0.96, "reasoning": "45m episode"},
+        ],
+    }
+    mock_client.models.generate_content.return_value = SimpleNamespace(text=json.dumps(ds9_payload))
+    ds9_tracks = [
+        {"track_index": 0, "raw_filename": "DS9_t00.mkv", "duration_seconds": 10800, "resolution": "720x480", "raw_size_bytes": 6 * 1024**3},
+        {"track_index": 1, "raw_filename": "DS9_t01.mkv", "duration_seconds": 2700, "resolution": "720x480", "raw_size_bytes": 1500 * 1024**2},
+        {"track_index": 2, "raw_filename": "DS9_t02.mkv", "duration_seconds": 2710, "resolution": "720x480", "raw_size_bytes": 1500 * 1024**2},
+    ]
+    res_tv = await matcher.triage_disc("DS9S1D1", "DVD", ds9_tracks)
+    assert res_tv.media_type == "tv"
+    assert res_tv.season == 1
+    assert res_tv.tracks[0].role == "play_all"
+    assert res_tv.tracks[1].role == "episode"
+
+
+@pytest.mark.asyncio
+async def test_triage_disc_requires_api_key():
+    matcher = GeminiMatcher(api_key="")
+    with pytest.raises(ValueError, match="Gemini API key is not configured"):
+        await matcher.triage_disc("BTTF_UPB75", "BD", [])
+
+
+def test_build_triage_plan_bttf_movie_and_guardrails():
+    # Realistic BTTF I layout: 116m 1080p main feature + 13 bonus featurettes (2m-31m)
+    extra_durs = [180, 320, 480, 610, 740, 890, 960, 1120, 1250, 1410, 1550, 1720, 1860]
+    track_durations = [
+        {"track_index": 1, "duration_seconds": 6961, "raw_size_bytes": 28_000_000_000},
+    ] + [
+        {"track_index": i + 2, "duration_seconds": d, "raw_size_bytes": 400_000_000}
+        for i, d in enumerate(extra_durs)
+    ]
+
+    triage = DiscTriageResult(
+        media_type="movie",
+        canonical_title="Back to the Future",
+        year=1985,
+        is_animated=False,
+        confidence=0.98,
+        tracks=[
+            TrackTriageDecision(track_index=1, role="main_feature", title="Back to the Future", confidence=0.99),
+        ] + [
+            TrackTriageDecision(track_index=i + 2, role="extra", title=f"Bonus Extra {i+1}", confidence=0.95)
+            for i in range(len(extra_durs))
+        ],
+    )
+
+    plan_excl = build_triage_plan(triage, track_durations, exclude_extras=True)
+    assert plan_excl.is_movie_disc is True
+    assert plan_excl.bypass_play_all is True
+    assert plan_excl.title_override == "Back to the Future"
+    assert plan_excl.year_override == 1985
+    assert plan_excl.skipped_extra_indices == {i + 2 for i in range(len(extra_durs))}
+
+    plan_keep = build_triage_plan(triage, track_durations, exclude_extras=False)
+    assert plan_keep.is_movie_disc is True
+    assert plan_keep.bypass_play_all is True
+    assert plan_keep.skipped_extra_indices == set()
+
+    # Adversarial mistake: AI mislabels longest track, largest track, and a 90m second cut as "extra"
+    adversarial_tracks = [
+        {"track_index": 0, "duration_seconds": 6961, "raw_size_bytes": 25_000_000_000},  # longest
+        {"track_index": 1, "duration_seconds": 5400, "raw_size_bytes": 32_000_000_000},  # >= 3600s & largest
+        {"track_index": 2, "duration_seconds": 600, "raw_size_bytes": 200_000_000},      # real extra
+    ]
+    adv_triage = DiscTriageResult(
+        media_type="movie",
+        canonical_title="Back to the Future",
+        confidence=0.96,
+        tracks=[
+            TrackTriageDecision(track_index=0, role="extra", title="Wrong", confidence=0.99),
+            TrackTriageDecision(track_index=1, role="extra", title="Wrong2", confidence=0.99),
+            TrackTriageDecision(track_index=2, role="extra", title="Real Extra", confidence=0.95),
+        ],
+    )
+    adv_plan = build_triage_plan(adv_triage, adversarial_tracks, exclude_extras=True)
+    assert 0 not in adv_plan.skipped_extra_indices
+    assert 1 not in adv_plan.skipped_extra_indices
+    assert adv_plan.skipped_extra_indices == {2}
+
+    # Never-skip-all safety check even if every track is short and marked "extra"
+    all_short_tracks = [
+        {"track_index": 0, "duration_seconds": 900, "raw_size_bytes": 500_000_000},
+        {"track_index": 1, "duration_seconds": 900, "raw_size_bytes": 500_000_000},
+    ]
+    all_extra_triage = DiscTriageResult(
+        media_type="movie",
+        canonical_title="Short Film",
+        confidence=0.95,
+        tracks=[
+            TrackTriageDecision(track_index=0, role="extra", confidence=0.99),
+            TrackTriageDecision(track_index=1, role="extra", confidence=0.99),
+        ],
+    )
+    # Track 0 & 1 both match max_dur and max_size, so neither is skipped anyway
+    assert build_triage_plan(all_extra_triage, all_short_tracks, exclude_extras=True).skipped_extra_indices == set()
+
+
+def test_build_triage_plan_tv_guardrails_and_fallback():
+    # TV disc with 44m episodes, 88m 2-parter, 8m extra, and 180m play-all
+    tv_tracks = [
+        {"track_index": 0, "duration_seconds": 10800, "raw_size_bytes": 5_000_000_000},
+        {"track_index": 1, "duration_seconds": 2640, "raw_size_bytes": 1_200_000_000},
+        {"track_index": 2, "duration_seconds": 2650, "raw_size_bytes": 1_200_000_000},
+        {"track_index": 3, "duration_seconds": 5280, "raw_size_bytes": 2_400_000_000},
+        {"track_index": 4, "duration_seconds": 480, "raw_size_bytes": 200_000_000},
+        {"track_index": 5, "duration_seconds": 2660, "raw_size_bytes": 1_200_000_000},
+    ]
+    tv_triage = DiscTriageResult(
+        media_type="tv",
+        canonical_title="Star Trek: Deep Space Nine",
+        season=1,
+        confidence=0.95,
+        tracks=[
+            TrackTriageDecision(track_index=0, role="play_all", title="Play All", confidence=0.95),
+            TrackTriageDecision(track_index=1, role="episode", confidence=0.96),
+            # Mislabel episode 2 (44m) & two-part episode (88m) as "extra" -> guardrails protect both!
+            TrackTriageDecision(track_index=2, role="extra", title="Wrongly Flagged Ep", confidence=0.99),
+            TrackTriageDecision(track_index=3, role="extra", title="Wrongly Flagged 2-Part", confidence=0.99),
+            TrackTriageDecision(track_index=4, role="extra", title="Behind the Scenes", confidence=0.95),
+            TrackTriageDecision(track_index=5, role="episode", confidence=0.96),
+        ],
+    )
+    tv_plan = build_triage_plan(tv_triage, tv_tracks, exclude_extras=True, skip_play_all_tracks=True)
+    assert tv_plan.is_movie_disc is False
+    assert tv_plan.skipped_extra_indices == {4}
+    assert 2 not in tv_plan.skipped_extra_indices
+    assert 3 not in tv_plan.skipped_extra_indices
+    assert tv_plan.ai_play_all_indices == {0}
+
+    # Single-file marathon disc (only 1 track) must never trigger ai_play_all_indices
+    single_marathon = [{"track_index": 0, "duration_seconds": 7200, "raw_size_bytes": 15_000_000_000}]
+    marathon_triage = DiscTriageResult(
+        media_type="tv",
+        canonical_title="Final Space",
+        confidence=0.95,
+        tracks=[TrackTriageDecision(track_index=0, role="play_all", confidence=0.98)],
+    )
+    marathon_plan = build_triage_plan(marathon_triage, single_marathon, exclude_extras=True, skip_play_all_tracks=True)
+    assert marathon_plan.ai_play_all_indices == set()
+
+    # Low confidence returns empty fallback plan
+    low_conf = DiscTriageResult(media_type="movie", canonical_title="Guess", confidence=0.60)
+    fallback = build_triage_plan(low_conf, tv_tracks)
+    assert fallback.is_movie_disc is False
+    assert fallback.skipped_extra_indices == set()
+    assert fallback.ai_play_all_indices == set()
+
+
+async def _run_bttf_pipeline_scenario(
+    tmp_path: Path,
+    exclude_extras: bool,
+    triage_side_effect=None,
+    triage_return=None,
+):
+    store = JobStore(tmp_path / "pipeline_triage.db")
+    await store.init_db()
+    job_id = "job_bttf1"
+    disc_label = "BTTF_UPB75"
+    staging_dir = tmp_path / "staging"
+
+    # Main feature (track 1 = 6961s) + 3 bonus extras (tracks 2, 3, 4)
+    track_specs = [
+        (1, 6961, 4096),
+        (2, 1800, 1024),
+        (3, 1200, 512),
+        (4, 600, 256),
+    ]
+    dur_map = {f"{disc_label}_t{tidx:02d}.mkv": dur for tidx, dur, _ in track_specs}
+    raw_dir = _make_raw_disc(staging_dir, job_id, disc_label, track_specs)
+    await store.create_job(job_id, disc_label, "BD", "/dev/sr7")
+
+    transcoded_inputs: list[str] = []
+
+    async def fake_transcode_track(
+        input_file: Path,
+        output_file: Path,
+        preset: str = "",
+        progress_callback=None,
+        on_start=None,
+        **kwargs,
+    ) -> Path:
+        if on_start:
+            await on_start({"remote": False})
+        transcoded_inputs.append(input_file.name)
+        if progress_callback:
+            progress_callback(100.0, 90.0, 0)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        output_file.write_bytes(b"encoded")
+        return output_file
+
+    fake_transcoder = MagicMock()
+    fake_transcoder.transcode_track = fake_transcode_track
+    fake_transcoder.cancel = AsyncMock()
+
+    fake_analyzer = MagicMock()
+    fake_analyzer.get_duration = AsyncMock(side_effect=lambda p: dur_map.get(p.name, 600))
+    fake_analyzer.probe = AsyncMock(
+        return_value={"streams": [{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080}]}
+    )
+    fake_analyzer.extract_thumbnail = AsyncMock(return_value=None)
+
+    fake_fetcher = MagicMock()
+    fake_fetcher.clean_disc_title.return_value = ("BTTF UPB75", None, 1)
+    fake_fetcher.get_canonical_episodes = AsyncMock(return_value=[])
+    fake_fetcher.search_show = AsyncMock(return_value=None)
+    fake_fetcher.is_show_animated = AsyncMock(return_value=False)
+    fake_fetcher.map_disc_tracks_deterministically.return_value = []
+    fake_fetcher.boxset_registry = None
+
+    fake_matcher = MagicMock()
+    fake_matcher.api_key = "test-key"
+    fake_matcher.client = MagicMock()
+    if triage_side_effect is not None:
+        fake_matcher.triage_disc = AsyncMock(side_effect=triage_side_effect)
+    else:
+        fake_matcher.triage_disc = AsyncMock(return_value=triage_return)
+
+    play_all_spy = MagicMock(return_value=set())
+
+    with (
+        patch.object(api_main, "job_store", store),
+        patch.object(api_main.settings, "staging_dir", staging_dir),
+        patch.object(api_main.settings, "transcode_enabled", True),
+        patch.object(api_main.settings, "review_mode", True),
+        patch.object(api_main.settings, "exclude_extras", exclude_extras),
+        patch.object(api_main.settings, "skip_play_all_tracks", True),
+        patch.object(api_main.settings, "pre_transcode_ai_triage", True),
+        patch.object(api_main.settings, "gemini_api_key", "test-key"),
+        patch.object(api_main, "gemini_matcher", fake_matcher),
+        patch.object(api_main, "transcoder", fake_transcoder),
+        patch.object(api_main, "media_analyzer", fake_analyzer),
+        patch.object(api_main, "metadata_fetcher", fake_fetcher),
+        patch.object(api_main, "_probe_video_size", return_value=(1920, 1080)),
+        patch.object(api_main, "broadcast_ws", new=AsyncMock()),
+        patch.object(api_main, "emit_log", new=AsyncMock()),
+        patch("backend.services.pipeline.detect_play_all_tracks", play_all_spy),
+    ):
+        await process_ripped_tracks(job_id, disc_label, "BD", raw_dir, "/dev/sr7")
+
+    tracks = await store.get_tracks_for_job(job_id)
+    job = await store.get_job(job_id)
+    return job, tracks, transcoded_inputs, play_all_spy, fake_matcher
+
+
+@pytest.mark.asyncio
+async def test_pipeline_bttf_movie_exclude_extras_true_skips_transcoding_extras(tmp_path: Path):
+    bttf_triage = DiscTriageResult(
+        media_type="movie",
+        canonical_title="Back to the Future",
+        year=1985,
+        is_animated=False,
+        confidence=0.98,
+        reasoning="Main feature 116m plus bonus featurettes.",
+        tracks=[
+            TrackTriageDecision(track_index=1, role="main_feature", title="Back to the Future", confidence=0.99),
+            TrackTriageDecision(track_index=2, role="extra", title="Tales from the Future", confidence=0.96),
+            TrackTriageDecision(track_index=3, role="extra", title="Deleted Scenes", confidence=0.95),
+            TrackTriageDecision(track_index=4, role="extra", title="Original Trailer", confidence=0.95),
+        ],
+    )
+
+    job, tracks, transcoded_inputs, play_all_spy, _ = await _run_bttf_pipeline_scenario(
+        tmp_path, exclude_extras=True, triage_return=bttf_triage
+    )
+
+    assert job["status"] == "completed"
+    assert transcoded_inputs == ["BTTF_UPB75_t01.mkv"]
+    assert play_all_spy.call_count == 0
+
+    by_idx = {t["track_index"]: t for t in tracks}
+    main_track = by_idx[1]
+    assert main_track["status"] == "staged"
+    assert main_track["media_type"] == "movie"
+    assert main_track["canonical_show"] == "Back to the Future"
+    assert main_track["canonical_title"] == "Back to the Future"
+    assert main_track["year"] == 1985
+    assert main_track["canonical_season"] is None
+    assert main_track["canonical_episode"] is None
+
+    for extra_idx in (2, 3, 4):
+        assert by_idx[extra_idx]["status"] == "ignored"
+        assert by_idx[extra_idx]["media_type"] == "movie"
+        assert by_idx[extra_idx]["transcode_path"] is None
+
+
+@pytest.mark.asyncio
+async def test_pipeline_bttf_movie_exclude_extras_false_transcodes_all(tmp_path: Path):
+    bttf_triage = DiscTriageResult(
+        media_type="movie",
+        canonical_title="Back to the Future",
+        year=1985,
+        is_animated=False,
+        confidence=0.98,
+        tracks=[
+            TrackTriageDecision(track_index=1, role="main_feature", title="Back to the Future", confidence=0.99),
+            TrackTriageDecision(track_index=2, role="extra", title="Tales from the Future", confidence=0.96),
+            TrackTriageDecision(track_index=3, role="extra", title="Deleted Scenes", confidence=0.95),
+            TrackTriageDecision(track_index=4, role="extra", title="Original Trailer", confidence=0.95),
+        ],
+    )
+
+    job, tracks, transcoded_inputs, play_all_spy, _ = await _run_bttf_pipeline_scenario(
+        tmp_path, exclude_extras=False, triage_return=bttf_triage
+    )
+
+    assert job["status"] == "completed"
+    assert sorted(transcoded_inputs) == [
+        "BTTF_UPB75_t01.mkv",
+        "BTTF_UPB75_t02.mkv",
+        "BTTF_UPB75_t03.mkv",
+        "BTTF_UPB75_t04.mkv",
+    ]
+    assert play_all_spy.call_count == 0
+    assert all(t["status"] == "staged" and t["media_type"] == "movie" for t in tracks)
+
+
+@pytest.mark.asyncio
+async def test_pipeline_triage_error_falls_back_cleanly(tmp_path: Path):
+    job, tracks, transcoded_inputs, play_all_spy, _ = await _run_bttf_pipeline_scenario(
+        tmp_path, exclude_extras=True, triage_side_effect=RuntimeError("503 Gemini unavailable")
+    )
+
+    assert job["status"] == "completed"
+    assert len(transcoded_inputs) == 4
+    assert play_all_spy.call_count == 1
+    assert len(tracks) == 4
+
+
+def test_reidentifier_skips_unlinked_pre_transcode_ignored_extras(tmp_path: Path):
+    from backend.services.reidentifier import _is_skipped_playall_or_unlinked_dup
+
+    assert _is_skipped_playall_or_unlinked_dup({
+        "id": "j1_t02",
+        "status": "ignored",
+        "canonical_title": "Special Feature (Skipped)",
+        "transcode_path": None,
+        "raw_path": str(tmp_path / "does_not_exist.mkv"),
+    }) is True
+
+    transcoded_file = tmp_path / "extra_h265.mkv"
+    transcoded_file.write_bytes(b"encoded")
+    assert _is_skipped_playall_or_unlinked_dup({
+        "id": "j1_t03",
+        "status": "ignored",
+        "canonical_title": "Special Feature 1",
+        "transcode_path": str(transcoded_file),
+        "raw_path": str(tmp_path / "does_not_exist.mkv"),
+    }) is False
+
+    existing_raw = tmp_path / "extra_raw.mkv"
+    existing_raw.write_bytes(b"raw")
+    assert _is_skipped_playall_or_unlinked_dup({
+        "id": "j1_t04",
+        "status": "ignored",
+        "canonical_title": "Special Feature (Skipped)",
+        "transcode_path": None,
+        "raw_path": str(existing_raw),
+    }) is False
+
+
+@pytest.mark.asyncio
+async def test_pipeline_skipped_tv_extra_uses_clean_show_name(tmp_path: Path):
+    store = JobStore(tmp_path / "tv_triage.db")
+    await store.init_db()
+    job_id = "job_ds9s6d7"
+    disc_label = "DS9S6D7"
+    staging_dir = tmp_path / "staging"
+
+    track_specs = [
+        (0, 2700, 4096),
+        (1, 600, 1024),
+    ]
+    dur_map = {f"{disc_label}_t{tidx:02d}.mkv": dur for tidx, dur, _ in track_specs}
+    raw_dir = _make_raw_disc(staging_dir, job_id, disc_label, track_specs)
+    await store.create_job(job_id, disc_label, "DVD", "/dev/sr3")
+
+    async def fake_transcode_track(
+        input_file: Path,
+        output_file: Path,
+        preset: str = "",
+        progress_callback=None,
+        on_start=None,
+        **kwargs,
+    ) -> Path:
+        if on_start:
+            await on_start({"remote": False})
+        if progress_callback:
+            progress_callback(100.0, 90.0, 0)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        output_file.write_bytes(b"encoded")
+        return output_file
+
+    fake_transcoder = MagicMock()
+    fake_transcoder.transcode_track = fake_transcode_track
+    fake_transcoder.cancel = AsyncMock()
+
+    fake_analyzer = MagicMock()
+    fake_analyzer.get_duration = AsyncMock(side_effect=lambda p: dur_map.get(p.name, 600))
+    fake_analyzer.probe = AsyncMock(
+        return_value={"streams": [{"codec_type": "video", "codec_name": "mpeg2video", "width": 720, "height": 480}]}
+    )
+    fake_analyzer.extract_thumbnail = AsyncMock(return_value=None)
+
+    fake_fetcher = MagicMock()
+    fake_fetcher.clean_disc_title.return_value = ("D S6 D7", 6, 7)
+    fake_fetcher.get_canonical_episodes = AsyncMock(return_value=[])
+    fake_fetcher.search_show = AsyncMock(return_value=None)
+    fake_fetcher.is_show_animated = AsyncMock(return_value=False)
+    fake_fetcher.map_disc_tracks_deterministically.return_value = []
+    fake_fetcher.boxset_registry = None
+
+    ds9_triage = DiscTriageResult(
+        media_type="tv",
+        canonical_title="Star Trek: Deep Space Nine",
+        year=1993,
+        season=6,
+        is_animated=False,
+        confidence=0.96,
+        tracks=[
+            TrackTriageDecision(track_index=0, role="episode", title="Episode 1", confidence=0.96),
+            TrackTriageDecision(track_index=1, role="extra", title="Special Feature", confidence=0.95, reasoning="10m featurette"),
+        ],
+    )
+    fake_matcher = MagicMock()
+    fake_matcher.api_key = "test-key"
+    fake_matcher.client = MagicMock()
+    fake_matcher.triage_disc = AsyncMock(return_value=ds9_triage)
+
+    with (
+        patch.object(api_main, "job_store", store),
+        patch.object(api_main.settings, "staging_dir", staging_dir),
+        patch.object(api_main.settings, "transcode_enabled", True),
+        patch.object(api_main.settings, "review_mode", True),
+        patch.object(api_main.settings, "exclude_extras", True),
+        patch.object(api_main.settings, "skip_play_all_tracks", True),
+        patch.object(api_main.settings, "pre_transcode_ai_triage", True),
+        patch.object(api_main.settings, "gemini_api_key", "test-key"),
+        patch.object(api_main, "gemini_matcher", fake_matcher),
+        patch.object(api_main, "transcoder", fake_transcoder),
+        patch.object(api_main, "media_analyzer", fake_analyzer),
+        patch.object(api_main, "metadata_fetcher", fake_fetcher),
+        patch.object(api_main, "_probe_video_size", return_value=(720, 480)),
+        patch.object(api_main, "broadcast_ws", new=AsyncMock()),
+        patch.object(api_main, "emit_log", new=AsyncMock()),
+    ):
+        await process_ripped_tracks(job_id, disc_label, "DVD", raw_dir, "/dev/sr3")
+
+    tracks = await store.get_tracks_for_job(job_id)
+    by_idx = {t["track_index"]: t for t in tracks}
+    assert by_idx[1]["status"] == "ignored"
+    assert by_idx[1]["canonical_show"] == "Star Trek: Deep Space Nine"
+

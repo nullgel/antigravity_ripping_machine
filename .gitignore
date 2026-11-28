@@ -1,0 +1,23 @@
+# Python
+.venv*/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Runtime data / secrets (never commit)
+config/
+/staging/
+*.db
+*.db-wal
+*.db-shm
+settings.yaml
+settings.conf
+.env
+
+# Generated analysis artifacts
+staging_baseline_pre_ai.json
+staging_ai_diff_report.md

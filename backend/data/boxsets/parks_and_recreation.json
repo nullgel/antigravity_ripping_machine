@@ -1,0 +1,922 @@
+{
+  "series_name": "Parks and Recreation",
+  "aliases": [
+    "PARKS AND RECREATION",
+    "PARKS_AND_RECREATION",
+    "PARKS AND REC",
+    "PARKS & REC"
+  ],
+  "label_patterns": [
+    "^(?:PARKS_AND_RECREATION|PARKS)[_]*(?:SEASON|S)?[\\s_]*(\\d+)[\\s_]*(?:DISC|D)[\\s_]*(\\d+)$"
+  ],
+  "seasons": {
+    "1": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Make My Pit a Park",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Canvassing",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "The Reporter",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "Boys' Club",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 4,
+          "episode": 5,
+          "title": "The Banquet",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 6,
+          "episode": 6,
+          "title": "Rock Show",
+          "second_episode": null,
+          "second_title": null
+        }
+      ]
+    },
+    "2": {
+      "1": [
+        {
+          "index": 1,
+          "episode": 1,
+          "title": "Pawnee Zoo",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 2,
+          "episode": 2,
+          "title": "The Stakeout",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 4,
+          "episode": 3,
+          "title": "Beauty Pageant",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 5,
+          "episode": 4,
+          "title": "Practice Date",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 6,
+          "episode": 5,
+          "title": "Sister City",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 7,
+          "episode": 6,
+          "title": "KaBOOM!",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 8,
+          "episode": 7,
+          "title": "Greg Pikitis",
+          "second_episode": null,
+          "second_title": null
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 8,
+          "title": "Ron and Tammy",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 1,
+          "episode": 9,
+          "title": "The Camel",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 3,
+          "episode": 10,
+          "title": "Hunting Trip",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 4,
+          "episode": 11,
+          "title": "Tom's Divorce",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 5,
+          "episode": 12,
+          "title": "Christmas Scandal",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 6,
+          "episode": 13,
+          "title": "The Set Up",
+          "second_episode": null,
+          "second_title": null
+        }
+      ],
+      "3": [
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "Leslie's House",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "Sweetums",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 4,
+          "episode": 16,
+          "title": "Galentine's Day",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 5,
+          "episode": 17,
+          "title": "Woman of the Year",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 6,
+          "episode": 18,
+          "title": "The Possum",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 7,
+          "episode": 19,
+          "title": "Park Safety",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 8,
+          "episode": 20,
+          "title": "Summer Catalog",
+          "second_episode": null,
+          "second_title": null
+        }
+      ],
+      "4": [
+        {
+          "index": 4,
+          "episode": 21,
+          "title": "94 Meetings",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 5,
+          "episode": 22,
+          "title": "Telethon",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 7,
+          "episode": 23,
+          "title": "The Master Plan",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 8,
+          "episode": 24,
+          "title": "Freddy Spaghetti",
+          "second_episode": null,
+          "second_title": null
+        }
+      ]
+    },
+    "3": {
+      "1": [
+        {
+          "index": 9,
+          "episode": 1,
+          "title": "Go Big or Go Home",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 10,
+          "episode": 2,
+          "title": "Flu Season",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 11,
+          "episode": 3,
+          "title": "Time Capsule",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 12,
+          "episode": 4,
+          "title": "Ron and Tammy II",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 14,
+          "episode": 5,
+          "title": "Media Blitz",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 15,
+          "episode": 6,
+          "title": "Indianapolis",
+          "second_episode": null,
+          "second_title": null
+        }
+      ],
+      "2": [
+        {
+          "index": 3,
+          "episode": 7,
+          "title": "Harvest Festival",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 5,
+          "episode": 8,
+          "title": "Camping",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 6,
+          "episode": 9,
+          "title": "Fancy Party",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 8,
+          "episode": 10,
+          "title": "Soulmates",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 9,
+          "episode": 11,
+          "title": "Jerry's Painting",
+          "second_episode": null,
+          "second_title": null
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 12,
+          "title": "Eagleton",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 1,
+          "episode": 13,
+          "title": "The Fight",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 3,
+          "episode": 14,
+          "title": "Road Trip",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 5,
+          "episode": 15,
+          "title": "The Bubble",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 6,
+          "episode": 16,
+          "title": "Li'l Sebastian",
+          "second_episode": null,
+          "second_title": null
+        }
+      ]
+    },
+    "4": {
+      "1": [
+        {
+          "index": 13,
+          "episode": 1,
+          "title": "I'm Leslie Knope",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 14,
+          "episode": 2,
+          "title": "Ron and Tammys",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 15,
+          "episode": 3,
+          "title": "Born & Raised",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 16,
+          "episode": 4,
+          "title": "Pawnee Rangers",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 18,
+          "episode": 5,
+          "title": "Meet n Greet",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 19,
+          "episode": 6,
+          "title": "End of the World",
+          "second_episode": null,
+          "second_title": null
+        }
+      ],
+      "2": [
+        {
+          "index": 14,
+          "episode": 7,
+          "title": "The Treaty",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 15,
+          "episode": 8,
+          "title": "Smallest Park",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 16,
+          "episode": 9,
+          "title": "The Trial of Leslie Knope",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 17,
+          "episode": 10,
+          "title": "Citizen Knope",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 19,
+          "episode": 11,
+          "title": "The Comeback Kid",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 20,
+          "episode": 12,
+          "title": "Campaign Ad",
+          "second_episode": null,
+          "second_title": null
+        }
+      ],
+      "3": [
+        {
+          "index": 14,
+          "episode": 13,
+          "title": "Bowling for Votes",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 15,
+          "episode": 14,
+          "title": "Operation Ann",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 16,
+          "episode": 15,
+          "title": "Dave Returns",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 17,
+          "episode": 16,
+          "title": "Sweet Sixteen",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 19,
+          "episode": 17,
+          "title": "Campaign Shake-Up",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 20,
+          "episode": 18,
+          "title": "Lucky",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 21,
+          "episode": 19,
+          "title": "Live Ammo",
+          "second_episode": null,
+          "second_title": null
+        }
+      ],
+      "4": [
+        {
+          "index": 6,
+          "episode": 20,
+          "title": "The Debate",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 7,
+          "episode": 21,
+          "title": "Bus Tour",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 8,
+          "episode": 22,
+          "title": "Win, Lose, or Draw",
+          "second_episode": null,
+          "second_title": null
+        }
+      ]
+    },
+    "5": {
+      "1": [
+        {
+          "index": 12,
+          "episode": 1,
+          "title": "Ms. Knope Goes to Washington",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 13,
+          "episode": 2,
+          "title": "Soda Tax",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 14,
+          "episode": 3,
+          "title": "How a Bill Becomes a Law",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 15,
+          "episode": 4,
+          "title": "Sex Education",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 17,
+          "episode": 5,
+          "title": "Halloween Surprise",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 18,
+          "episode": 6,
+          "title": "Ben's Parents",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 19,
+          "episode": 7,
+          "title": "Leslie vs. April",
+          "second_episode": null,
+          "second_title": null
+        }
+      ],
+      "2": [
+        {
+          "index": 8,
+          "episode": 8,
+          "title": "Pawnee Commons",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 9,
+          "episode": 9,
+          "title": "Ron and Diane",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 10,
+          "episode": 10,
+          "title": "Two Parties",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 11,
+          "episode": 11,
+          "title": "Women in Garbage",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 13,
+          "episode": 12,
+          "title": "Ann's Decision",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 14,
+          "episode": 13,
+          "title": "Emergency Response",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 15,
+          "episode": 14,
+          "title": "Leslie and Ben",
+          "second_episode": null,
+          "second_title": null
+        }
+      ],
+      "3": [
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "Correspondents' Lunch",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "Bailout",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 4,
+          "episode": 17,
+          "title": "Partridge",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 5,
+          "episode": 18,
+          "title": "Animal Control",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 6,
+          "episode": 19,
+          "title": "Article Two",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 7,
+          "episode": 20,
+          "title": "Jerry's Retirement",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 8,
+          "episode": 21,
+          "title": "Swing Vote",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 10,
+          "episode": 22,
+          "title": "Are You Better Off?",
+          "second_episode": null,
+          "second_title": null
+        }
+      ]
+    },
+    "6": {
+      "1": [
+        {
+          "index": 1,
+          "episode": 1,
+          "title": "London (1)",
+          "second_episode": 2,
+          "second_title": "London (2)"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "The Pawnee-Eagleton Tip Off Classic",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "Doppelg\u00e4ngers",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 4,
+          "episode": 5,
+          "title": "Gin It Up!",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 5,
+          "episode": 6,
+          "title": "Filibuster",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 6,
+          "episode": 7,
+          "title": "Recall Vote",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 7,
+          "episode": 8,
+          "title": "Fluoride",
+          "second_episode": null,
+          "second_title": null
+        }
+      ],
+      "2": [
+        {
+          "index": 1,
+          "episode": 9,
+          "title": "The Cones of Dunshire",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 2,
+          "episode": 10,
+          "title": "Second Chunce",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 3,
+          "episode": 11,
+          "title": "New Beginnings",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 4,
+          "episode": 12,
+          "title": "Farmers Market",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 6,
+          "episode": 13,
+          "title": "Ann and Chris",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 7,
+          "episode": 14,
+          "title": "Anniversaries",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 8,
+          "episode": 15,
+          "title": "The Wall",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 9,
+          "episode": 16,
+          "title": "New Slogan",
+          "second_episode": null,
+          "second_title": null
+        }
+      ],
+      "3": [
+        {
+          "index": 7,
+          "episode": 17,
+          "title": "Galentine's Day",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 8,
+          "episode": 18,
+          "title": "Prom",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 9,
+          "episode": 19,
+          "title": "Flu Season 2",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 10,
+          "episode": 20,
+          "title": "One in 8,000",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 11,
+          "episode": 21,
+          "title": "Moving Up (1)",
+          "second_episode": 22,
+          "second_title": "Moving Up (2)"
+        }
+      ]
+    },
+    "7": {
+      "1": [
+        {
+          "index": 9,
+          "episode": 1,
+          "title": "2017",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 10,
+          "episode": 2,
+          "title": "Ron & Jammy",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 11,
+          "episode": 3,
+          "title": "William Henry Harrison",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 12,
+          "episode": 4,
+          "title": "Leslie and Ron",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 13,
+          "episode": 5,
+          "title": "Gryzzlbox",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 14,
+          "episode": 6,
+          "title": "Save JJ's",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 15,
+          "episode": 7,
+          "title": "Donna and Joe",
+          "second_episode": null,
+          "second_title": null
+        }
+      ],
+      "2": [
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "Ms. Ludgate-Dwyer Goes to Washington",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 4,
+          "episode": 9,
+          "title": "Pie-Mary",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 5,
+          "episode": 10,
+          "title": "The Johnny Karate Super Awesome Musical Explosion Show",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 6,
+          "episode": 11,
+          "title": "Two Funerals",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 7,
+          "episode": 12,
+          "title": "One Last Ride (1)",
+          "second_episode": 13,
+          "second_title": "One Last Ride (2)"
+        }
+      ]
+    }
+  }
+}

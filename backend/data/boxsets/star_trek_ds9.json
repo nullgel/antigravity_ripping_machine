@@ -1,0 +1,997 @@
+{
+  "series_name": "Star Trek: Deep Space Nine",
+  "aliases": [
+    "DS9",
+    "STDS9",
+    "DEEP SPACE NINE",
+    "STAR TREK DEEP SPACE NINE",
+    "STAR TREK DS9"
+  ],
+  "label_patterns": [
+    "^(?:DS9|STDS9)[_S\\s]*(\\d+)[_D\\s]*(\\d+)$"
+  ],
+  "seasons": {
+    "1": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Emissary",
+          "min_duration": 4800
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Past Prologue",
+          "min_duration": 2200
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "A Man Alone",
+          "min_duration": 2200
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 4,
+          "title": "Babel"
+        },
+        {
+          "index": 1,
+          "episode": 5,
+          "title": "Captive Pursuit"
+        },
+        {
+          "index": 2,
+          "episode": 6,
+          "title": "Q-Less"
+        },
+        {
+          "index": 3,
+          "episode": 7,
+          "title": "Dax"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 8,
+          "title": "The Passenger"
+        },
+        {
+          "index": 1,
+          "episode": 9,
+          "title": "Move Along Home"
+        },
+        {
+          "index": 2,
+          "episode": 10,
+          "title": "The Nagus"
+        },
+        {
+          "index": 3,
+          "episode": 11,
+          "title": "Vortex"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 12,
+          "title": "Battle Lines"
+        },
+        {
+          "index": 1,
+          "episode": 13,
+          "title": "The Storyteller"
+        },
+        {
+          "index": 2,
+          "episode": 14,
+          "title": "Progress"
+        },
+        {
+          "index": 3,
+          "episode": 15,
+          "title": "If Wishes Were Horses"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 16,
+          "title": "The Forsaken"
+        },
+        {
+          "index": 1,
+          "episode": 17,
+          "title": "Dramatis Personae"
+        },
+        {
+          "index": 2,
+          "episode": 18,
+          "title": "Duet"
+        },
+        {
+          "index": 3,
+          "episode": 19,
+          "title": "In the Hands of the Prophets"
+        }
+      ],
+      "6": []
+    },
+    "2": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "The Homecoming"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "The Circle"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "The Siege"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "Invasive Procedures"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "Cardassians"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "Melora"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "Rules of Acquisition"
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "Necessary Evil"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "title": "Second Sight"
+        },
+        {
+          "index": 1,
+          "episode": 10,
+          "title": "Sanctuary"
+        },
+        {
+          "index": 2,
+          "episode": 11,
+          "title": "Rivals"
+        },
+        {
+          "index": 3,
+          "episode": 12,
+          "title": "The Alternate"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "Armageddon Game"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "Whispers"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "Paradise"
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "Shadowplay"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 17,
+          "title": "Playing God"
+        },
+        {
+          "index": 1,
+          "episode": 18,
+          "title": "Profit and Loss"
+        },
+        {
+          "index": 2,
+          "episode": 19,
+          "title": "Blood Oath"
+        },
+        {
+          "index": 3,
+          "episode": 20,
+          "title": "The Maquis, Part I"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 21,
+          "title": "The Maquis, Part II"
+        },
+        {
+          "index": 1,
+          "episode": 22,
+          "title": "The Wire"
+        },
+        {
+          "index": 2,
+          "episode": 23,
+          "title": "Crossover"
+        },
+        {
+          "index": 3,
+          "episode": 24,
+          "title": "The Collaborator"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 25,
+          "title": "Tribunal"
+        },
+        {
+          "index": 1,
+          "episode": 26,
+          "title": "The Jem'Hadar"
+        }
+      ]
+    },
+    "3": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "The Search, Part I"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "The Search, Part II"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "The House of Quark"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "Equilibrium"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "Second Skin"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "The Abandoned"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "Civil Defense"
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "Meridian"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "title": "Defiant"
+        },
+        {
+          "index": 1,
+          "episode": 10,
+          "title": "Fascination"
+        },
+        {
+          "index": 2,
+          "episode": 11,
+          "title": "Past Tense, Part I"
+        },
+        {
+          "index": 3,
+          "episode": 12,
+          "title": "Past Tense, Part II"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "Life Support"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "Heart of Stone"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "Destiny"
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "Prophet Motive"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 17,
+          "title": "Visionary"
+        },
+        {
+          "index": 1,
+          "episode": 18,
+          "title": "Distant Voices"
+        },
+        {
+          "index": 2,
+          "episode": 19,
+          "title": "Through the Looking Glass"
+        },
+        {
+          "index": 3,
+          "episode": 20,
+          "title": "Improbable Cause"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 21,
+          "title": "The Die is Cast"
+        },
+        {
+          "index": 1,
+          "episode": 22,
+          "title": "Explorers"
+        },
+        {
+          "index": 2,
+          "episode": 23,
+          "title": "Family Business"
+        },
+        {
+          "index": 3,
+          "episode": 24,
+          "title": "Shakaar"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 25,
+          "title": "Facets"
+        },
+        {
+          "index": 1,
+          "episode": 26,
+          "title": "The Adversary"
+        }
+      ]
+    },
+    "4": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "The Way of the Warrior",
+          "min_duration": 4800
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "The Visitor",
+          "min_duration": 2200
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Hippocratic Oath",
+          "min_duration": 2200
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 4,
+          "title": "Indiscretion"
+        },
+        {
+          "index": 1,
+          "episode": 5,
+          "title": "Rejoined"
+        },
+        {
+          "index": 2,
+          "episode": 6,
+          "title": "Starship Down"
+        },
+        {
+          "index": 3,
+          "episode": 7,
+          "title": "Little Green Men"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 8,
+          "title": "The Sword of Kahless"
+        },
+        {
+          "index": 1,
+          "episode": 9,
+          "title": "Our Man Bashir"
+        },
+        {
+          "index": 2,
+          "episode": 10,
+          "title": "Homefront"
+        },
+        {
+          "index": 3,
+          "episode": 11,
+          "title": "Paradise Lost"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 12,
+          "title": "Crossfire"
+        },
+        {
+          "index": 1,
+          "episode": 13,
+          "title": "Return to Grace"
+        },
+        {
+          "index": 2,
+          "episode": 14,
+          "title": "Sons of Mogh"
+        },
+        {
+          "index": 3,
+          "episode": 15,
+          "title": "Bar Association"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 16,
+          "title": "Accession"
+        },
+        {
+          "index": 1,
+          "episode": 17,
+          "title": "Rules of Engagement"
+        },
+        {
+          "index": 2,
+          "episode": 18,
+          "title": "Hard Time"
+        },
+        {
+          "index": 3,
+          "episode": 19,
+          "title": "Shattered Mirror"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 20,
+          "title": "The Muse"
+        },
+        {
+          "index": 1,
+          "episode": 21,
+          "title": "For the Cause"
+        },
+        {
+          "index": 2,
+          "episode": 22,
+          "title": "To the Death"
+        },
+        {
+          "index": 3,
+          "episode": 23,
+          "title": "The Quickening"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 24,
+          "title": "Body Parts"
+        },
+        {
+          "index": 1,
+          "episode": 25,
+          "title": "Broken Link"
+        }
+      ]
+    },
+    "5": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Apocalypse Rising"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "The Ship"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Looking for par'Mach in All the Wrong Places"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "...Nor the Battle to the Strong"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "The Assignment"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "Trials and Tribble-ations"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "Let He Who is Without Sin..."
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "Things Past"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "title": "The Ascent"
+        },
+        {
+          "index": 1,
+          "episode": 10,
+          "title": "Rapture"
+        },
+        {
+          "index": 2,
+          "episode": 11,
+          "title": "The Darkness and the Light"
+        },
+        {
+          "index": 3,
+          "episode": 12,
+          "title": "The Begotten"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "For the Uniform"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "In Purgatory's Shadow"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "By Inferno's Light"
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "Doctor Bashir, I Presume"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 17,
+          "title": "A Simple Investigation"
+        },
+        {
+          "index": 1,
+          "episode": 18,
+          "title": "Business as Usual"
+        },
+        {
+          "index": 2,
+          "episode": 19,
+          "title": "Ties of Blood and Water"
+        },
+        {
+          "index": 3,
+          "episode": 20,
+          "title": "Ferengi Love Songs"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 21,
+          "title": "Soldiers of the Empire"
+        },
+        {
+          "index": 1,
+          "episode": 22,
+          "title": "Children of Time"
+        },
+        {
+          "index": 2,
+          "episode": 23,
+          "title": "Blaze of Glory"
+        },
+        {
+          "index": 3,
+          "episode": 24,
+          "title": "Empok Nor"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 25,
+          "title": "In the Cards"
+        },
+        {
+          "index": 1,
+          "episode": 26,
+          "title": "Call to Arms"
+        }
+      ]
+    },
+    "6": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "A Time to Stand"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Rocks and Shoals"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Sons and Daughters"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "Behind the Lines"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "Favor the Bold"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "Sacrifice of Angels"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "You Are Cordially Invited"
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "Resurrection"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "title": "Statistical Probabilities"
+        },
+        {
+          "index": 1,
+          "episode": 10,
+          "title": "The Magnificent Ferengi"
+        },
+        {
+          "index": 2,
+          "episode": 11,
+          "title": "Waltz"
+        },
+        {
+          "index": 3,
+          "episode": 12,
+          "title": "Who Mourns for Morn?"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "Far Beyond the Stars"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "One Little Ship"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "Honor Among Thieves"
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "Change of Heart"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 17,
+          "title": "Wrongs Darker Than Death or Night"
+        },
+        {
+          "index": 1,
+          "episode": 18,
+          "title": "Inquisition"
+        },
+        {
+          "index": 2,
+          "episode": 19,
+          "title": "In the Pale Moonlight"
+        },
+        {
+          "index": 3,
+          "episode": 20,
+          "title": "His Way"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 21,
+          "title": "The Reckoning"
+        },
+        {
+          "index": 1,
+          "episode": 22,
+          "title": "Valiant"
+        },
+        {
+          "index": 2,
+          "episode": 23,
+          "title": "Profit and Lace"
+        },
+        {
+          "index": 3,
+          "episode": 24,
+          "title": "Time's Orphan"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 25,
+          "title": "The Sound of Her Voice"
+        },
+        {
+          "index": 1,
+          "episode": 26,
+          "title": "Tears of the Prophets"
+        }
+      ]
+    },
+    "7": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Image in the Sand"
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Shadows and Symbols"
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Afterimage"
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "Take Me Out to the Holosuite"
+        }
+      ],
+      "2": [
+        {
+          "index": 0,
+          "episode": 5,
+          "title": "Chrysalis"
+        },
+        {
+          "index": 1,
+          "episode": 6,
+          "title": "Treachery, Faith and the Great River"
+        },
+        {
+          "index": 2,
+          "episode": 7,
+          "title": "Once More Unto the Breach"
+        },
+        {
+          "index": 3,
+          "episode": 8,
+          "title": "The Siege of AR-558"
+        }
+      ],
+      "3": [
+        {
+          "index": 0,
+          "episode": 9,
+          "title": "Covenant"
+        },
+        {
+          "index": 1,
+          "episode": 10,
+          "title": "It's Only a Paper Moon"
+        },
+        {
+          "index": 2,
+          "episode": 11,
+          "title": "Prodigal Daughter"
+        },
+        {
+          "index": 3,
+          "episode": 12,
+          "title": "The Emperor's New Cloak"
+        }
+      ],
+      "4": [
+        {
+          "index": 0,
+          "episode": 13,
+          "title": "Field of Fire"
+        },
+        {
+          "index": 1,
+          "episode": 14,
+          "title": "Chimera"
+        },
+        {
+          "index": 2,
+          "episode": 15,
+          "title": "Badda-Bing, Badda-Bang"
+        },
+        {
+          "index": 3,
+          "episode": 16,
+          "title": "Inter Arma Enim Silent Leges"
+        }
+      ],
+      "5": [
+        {
+          "index": 0,
+          "episode": 17,
+          "title": "Penumbra"
+        },
+        {
+          "index": 1,
+          "episode": 18,
+          "title": "'Til Death Do Us Part"
+        },
+        {
+          "index": 2,
+          "episode": 19,
+          "title": "Strange Bedfellows"
+        },
+        {
+          "index": 3,
+          "episode": 20,
+          "title": "The Changing Face of Evil"
+        }
+      ],
+      "6": [
+        {
+          "index": 0,
+          "episode": 21,
+          "title": "When It Rains..."
+        },
+        {
+          "index": 1,
+          "episode": 22,
+          "title": "Tacking Into the Wind"
+        },
+        {
+          "index": 2,
+          "episode": 23,
+          "title": "Extreme Measures"
+        },
+        {
+          "index": 3,
+          "episode": 24,
+          "title": "The Dogs of War"
+        }
+      ],
+      "7": [
+        {
+          "index": 0,
+          "episode": 25,
+          "second_episode": 26,
+          "title": "What You Leave Behind",
+          "min_duration": 4800
+        }
+      ]
+    }
+  }
+}

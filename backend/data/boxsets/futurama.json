@@ -1,0 +1,238 @@
+{
+  "series_name": "Futurama",
+  "aliases": [
+    "FUTURAMA"
+  ],
+  "label_patterns": [
+    "^(?:FUTURAMA)[_]*(?:SEASON|VOL(?:UME)?|S)?[\\s_]*(\\d+)[\\s_]*(?:DISC|D)[\\s_]*(\\d+)$",
+    "^(?:FUTURAMA)[_S\\s]*(\\d+)[_D\\s]*(\\d+)$",
+    "^(?:FUTURAMA)[_VOL\\s]*(\\d+)[_D\\s]*(\\d+)$"
+  ],
+  "seasons": {
+    "1": {
+      "1": [
+        { "index": 0, "episode": 1, "title": "Space Pilot 3000" },
+        { "index": 1, "episode": 2, "title": "The Series Has Landed" },
+        { "index": 2, "episode": 3, "title": "I, Roommate" },
+        { "index": 3, "episode": 4, "title": "Love's Labours Lost in Space" },
+        { "index": 4, "episode": null, "title": "Space Pilot 3000 (Animatic)", "is_extra": true }
+      ],
+      "2": [
+        { "index": 0, "episode": 5, "title": "Fear of a Bot Planet" },
+        { "index": 1, "episode": 6, "title": "A Fishful of Dollars" },
+        { "index": 2, "episode": 7, "title": "My Three Suns" },
+        { "index": 3, "episode": 8, "title": "A Big Piece of Garbage" },
+        { "index": 4, "episode": 9, "title": "Hell Is Other Robots" }
+      ],
+      "3": [
+        { "index": 0, "episode": 10, "title": "A Flight to Remember" },
+        { "index": 1, "episode": 11, "title": "Mars University" },
+        { "index": 2, "episode": 12, "title": "When Aliens Attack" },
+        { "index": 3, "episode": 13, "title": "Fry and the Slurm Factory" },
+        { "index": 4, "episode": null, "title": "Special Feature", "is_extra": true }
+      ]
+    },
+    "2": {
+      "1": [
+        { "index": 0, "episode": 1, "title": "I Second That Emotion" },
+        { "index": 1, "episode": 2, "title": "Brannigan, Begin Again" },
+        { "index": 2, "episode": 3, "title": "A Head in the Polls" },
+        { "index": 3, "episode": 4, "title": "Xmas Story" },
+        { "index": 4, "episode": 5, "title": "Why Must I Be a Crustacean in Love?" },
+        { "index": 5, "episode": null, "title": "Special Feature", "is_extra": true }
+      ],
+      "2": [
+        { "index": 0, "episode": 6, "title": "The Lesser of Two Evils" },
+        { "index": 1, "episode": 7, "title": "Put Your Head on My Shoulders" },
+        { "index": 2, "episode": 8, "title": "Raging Bender" },
+        { "index": 3, "episode": 9, "title": "A Bicyclops Built for Two" },
+        { "index": 4, "episode": 10, "title": "A Clone of My Own" }
+      ],
+      "3": [
+        { "index": 0, "episode": 11, "title": "How Hermes Requisitioned His Groove Back" },
+        { "index": 1, "episode": 12, "title": "The Deep South" },
+        { "index": 2, "episode": 13, "title": "Bender Gets Made" },
+        { "index": 3, "episode": 14, "title": "Mother's Day" },
+        { "index": 4, "episode": 15, "title": "The Problem with Popplers" },
+        { "index": 5, "episode": null, "title": "Special Feature", "is_extra": true }
+      ],
+      "4": [
+        { "index": 0, "episode": 16, "title": "Anthology of Interest I" },
+        { "index": 1, "episode": 17, "title": "War Is the H-Word" },
+        { "index": 2, "episode": 18, "title": "The Honking" },
+        { "index": 3, "episode": 19, "title": "The Cryonic Woman" }
+      ]
+    },
+    "3": {
+      "1": [
+        { "index": 0, "episode": 1, "title": "Amazon Women in the Mood" },
+        { "index": 1, "episode": 2, "title": "Parasites Lost" },
+        { "index": 2, "episode": 3, "title": "A Tale of Two Santas" },
+        { "index": 3, "episode": 4, "title": "The Luck of the Fryrish" },
+        { "index": 4, "episode": 5, "title": "The Birdbot of Ice-Catraz" },
+        { "index": 5, "episode": 6, "title": "Bendless Love" },
+        { "index": 6, "episode": null, "title": "Special Feature", "is_extra": true }
+      ],
+      "2": [
+        { "index": 0, "episode": 7, "title": "The Day the Earth Stood Stupid" },
+        { "index": 1, "episode": 8, "title": "That's Lobstertainment!" },
+        { "index": 2, "episode": 9, "title": "The Cyber House Rules" },
+        { "index": 3, "episode": 10, "title": "Where the Buggalo Roam" },
+        { "index": 4, "episode": 11, "title": "Insane in the Mainframe" },
+        { "index": 5, "episode": 12, "title": "The Route of All Evil" }
+      ],
+      "3": [
+        { "index": 0, "episode": 13, "title": "Bendin' in the Wind" },
+        { "index": 1, "episode": 14, "title": "Time Keeps on Slipping" },
+        { "index": 2, "episode": 15, "title": "I Dated a Robot" },
+        { "index": 3, "episode": 16, "title": "A Leela of Her Own" },
+        { "index": 4, "episode": 17, "title": "A Pharaoh to Remember" }
+      ],
+      "4": [
+        { "index": 0, "episode": 18, "title": "Anthology of Interest II" },
+        { "index": 1, "episode": 19, "title": "Roswell That Ends Well" },
+        { "index": 2, "episode": 20, "title": "Godfellas" },
+        { "index": 3, "episode": 21, "title": "Future Stock" },
+        { "index": 4, "episode": 22, "title": "The 30% Iron Chef" },
+        { "index": 5, "episode": null, "title": "Special Feature", "is_extra": true }
+      ]
+    },
+    "4": {
+      "1": [
+        { "index": 0, "episode": 1, "title": "Kif Gets Knocked Up a Notch" },
+        { "index": 1, "episode": 2, "title": "Leela's Homeworld" },
+        { "index": 2, "episode": 3, "title": "Love and Rocket" },
+        { "index": 3, "episode": 4, "title": "Less Than Hero" },
+        { "index": 4, "episode": 5, "title": "A Taste of Freedom" },
+        { "index": 5, "episode": null, "title": "Special Feature", "is_extra": true }
+      ],
+      "2": [
+        { "index": 0, "episode": 6, "title": "Bender Should Not Be Allowed on TV" },
+        { "index": 1, "episode": 7, "title": "Jurassic Bark" },
+        { "index": 2, "episode": 8, "title": "Crimes of the Hot" },
+        { "index": 3, "episode": 9, "title": "Teenage Mutant Leela's Hurdles" },
+        { "index": 4, "episode": 10, "title": "The Why of Fry" }
+      ],
+      "3": [
+        { "index": 0, "episode": 11, "title": "Where No Fan Has Gone Before" },
+        { "index": 1, "episode": 12, "title": "The Sting" },
+        { "index": 2, "episode": 13, "title": "Bend Her" },
+        { "index": 3, "episode": 14, "title": "Obsoletely Fabulous" },
+        { "index": 4, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 5, "episode": null, "title": "Special Feature", "is_extra": true }
+      ],
+      "4": [
+        { "index": 0, "episode": 15, "title": "The Farnsworth Parabox" },
+        { "index": 1, "episode": 16, "title": "Three Hundred Big Boys" },
+        { "index": 2, "episode": 17, "title": "Spanish Fry" },
+        { "index": 3, "episode": 18, "title": "The Devil's Hands Are Idle Playthings" },
+        { "index": 4, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 5, "episode": null, "title": "Special Feature", "is_extra": true }
+      ]
+    },
+    "5": {
+      "1": [
+        { "index": 0, "episode": null, "title": "Play All", "is_extra": true },
+        { "index": 1, "episode": 1, "title": "Rebirth" },
+        { "index": 2, "episode": 2, "title": "In-A-Gadda-Da-Leela" },
+        { "index": 3, "episode": 3, "title": "Attack of the Killer App" },
+        { "index": 4, "episode": 4, "title": "Proposition Infinity" },
+        { "index": 5, "episode": 5, "title": "The Duh-Vinci Code" },
+        { "index": 6, "episode": 6, "title": "Lethal Inspection" },
+        { "index": 7, "episode": 7, "title": "The Late Philip J. Fry" },
+        { "index": 8, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 9, "episode": null, "title": "Special Feature", "is_extra": true }
+      ],
+      "2": [
+        { "index": 0, "episode": null, "title": "Play All", "is_extra": true },
+        { "index": 1, "episode": 8, "title": "That Darn Katz!" },
+        { "index": 2, "episode": 9, "title": "A Clockwork Origin" },
+        { "index": 3, "episode": 10, "title": "The Prisoner of Benda" },
+        { "index": 4, "episode": 11, "title": "Lrrreconcilable Ndndifferences" },
+        { "index": 5, "episode": 12, "title": "The Mutants Are Revolting" },
+        { "index": 6, "episode": 13, "title": "The Futurama Holiday Spectacular" },
+        { "index": 7, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 8, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 9, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 10, "episode": null, "title": "Special Feature", "is_extra": true }
+      ]
+    },
+    "6": {
+      "1": [
+        { "index": 0, "episode": null, "title": "Play All", "is_extra": true },
+        { "index": 1, "episode": 1, "title": "The Silence of the Clamps" },
+        { "index": 2, "episode": 2, "title": "Möbius Dick" },
+        { "index": 3, "episode": 3, "title": "Law and Oracle" },
+        { "index": 4, "episode": 4, "title": "Benderama" },
+        { "index": 5, "episode": 5, "title": "The Tip of the Zoidberg" },
+        { "index": 6, "episode": 6, "title": "Ghost in the Machines" },
+        { "index": 7, "episode": 7, "title": "Neutopia" },
+        { "index": 8, "episode": null, "title": "Special Feature", "is_extra": true }
+      ],
+      "2": [
+        { "index": 0, "episode": null, "title": "Play All", "is_extra": true },
+        { "index": 1, "episode": 8, "title": "Yo Leela Leela" },
+        { "index": 2, "episode": 9, "title": "Fry am the Egg Man" },
+        { "index": 3, "episode": 10, "title": "All the Presidents' Heads" },
+        { "index": 4, "episode": 11, "title": "Cold Warriors" },
+        { "index": 5, "episode": 12, "title": "Overclockwise" },
+        { "index": 6, "episode": 13, "title": "Reincarnation" },
+        { "index": 7, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 8, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 9, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 10, "episode": null, "title": "Special Feature", "is_extra": true }
+      ]
+    },
+    "7": {
+      "1": [
+        { "index": 0, "episode": 1, "title": "The Bots and the Bees" },
+        { "index": 1, "episode": 2, "title": "A Farewell to Arms" },
+        { "index": 2, "episode": 3, "title": "Decision 3012" },
+        { "index": 3, "episode": 4, "title": "The Thief of Baghead" },
+        { "index": 4, "episode": 5, "title": "Zapp Dingbat" },
+        { "index": 5, "episode": 6, "title": "The Butterjunk Effect" },
+        { "index": 6, "episode": 7, "title": "The Six Million Dollar Mon" },
+        { "index": 7, "episode": null, "title": "Special Feature (Alternate Cut)", "is_extra": true },
+        { "index": 8, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 9, "episode": null, "title": "Special Feature", "is_extra": true }
+      ],
+      "2": [
+        { "index": 0, "episode": 8, "title": "Fun on a Bun" },
+        { "index": 1, "episode": 9, "title": "Free Will Hunting" },
+        { "index": 2, "episode": 10, "title": "Near-Death Wish" },
+        { "index": 3, "episode": 11, "title": "31st Century Fox" },
+        { "index": 4, "episode": 12, "title": "Viva Mars Vegas" },
+        { "index": 5, "episode": 13, "title": "Naturama" },
+        { "index": 6, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 7, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 8, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 9, "episode": null, "title": "Special Feature", "is_extra": true }
+      ]
+    },
+    "8": {
+      "1": [
+        { "index": 0, "episode": 1, "title": "Forty Percent Leadbelly" },
+        { "index": 1, "episode": 2, "title": "2-D Blacktop" },
+        { "index": 2, "episode": 3, "title": "T.: The Terrestrial" },
+        { "index": 3, "episode": 4, "title": "Fry and Leela's Big Fling" },
+        { "index": 4, "episode": 5, "title": "The Inhuman Torch" },
+        { "index": 5, "episode": 6, "title": "Saturday Morning Fun Pit" },
+        { "index": 6, "episode": 7, "title": "Calculon 2.0" }
+      ],
+      "2": [
+        { "index": 0, "episode": 8, "title": "Assie Come Home" },
+        { "index": 1, "episode": 9, "title": "Leela and the Genestalk" },
+        { "index": 2, "episode": 10, "title": "Game of Tones" },
+        { "index": 3, "episode": 11, "title": "Murder on the Planet Express" },
+        { "index": 4, "episode": 12, "title": "Stench and Stenchibility" },
+        { "index": 5, "episode": 13, "title": "Meanwhile" },
+        { "index": 6, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 7, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 8, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 9, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 10, "episode": null, "title": "Special Feature", "is_extra": true },
+        { "index": 11, "episode": null, "title": "Special Feature", "is_extra": true }
+      ]
+    }
+  }
+}

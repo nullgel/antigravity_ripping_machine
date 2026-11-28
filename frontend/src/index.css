@@ -1,0 +1,123 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+  background-color: #0f0f11;
+  color: #f4f4f5;
+}
+
+@keyframes card-flash {
+  0% {
+    opacity: 1;
+  }
+  12% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes card-flash-glow {
+  0% {
+    border-color: rgba(255, 255, 255, 1);
+    box-shadow: 0 0 35px 8px rgba(255, 255, 255, 0.7), 0 0 0 2px rgba(255, 255, 255, 0.95);
+  }
+  15% {
+    border-color: rgba(255, 255, 255, 0.9);
+    box-shadow: 0 0 28px 6px rgba(255, 255, 255, 0.5), 0 0 0 2px rgba(255, 255, 255, 0.75);
+  }
+  100% {
+    border-color: rgba(255, 255, 255, 0.8);
+    box-shadow: 0 10px 15px -3px rgba(255, 255, 255, 0.15);
+  }
+}
+
+.animate-card-flash {
+  animation: card-flash 1s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-card-flash-glow {
+  animation: card-flash-glow 1s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes disc-scan-line {
+  0% {
+    transform: translateY(-21px);
+  }
+  50% {
+    transform: translateY(21px);
+  }
+  100% {
+    transform: translateY(-21px);
+  }
+}
+
+.animate-disc-scan {
+  animation: disc-scan-line 1.6s ease-in-out infinite;
+}
+
+@keyframes synthwave-grid-drive {
+  0% {
+    transform: translateY(0px);
+  }
+  100% {
+    transform: translateY(7.2px);
+  }
+}
+
+.animate-grid-drive {
+  animation: synthwave-grid-drive 3.0s linear infinite;
+}
+
+.animate-disc-spin {
+  animation: spin 2.4s linear infinite;
+}
+
+/* Sleek dark scrollbar */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.4);
+}
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(51, 65, 85, 0.6);
+  border-radius: 9999px;
+}
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: rgba(71, 85, 105, 0.8);
+}
+
+/* Canonical Pill Design System */
+.pill-base {
+  @apply inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold shrink-0 border shadow-sm transition-colors;
+}
+.pill-neutral {
+  @apply pill-base bg-slate-800/90 text-slate-300 border-slate-700/80;
+}
+.pill-purple {
+  @apply pill-base bg-purple-500/15 text-purple-300 border-purple-500/30;
+}
+.pill-blue {
+  @apply pill-base bg-blue-500/15 text-blue-300 border-blue-500/30;
+}
+.pill-emerald {
+  @apply pill-base bg-emerald-500/15 text-emerald-300 border-emerald-500/30;
+}
+.pill-amber {
+  @apply pill-base bg-amber-500/15 text-amber-300 border-amber-500/30;
+}
+.pill-orange {
+  @apply pill-base bg-orange-500/15 text-orange-400 border-orange-500/30;
+}
+.pill-rose {
+  @apply pill-base bg-rose-500/15 text-rose-300 border-rose-500/30;
+}
+.pill-sky {
+  @apply pill-base bg-sky-500/15 text-sky-300 border-sky-500/30;
+}

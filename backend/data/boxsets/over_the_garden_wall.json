@@ -1,0 +1,104 @@
+{
+  "series_name": "Over the Garden Wall",
+  "aliases": [
+    "OVER_THE_GARDEN_WALL",
+    "Over the Garden Wall",
+    "OVER THE GARDEN WALL",
+    "OTGW"
+  ],
+  "label_patterns": [
+    "^OVER[\\s_]*THE[\\s_]*GARDEN[\\s_]*WALL(?:.*)?$"
+  ],
+  "seasons": {
+    "1": {
+      "1": [
+        {
+          "index": 0,
+          "episode": 1,
+          "title": "Chapter 1: The Old Grist Mill",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 1,
+          "episode": 2,
+          "title": "Chapter 2: Hard Times at the Huskin' Bee",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 2,
+          "episode": 3,
+          "title": "Chapter 3: Schooltown Follies",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 3,
+          "episode": 4,
+          "title": "Chapter 4: Songs of the Dark Lantern",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 4,
+          "episode": 5,
+          "title": "Chapter 5: Mad Love",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 5,
+          "episode": 6,
+          "title": "Chapter 6: Lullaby in Frogland",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 6,
+          "episode": 7,
+          "title": "Chapter 7: The Ringing of the Bell",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 7,
+          "episode": 8,
+          "title": "Chapter 8: Babes in the Wood",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 8,
+          "episode": 9,
+          "title": "Chapter 9: Into the Unknown",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 9,
+          "episode": 10,
+          "title": "Chapter 10: The Unknown",
+          "second_episode": null,
+          "second_title": null
+        },
+        {
+          "index": 10,
+          "episode": null,
+          "title": "Tome of the Unknown (Pilot)",
+          "second_episode": null,
+          "second_title": null,
+          "is_extra": true
+        },
+        {
+          "index": 11,
+          "episode": null,
+          "title": "Behind the Scenes / Special Feature",
+          "second_episode": null,
+          "second_title": null,
+          "is_extra": true
+        }
+      ]
+    }
+  }
+}
