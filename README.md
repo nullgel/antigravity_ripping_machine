@@ -5,6 +5,22 @@ Antigravity Ripping Machine (AGRM) is a containerized optical disc ingestion, tr
 
 ---
 
+## Screenshots
+
+### Multi-Drive Optical Ingestion & Hybrid Transcoding Queue
+![AGRM Dashboard Overview](docs/screenshots/dashboard-overview.png)
+*Real-time optical bay telemetry (4K UHD, Blu-ray, DVD, duplicate protection) paired with concurrent NVIDIA NVENC + CPU `x265` transcoding.*
+
+### AI Review & Staging Queue
+![AGRM AI Review & Staging Queue](docs/screenshots/staging-queue.png)
+*Pre-transcode AI disc triage and Gemini multimodal episode verification with 1-click Plex export, movie/TV assignment, and chapter splitting.*
+
+### Distributed Cluster & Thermal Telemetry
+![AGRM Cluster Systems & Thermal Telemetry](docs/screenshots/cluster-telemetry.png)
+*Live CPU, GPU/NVENC, memory, and thermal monitoring across the primary controller and remote SSH `x265` worker nodes.*
+
+---
+
 ## Key Features
 
 * **Optical Ingestion Drives (Multi-Drive Support)**: Auto-discovers `/dev/sr*` optical drives, tracks tray status and spindle read speeds, supports custom drive labels, throttles read speed to reduce thermal droop/vibration, and auto-recovers stuck drive states on startup.
@@ -35,6 +51,8 @@ antigravity-ripping-machine/
 │   ├── Dockerfile             # Multi-stage production container (with MakeMKV & HandBrake)
 │   ├── docker-compose.yml     # Compose definition
 │   └── entrypoint.sh          # Device permissions & server startup
+├── docs/
+│   └── screenshots/           # Dashboard screenshots for README documentation
 ├── scripts/                   # Utility scripts (telemetry monitor, boxset builders)
 ├── tests/                     # Pytest automated test suite
 ├── .env.example               # Example environment configuration
