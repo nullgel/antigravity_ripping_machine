@@ -235,6 +235,7 @@ class SettingsUpdateRequest(BaseModel):
     max_concurrent_transcodes: Optional[int] = None
     max_cpu_transcodes: Optional[int] = None
     max_gpu_transcodes: Optional[int] = None
+    local_cpu_enabled: Optional[bool] = None
     remote_transcode_nodes: Optional[list[dict]] = None
     exclude_extras: Optional[bool] = None
     skip_play_all_tracks: Optional[bool] = None
@@ -439,6 +440,11 @@ class ClusterNodeStatus(BaseModel):
 class ClusterTelemetryResponse(BaseModel):
     updated_at: str
     nodes: list[ClusterNodeStatus]
+
+
+class ClusterNodeToggleRequest(BaseModel):
+    node_id: str
+    enabled: bool
 
 
 

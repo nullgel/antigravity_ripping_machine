@@ -819,6 +819,145 @@ async def test_set_cpu_concurrency_shrink_and_grow_while_busy():
         assert tx._cpu_slot_queue.qsize() == 3
 
 
+@pytest.mark.asyncio
+async def test_local_cpu_disabled_mid_encode_does_not_double_book_remote_worker():
+    worker1 = {"host": "192.0.2.10", "user": "worker", "name": "Worker 1", "slots": 1, "enabled": True}
+    worker2 = {"host": "192.0.2.11", "user": "worker", "name": "Worker 2", "slots": 1, "enabled": True}
+
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(encoder_type="cpu", max_cpu_transcodes=3, remote_nodes=[worker1, worker2])
+        # Acquire all 3 slots (local + worker1 + worker2)
+        in_flight = [await tx._acquire_cpu_slot() for _ in range(3)]
+        assert tx._cpu_slot_queue.qsize() == 0
+
+        # Turn controller CPU off and shrink concurrency to 2 while worker1 & worker2 are still busy
+        tx.set_local_cpu_enabled(False)
+        tx.set_cpu_concurrency(2)
+        assert len(tx._cpu_slots) == 2
+        assert all(s["remote"] is True for s in tx._cpu_slots)
+        assert tx._cpu_slot_queue.qsize() == 0
+
+        # Controller finishes: still 2 remote encodes in-flight -> queue must remain empty
+        local_slot = next(s for s in in_flight if not s["remote"])
+        remote_slots = [s for s in in_flight if s["remote"]]
+        tx._release_cpu_slot(local_slot)
+        assert tx._cpu_slot_queue.qsize() == 0
+
+        # Worker 1 finishes while Worker 2 is still busy -> replacement slot must pick Worker 1, NOT Worker 2
+        tx._release_cpu_slot(remote_slots[0])
+        assert tx._cpu_slot_queue.qsize() == 1
+        queued = await tx._acquire_cpu_slot()
+        assert queued["host"] == remote_slots[0]["host"]
+
+        tx._release_cpu_slot(remote_slots[1])
+        tx._release_cpu_slot(queued)
+        assert tx._cpu_slot_queue.qsize() == 2
+
+
+@pytest.mark.asyncio
+async def test_local_cpu_disabled_skips_local_fallback_on_remote_failure(tmp_path):
+    worker1 = {
+        "host": "192.0.2.20",
+        "user": "worker",
+        "name": "Worker C",
+        "slots": 1,
+        "work_dir": "/tmp/agrm-worker",
+        "container": "agrm-handbrake-worker",
+        "enabled": True,
+    }
+    worker2 = {
+        "host": "192.0.2.22",
+        "user": "worker",
+        "name": "Worker A",
+        "slots": 1,
+        "work_dir": "/tmp/agrm-worker",
+        "container": "agrm-handbrake-worker",
+        "enabled": True,
+    }
+
+    in_file = tmp_path / "in.mkv"
+    out_file = tmp_path / "out.mkv"
+    in_file.write_bytes(b"raw")
+
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        # 1. Failover to remaining healthy remote worker without touching local CPU
+        tx = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=2,
+            remote_nodes=[worker1, worker2],
+            local_cpu_enabled=False,
+        )
+
+        local_called = False
+
+        async def fake_local(*args, **kwargs):
+            nonlocal local_called
+            local_called = True
+            return out_file
+
+        async def fake_exec(*args, **kwargs):
+            from pathlib import Path
+            proc = AsyncMock()
+            cmd_str = " ".join(str(a) for a in args)
+            if "192.0.2.20" in cmd_str:
+                proc.returncode = 255
+                proc.communicate = AsyncMock(return_value=(b"Connection refused", b""))
+                proc.wait = AsyncMock(return_value=255)
+            elif args[0] == "scp" and str(args[-1]).endswith(".mkv.part"):
+                Path(args[-1]).write_bytes(b"remote22-hevc")
+                proc.returncode = 0
+                proc.communicate = AsyncMock(return_value=(b"", b""))
+            elif args[0] == "ssh" and "sudo docker exec -i" in cmd_str:
+                proc.returncode = 0
+                proc.stdout.readline.side_effect = [
+                    b"Encoding: task 1 of 1, 100.0 % (80.0 fps, avg 80.0 fps, ETA 00h00m00s)\n",
+                    b"",
+                ]
+                proc.wait = AsyncMock(return_value=0)
+            else:
+                proc.returncode = 0
+                proc.communicate = AsyncMock(return_value=(b"", b""))
+                proc.wait = AsyncMock(return_value=0)
+            return proc
+
+        with patch.object(tx, "_transcode_local", side_effect=fake_local), \
+             patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+            res = await tx.transcode_track(in_file, out_file, preset="H.265 MKV 1080p30")
+
+        assert res == out_file
+        assert out_file.read_bytes() == b"remote22-hevc"
+        assert local_called is False
+
+        # 2. If all enabled remote workers fail while controller CPU is disabled, raise instead of running locally
+        tx_single = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=1,
+            remote_nodes=[worker1],
+            local_cpu_enabled=False,
+        )
+        local_called_single = False
+
+        async def fake_local_single(*args, **kwargs):
+            nonlocal local_called_single
+            local_called_single = True
+            return out_file
+
+        async def fake_exec_all_fail(*args, **kwargs):
+            proc = AsyncMock()
+            proc.returncode = 255
+            proc.communicate = AsyncMock(return_value=(b"Connection refused", b""))
+            proc.wait = AsyncMock(return_value=255)
+            return proc
+
+        with patch.object(tx_single, "_transcode_local", side_effect=fake_local_single), \
+             patch("asyncio.create_subprocess_exec", side_effect=fake_exec_all_fail):
+            with pytest.raises(RuntimeError, match="local controller CPU is disabled"):
+                await tx_single.transcode_track(in_file, out_file, preset="H.265 MKV 1080p30")
+
+        assert local_called_single is False
+        assert tx_single._cpu_slot_queue.qsize() == 1
+
+
 
 
 

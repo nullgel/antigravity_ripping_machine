@@ -99,6 +99,7 @@ class HandBrakeTranscoder:
         remote_nodes: Optional[list[dict]] = None,
         ssh_key_path: str = "/config/ssh/id_ed25519",
         remote_failure_cooldown_sec: float = 120.0,
+        local_cpu_enabled: bool = True,
     ):
         self.handbrake_bin = handbrake_bin
         self.encoder_type = encoder_type.lower()
@@ -106,6 +107,7 @@ class HandBrakeTranscoder:
         self.max_concurrent_transcodes = max_concurrent_transcodes
         self.max_cpu_transcodes = max_cpu_transcodes if max_cpu_transcodes is not None else max_concurrent_transcodes
         self.max_gpu_transcodes = max_gpu_transcodes if max_gpu_transcodes is not None else max_concurrent_transcodes
+        self.local_cpu_enabled = bool(local_cpu_enabled)
         self.audio_passthrough = audio_passthrough
         self._active_processes: dict[str, asyncio.subprocess.Process] = {}
         self._active_node_jobs: dict[str, int] = {}
@@ -153,10 +155,25 @@ class HandBrakeTranscoder:
         self._semaphore = self._gpu_semaphore
         self.salvage_ripper = HandBrakeSalvageRipper(self)
 
+    @staticmethod
+    def _slot_identity(slot: dict) -> tuple:
+        if slot.get("remote"):
+            return ("remote", slot.get("host"), slot.get("host_slot_idx", 0))
+        return ("local", slot.get("slot_id"))
+
     def _create_slot(self, slot_id: int) -> dict:
-        num_local = len(self._numa_nodes) if self._has_numa else 1
+        num_local = (len(self._numa_nodes) if self._has_numa else 1) if self.local_cpu_enabled else 0
         if self._remote_slot_templates and slot_id >= num_local:
             remote_idx = slot_id - num_local
+            if not self.local_cpu_enabled:
+                tmpl = self._remote_slot_templates[remote_idx % len(self._remote_slot_templates)]
+                return {
+                    "slot_id": slot_id,
+                    "node_id": None,
+                    "cpulist": None,
+                    "pool_spec": None,
+                    **tmpl,
+                }
             if remote_idx < len(self._remote_slot_templates):
                 tmpl = self._remote_slot_templates[remote_idx]
                 return {
@@ -187,9 +204,15 @@ class HandBrakeTranscoder:
             "remote": False,
         }
 
+    def _effective_cpu_slot_budget(self, limit: int) -> int:
+        if not self.local_cpu_enabled and self._remote_slot_templates:
+            return max(1, min(limit, len(self._remote_slot_templates)))
+        return max(1, limit)
+
     def _init_cpu_slots(self, limit: int) -> None:
         self._slot_generation += 1
-        self._cpu_slots = [self._create_slot(i) for i in range(limit)]
+        effective_limit = self._effective_cpu_slot_budget(limit)
+        self._cpu_slots = [self._create_slot(i) for i in range(effective_limit)]
         for slot in self._cpu_slots:
             self._slot_gen_by_obj[id(slot)] = self._slot_generation
 
@@ -203,13 +226,13 @@ class HandBrakeTranscoder:
         self._queued_current_slot_ids.clear()
 
         in_flight_count = len(self._in_flight_cpu_slots)
-        busy_slot_ids = {s.get("slot_id") for s in self._in_flight_cpu_slots.values()}
-        available_budget = max(0, limit - in_flight_count)
+        busy_slot_identities = {self._slot_identity(s) for s in self._in_flight_cpu_slots.values()}
+        available_budget = max(0, effective_limit - in_flight_count)
 
         ordered_candidates = [
-            s for s in self._cpu_slots if s.get("slot_id") not in busy_slot_ids
+            s for s in self._cpu_slots if self._slot_identity(s) not in busy_slot_identities
         ] + [
-            s for s in self._cpu_slots if s.get("slot_id") in busy_slot_ids
+            s for s in self._cpu_slots if self._slot_identity(s) in busy_slot_identities
         ]
         for slot in ordered_candidates:
             if len(self._queued_current_slot_ids) >= available_budget:
@@ -227,10 +250,11 @@ class HandBrakeTranscoder:
             if not isinstance(node, dict) or not node.get("enabled", True):
                 continue
             slot_count = max(1, int(node.get("slots", 1) or 1))
-            for _ in range(slot_count):
+            for slot_idx in range(slot_count):
                 templates.append({
                     "remote": True,
                     "host": node["host"],
+                    "host_slot_idx": slot_idx,
                     "user": node.get("user") or os.getenv("AGRM_REMOTE_USER", "root"),
                     "name": node.get("name") or node["host"],
                     "work_dir": node.get("work_dir") or "/tmp/agrm-worker",
@@ -238,6 +262,15 @@ class HandBrakeTranscoder:
                     "encopts": node.get("encopts"),
                 })
         return templates
+
+    def set_local_cpu_enabled(self, enabled: bool) -> None:
+        """Enables or pauses local controller CPU slots and refreshes the CPU slot pool."""
+        next_val = bool(enabled)
+        if next_val == self.local_cpu_enabled:
+            return
+        self.local_cpu_enabled = next_val
+        logger.info("Controller local CPU transcoding %s", "enabled" if next_val else "disabled")
+        self._init_cpu_slots(self.max_cpu_transcodes)
 
     def set_remote_nodes(self, remote_nodes: Optional[list[dict]]) -> None:
         """Dynamically updates remote CPU transcode nodes and refreshes the CPU slot pool."""
@@ -370,21 +403,26 @@ class HandBrakeTranscoder:
         self._in_flight_cpu_slots[id(slot)] = slot
 
     def _enqueue_replacement_slot_if_needed(self) -> None:
-        while len(self._in_flight_cpu_slots) + self._cpu_slot_queue.qsize() < self.max_cpu_transcodes:
-            current_in_flight_ids = {
-                s.get("slot_id")
+        slot_budget = (
+            min(self.max_cpu_transcodes, len(self._cpu_slots))
+            if self._cpu_slots
+            else self.max_cpu_transcodes
+        )
+        while len(self._in_flight_cpu_slots) + self._cpu_slot_queue.qsize() < slot_budget:
+            current_in_flight_identities = {
+                self._slot_identity(s)
                 for obj_id, s in self._in_flight_cpu_slots.items()
                 if self._slot_gen_by_obj.get(obj_id) == self._slot_generation
             }
-            all_in_flight_ids = {s.get("slot_id") for s in self._in_flight_cpu_slots.values()}
+            all_in_flight_identities = {self._slot_identity(s) for s in self._in_flight_cpu_slots.values()}
             eligible = [
                 s for s in self._cpu_slots
                 if s.get("slot_id") not in self._queued_current_slot_ids
-                and s.get("slot_id") not in current_in_flight_ids
+                and self._slot_identity(s) not in current_in_flight_identities
             ]
             if not eligible:
                 break
-            preferred = [s for s in eligible if s.get("slot_id") not in all_in_flight_ids]
+            preferred = [s for s in eligible if self._slot_identity(s) not in all_in_flight_identities]
             next_slot = preferred[0] if preferred else eligible[0]
             self._queued_current_slot_ids.add(next_slot["slot_id"])
             self._cpu_slot_queue.put_nowait(next_slot)
@@ -446,9 +484,14 @@ class HandBrakeTranscoder:
     def _release_cpu_slot(self, slot: dict) -> None:
         self._in_flight_cpu_slots.pop(id(slot), None)
         gen = self._slot_gen_by_obj.get(id(slot))
+        slot_budget = (
+            min(self.max_cpu_transcodes, len(self._cpu_slots))
+            if self._cpu_slots
+            else self.max_cpu_transcodes
+        )
         if (
             gen == self._slot_generation
-            and len(self._in_flight_cpu_slots) + self._cpu_slot_queue.qsize() < self.max_cpu_transcodes
+            and len(self._in_flight_cpu_slots) + self._cpu_slot_queue.qsize() < slot_budget
             and slot.get("slot_id") not in self._queued_current_slot_ids
         ):
             self._queued_current_slot_ids.add(slot["slot_id"])
@@ -992,6 +1035,20 @@ class HandBrakeTranscoder:
                             "Remote worker %s failed (%s); failing over to %s",
                             failed_slot_for_ui.get("name"), err, target_name,
                         )
+                    elif not self.local_cpu_enabled:
+                        other_remote_hosts = {
+                            t.get("host") for t in self._remote_slot_templates if t.get("host")
+                        } - failed_hosts
+                        if other_remote_hosts:
+                            logger.warning(
+                                "Remote worker %s failed (%s); local controller CPU is disabled — waiting for another remote worker",
+                                failed_slot_for_ui.get("name"), err,
+                            )
+                            slot = await self._acquire_cpu_slot(exclude_hosts=failed_hosts)
+                        else:
+                            raise RuntimeError(
+                                f"All enabled remote CPU workers failed and local controller CPU is disabled (last error: {err})"
+                            ) from err
                     else:
                         logger.warning(
                             "Remote worker %s failed (%s); falling back to local CPU encode",

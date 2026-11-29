@@ -14,6 +14,7 @@ import {
   PauseCircle,
 } from 'lucide-react';
 import GpuCardIcon from './icons/GpuCardIcon';
+import { toggleClusterNodeApi } from '../api/agrmApi';
 
 function getTempColorClass(temp, warnAt = 75, critAt = 85) {
   if (temp === null || temp === undefined) return 'text-slate-400';
@@ -41,12 +42,40 @@ function formatUpdatedTime(isoString) {
   }
 }
 
-export default function ClusterTelemetryModal({ isOpen, onClose, cpuInfo, gpuInfo, settings }) {
+export default function ClusterTelemetryModal({ isOpen, onClose, cpuInfo, gpuInfo, settings, onSettingsChange }) {
   const [clusterData, setClusterData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [togglingNodeId, setTogglingNodeId] = useState(null);
   const [error, setError] = useState(null);
   const inFlightRef = useRef(false);
+
+  const handleToggleNode = async (node) => {
+    const nodeId = node.role === 'controller' ? 'controller' : (node.host || node.name || node.id);
+    if (!nodeId || togglingNodeId !== null) return;
+    const nextEnabled = node.enabled === false;
+    setTogglingNodeId(nodeId);
+    try {
+      const res = await toggleClusterNodeApi(nodeId, nextEnabled);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || `Failed to toggle ${node.name || nodeId}`);
+      }
+      if (data.cluster) {
+        setClusterData(data.cluster);
+      } else {
+        await fetchCluster({ force: true });
+      }
+      if (data.settings && onSettingsChange) {
+        onSettingsChange(data.settings);
+      }
+      setError(null);
+    } catch (err) {
+      setError(err?.message || 'Failed to update processor state');
+    } finally {
+      setTogglingNodeId(null);
+    }
+  };
 
   const fetchCluster = async ({ force = false, manual = false } = {}) => {
     if (inFlightRef.current && !force) return;
@@ -93,15 +122,16 @@ export default function ClusterTelemetryModal({ isOpen, onClose, cpuInfo, gpuInf
 
   // Fallback node list while initial fetch completes using known local telemetry + settings
   const fallbackNodes = (() => {
+    const localCpuEnabled = settings?.local_cpu_enabled !== false;
     const list = [
       {
         id: 'controller',
         name: 'Primary Controller',
         host: 'localhost',
         role: 'controller',
-        enabled: true,
+        enabled: localCpuEnabled,
         online: Boolean(cpuInfo),
-        status: cpuInfo ? 'online' : 'offline',
+        status: !localCpuEnabled ? 'disabled' : (cpuInfo ? 'online' : 'offline'),
         model: cpuInfo?.model || 'CPU',
         cores: cpuInfo?.cores || 1,
         utilization: cpuInfo?.utilization ?? null,
@@ -134,6 +164,8 @@ export default function ClusterTelemetryModal({ isOpen, onClose, cpuInfo, gpuInf
   })();
 
   const nodes = Array.isArray(clusterData?.nodes) ? clusterData.nodes : fallbackNodes;
+  const enabledNodes = nodes.filter(n => n.enabled !== false);
+  const onlineEnabledNodes = enabledNodes.filter(n => n.online);
   const onlineNodes = nodes.filter(n => n.online);
   const totalCores = onlineNodes.reduce((sum, n) => sum + (Number(n.cores) || 0), 0);
   const cpuTemps = onlineNodes.map(n => n.temp).filter(t => typeof t === 'number' && t > 0);
@@ -163,7 +195,7 @@ export default function ClusterTelemetryModal({ isOpen, onClose, cpuInfo, gpuInf
                 Cluster Systems & Thermal Telemetry
               </h2>
               <p className="text-xs text-slate-400">
-                {onlineNodes.length}/{nodes.length} systems online
+                {onlineEnabledNodes.length}/{enabledNodes.length} enabled online
                 {totalCores > 0 ? ` • ${totalCores} total CPU threads` : ''}
                 {clusterData?.updated_at ? ` • Updated ${formatUpdatedTime(clusterData.updated_at)}` : ''}
               </p>
@@ -194,10 +226,10 @@ export default function ClusterTelemetryModal({ isOpen, onClose, cpuInfo, gpuInf
         {/* Summary Strip */}
         <div className="px-6 py-3 border-b border-slate-800/70 bg-slate-950/60 grid grid-cols-2 sm:grid-cols-4 gap-3 shrink-0">
           <div className="px-3 py-2 rounded-xl bg-slate-900/80 border border-slate-800/90">
-            <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">Online Systems</div>
+            <div className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">Enabled CPUs</div>
             <div className="text-sm sm:text-base font-bold font-mono text-white mt-0.5">
-              <span className={onlineNodes.length === nodes.filter(n => n.enabled).length ? 'text-emerald-400' : 'text-amber-400'}>
-                {onlineNodes.length}
+              <span className={onlineEnabledNodes.length === enabledNodes.length ? 'text-emerald-400' : 'text-amber-400'}>
+                {enabledNodes.length}
               </span>
               <span className="text-slate-500"> / {nodes.length}</span>
             </div>
@@ -245,10 +277,14 @@ export default function ClusterTelemetryModal({ isOpen, onClose, cpuInfo, gpuInf
 
           {nodes.map((node) => {
             const isController = node.role === 'controller';
+            const nodeToggleKey = isController ? 'controller' : (node.host || node.name || node.id);
             const displayTitle = isController ? node.name : (node.hostname || node.name || node.host);
             const isOnline = Boolean(node.online);
-            const isDisabled = node.status === 'disabled' || node.enabled === false;
+            const isEnabled = node.enabled !== false;
+            const isDisabled = node.status === 'disabled' || !isEnabled;
             const isProbing = node.status === 'probing';
+            const isLastEnabled = isEnabled && enabledNodes.length <= 1;
+            const isToggling = togglingNodeId === nodeToggleKey;
             const cpuPct = typeof node.utilization === 'number' ? node.utilization : null;
             const memUsed = typeof node.memory_used_gb === 'number' ? node.memory_used_gb : null;
             const memTotal = typeof node.memory_total_gb === 'number' && node.memory_total_gb > 0 ? node.memory_total_gb : null;
@@ -258,7 +294,7 @@ export default function ClusterTelemetryModal({ isOpen, onClose, cpuInfo, gpuInf
               <div
                 key={node.id || node.host || node.name}
                 className={`rounded-xl border p-4 transition-colors ${
-                  isOnline
+                  isOnline && !isDisabled
                     ? node.active_encodes > 0
                       ? 'bg-slate-950/80 border-yellow-500/40 ring-1 ring-yellow-500/20'
                       : 'bg-slate-950/70 border-slate-800/90'
@@ -298,7 +334,7 @@ export default function ClusterTelemetryModal({ isOpen, onClose, cpuInfo, gpuInf
                     </div>
                   </div>
 
-                  {/* Status / Active Badge */}
+                  {/* Status / Active Badge & Processor Toggle */}
                   <div className="flex items-center space-x-2 shrink-0">
                     {node.active_encodes > 0 && (
                       <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-yellow-500/15 text-yellow-300 border border-yellow-500/30">
@@ -309,7 +345,9 @@ export default function ClusterTelemetryModal({ isOpen, onClose, cpuInfo, gpuInf
                     <span
                       className={`inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
                         isDisabled
-                          ? 'bg-slate-800/80 text-slate-400 border-slate-700'
+                          ? (isController && isOnline
+                              ? 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+                              : 'bg-slate-800/80 text-slate-400 border-slate-700')
                           : isProbing
                           ? 'bg-slate-800 text-slate-300 border-slate-700'
                           : isOnline
@@ -325,16 +363,50 @@ export default function ClusterTelemetryModal({ isOpen, onClose, cpuInfo, gpuInf
                         <AlertCircle className="w-3 h-3" />
                       )}
                       <span>
-                        {isDisabled ? 'Disabled' : isProbing ? 'Probing...' : isOnline ? 'Online' : 'Offline'}
+                        {isDisabled
+                          ? (isController && isOnline ? 'CPU Paused' : 'Disabled')
+                          : isProbing
+                          ? 'Probing...'
+                          : isOnline
+                          ? 'Online'
+                          : 'Offline'}
                       </span>
                     </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={isEnabled}
+                      aria-label={`Toggle CPU x265 transcoding on ${displayTitle}`}
+                      disabled={isLastEnabled || togglingNodeId !== null}
+                      onClick={() => handleToggleNode(node)}
+                      title={
+                        isLastEnabled
+                          ? 'At least one CPU processor must remain enabled'
+                          : isEnabled
+                          ? `Disable CPU x265 transcoding on ${displayTitle} (in-flight encodes will finish gracefully)`
+                          : `Enable CPU x265 transcoding on ${displayTitle}`
+                      }
+                      className={`relative inline-flex h-5 w-9 flex-shrink-0 items-center rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-brand-500/50 ${
+                        isToggling
+                          ? 'opacity-60 cursor-wait'
+                          : isLastEnabled
+                          ? 'opacity-45 cursor-not-allowed'
+                          : 'cursor-pointer'
+                      } ${isEnabled ? 'bg-emerald-500' : 'bg-slate-700'}`}
+                    >
+                      <span
+                        className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                          isEnabled ? 'translate-x-4' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
                   </div>
                 </div>
 
                 {/* Metrics Row */}
                 {isOnline ? (
                   <div className="mt-3.5 space-y-3">
-                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
+                    <div className={`grid grid-cols-1 sm:grid-cols-12 gap-3 items-center ${isDisabled ? 'opacity-60' : ''}`}>
                       {/* CPU Usage Bar */}
                       <div className="sm:col-span-5">
                         <div className="flex items-center justify-between text-xs mb-1">
@@ -472,7 +544,7 @@ export default function ClusterTelemetryModal({ isOpen, onClose, cpuInfo, gpuInf
         {/* Footer */}
         <div className="px-6 py-3.5 border-t border-slate-800/80 bg-slate-900/80 flex items-center justify-between shrink-0">
           <div className="text-xs text-slate-500">
-            Auto-refreshes every 3s while open • CPU sensors via <span className="font-mono text-slate-400">coretemp / hwmon</span>
+            Toggle any processor off to stop new CPU x265 jobs (in-flight encodes finish gracefully) • Auto-refreshes every 3s
           </div>
           <button
             type="button"

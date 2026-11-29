@@ -343,6 +343,7 @@ class ClusterTelemetryCollector:
         self,
         local_slots: int,
         active_encodes: int,
+        local_cpu_enabled: bool = True,
     ) -> dict[str, Any]:
         cpu_data: Optional[dict[str, Any]] = None
         gpu_data: Optional[dict[str, Any]] = None
@@ -398,9 +399,9 @@ class ClusterTelemetryCollector:
             "host": hostname,
             "hostname": hostname,
             "role": "controller",
-            "enabled": True,
+            "enabled": bool(local_cpu_enabled),
             "online": True,
-            "status": "online",
+            "status": "online" if local_cpu_enabled else "disabled",
             "model": model,
             "cores": cores,
             "utilization": utilization,
@@ -515,6 +516,7 @@ class ClusterTelemetryCollector:
         remote_nodes: Optional[list[dict[str, Any]]] = None,
         transcoder: Optional[Any] = None,
         force_refresh: bool = False,
+        local_cpu_enabled: bool = True,
     ) -> dict[str, Any]:
         """Returns live telemetry for the controller node plus all configured remote worker nodes."""
         async with self._lock:
@@ -531,19 +533,23 @@ class ClusterTelemetryCollector:
             if transcoder is not None:
                 if hasattr(transcoder, "get_active_node_jobs"):
                     node_jobs = transcoder.get_active_node_jobs()
+                numa_nodes = getattr(transcoder, "_numa_nodes", None)
                 cpu_slots = getattr(transcoder, "_cpu_slots", None)
-                if isinstance(cpu_slots, list) and cpu_slots:
+                if getattr(transcoder, "_has_numa", False) and numa_nodes:
+                    local_slots = max(1, len(numa_nodes))
+                elif isinstance(cpu_slots, list) and cpu_slots:
                     local_count = sum(1 for s in cpu_slots if not s.get("remote"))
                     if local_count > 0:
                         local_slots = local_count
-                elif getattr(transcoder, "_numa_nodes", None):
-                    local_slots = max(1, len(transcoder._numa_nodes))
+                elif numa_nodes:
+                    local_slots = max(1, len(numa_nodes))
 
             nodes_cfg = [n for n in (remote_nodes or []) if isinstance(n, dict)]
             tasks = [
                 self._collect_local_controller(
                     local_slots=local_slots,
                     active_encodes=int(node_jobs.get("controller", 0)),
+                    local_cpu_enabled=local_cpu_enabled,
                 )
             ]
             for node in nodes_cfg:

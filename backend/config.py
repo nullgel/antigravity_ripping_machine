@@ -32,20 +32,26 @@ def _count_enabled_remote_slots(remote_nodes: Optional[list[dict]] = None) -> in
     return total
 
 
-def _detect_numa_nodes_count(remote_nodes: Optional[list[dict]] = None) -> int:
-    local_numa = _detect_local_numa_nodes_count()
+def _detect_numa_nodes_count(
+    remote_nodes: Optional[list[dict]] = None,
+    local_cpu_enabled: bool = True,
+) -> int:
+    local_numa = _detect_local_numa_nodes_count() if local_cpu_enabled else 0
     remote_slots = _count_enabled_remote_slots(remote_nodes)
-    return local_numa + remote_slots
+    return max(1, local_numa + remote_slots)
 
 
-def _detect_default_cpu_transcodes(remote_nodes: Optional[list[dict]] = None) -> int:
+def _detect_default_cpu_transcodes(
+    remote_nodes: Optional[list[dict]] = None,
+    local_cpu_enabled: bool = True,
+) -> int:
     env_val = os.getenv("MAX_CPU_TRANSCODES")
     if env_val:
         try:
             return int(env_val)
         except ValueError:
             pass
-    numa = _detect_numa_nodes_count(remote_nodes)
+    numa = _detect_numa_nodes_count(remote_nodes, local_cpu_enabled=local_cpu_enabled)
     return numa if numa >= 2 else 2
 
 
@@ -90,6 +96,7 @@ class AGRMSettings(BaseModel):
     max_concurrent_transcodes: int = int(os.getenv("MAX_CONCURRENT_TRANSCODES", "3"))
     max_cpu_transcodes: int = Field(default_factory=_detect_default_cpu_transcodes)
     max_gpu_transcodes: int = int(os.getenv("MAX_GPU_TRANSCODES", "3"))
+    local_cpu_enabled: bool = True
     numa_nodes_count: int = Field(default_factory=_detect_numa_nodes_count)
     remote_transcode_nodes: list[dict] = Field(
         default_factory=lambda: [dict(n) for n in DEFAULT_REMOTE_TRANSCODE_NODES]
@@ -144,11 +151,16 @@ def load_settings() -> AGRMSettings:
             print(f"Warning: Failed to parse {yaml_file}: {e}")
 
     remote_nodes = data.get("remote_transcode_nodes")
+    local_cpu_enabled = bool(data.get("local_cpu_enabled", True))
     if "max_concurrent_transcodes" in data:
         data.setdefault("max_gpu_transcodes", data["max_concurrent_transcodes"])
     if "max_cpu_transcodes" not in data:
-        data["max_cpu_transcodes"] = _detect_default_cpu_transcodes(remote_nodes)
-    data["numa_nodes_count"] = _detect_numa_nodes_count(remote_nodes)
+        data["max_cpu_transcodes"] = _detect_default_cpu_transcodes(
+            remote_nodes, local_cpu_enabled=local_cpu_enabled
+        )
+    data["numa_nodes_count"] = _detect_numa_nodes_count(
+        remote_nodes, local_cpu_enabled=local_cpu_enabled
+    )
 
     # Allow local paths when running outside container
     if not os.path.exists("/config"):

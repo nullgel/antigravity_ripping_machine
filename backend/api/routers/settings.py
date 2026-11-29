@@ -90,10 +90,23 @@ async def update_settings(req: SettingsUpdateRequest):
         api.settings.max_gpu_transcodes = req.max_concurrent_transcodes
         api.save_settings(api.settings)
         api.transcoder.set_concurrency(req.max_concurrent_transcodes)
-    if req.remote_transcode_nodes is not None:
-        api.settings.numa_nodes_count = _detect_numa_nodes_count(api.settings.remote_transcode_nodes)
+    if req.remote_transcode_nodes is not None or req.local_cpu_enabled is not None:
+        api.settings.numa_nodes_count = _detect_numa_nodes_count(
+            api.settings.remote_transcode_nodes,
+            local_cpu_enabled=getattr(api.settings, "local_cpu_enabled", True),
+        )
+        if req.local_cpu_enabled is not None:
+            api.transcoder.set_local_cpu_enabled(bool(api.settings.local_cpu_enabled))
         if api.settings.remote_transcode_nodes != prev_remote_nodes:
             api.transcoder.set_remote_nodes(api.settings.remote_transcode_nodes)
+        if req.max_cpu_transcodes is None:
+            clamped_cpu = max(
+                1,
+                min(int(getattr(api.settings, "max_cpu_transcodes", 1) or 1), api.settings.numa_nodes_count),
+            )
+            api.settings.max_cpu_transcodes = clamped_cpu
+            api.transcoder.set_cpu_concurrency(clamped_cpu)
+        api.cluster_telemetry._cached_response = None
         api.save_settings(api.settings)
     if req.max_cpu_transcodes is not None:
         if getattr(api.settings, "numa_nodes_count", 1) > 1:

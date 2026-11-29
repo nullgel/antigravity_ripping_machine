@@ -3,9 +3,11 @@ import json
 import logging
 from pathlib import Path
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 
-from backend.api.schemas import ClusterTelemetryResponse, JobResponse
+from backend.api.schemas import ClusterNodeToggleRequest, ClusterTelemetryResponse, JobResponse
+from backend.api.security import mask_settings
+from backend.config import _count_enabled_remote_slots, _detect_local_numa_nodes_count
 
 logger = logging.getLogger("agrm.api.system")
 
@@ -211,6 +213,11 @@ async def get_cpu_status():
     }
 
 
+def _enabled_cpu_capacity(local_cpu_enabled: bool, remote_nodes: list[dict]) -> int:
+    local_slots = _detect_local_numa_nodes_count() if local_cpu_enabled else 0
+    return local_slots + _count_enabled_remote_slots(remote_nodes)
+
+
 @router.get("/api/cluster/telemetry", response_model=ClusterTelemetryResponse)
 async def get_cluster_telemetry(force: bool = False):
     """Returns live CPU usage, temperature, RAM, and load metrics across controller and worker nodes."""
@@ -219,4 +226,82 @@ async def get_cluster_telemetry(force: bool = False):
         remote_nodes=getattr(api.settings, "remote_transcode_nodes", None),
         transcoder=api.transcoder,
         force_refresh=force,
+        local_cpu_enabled=getattr(api.settings, "local_cpu_enabled", True),
     )
+
+
+@router.post("/api/cluster/nodes/toggle")
+async def toggle_cluster_node(req: ClusterNodeToggleRequest):
+    """Enables or pauses CPU x265 transcoding on the controller or a remote worker node."""
+    api = _api()
+    cur_local_enabled = bool(getattr(api.settings, "local_cpu_enabled", True))
+    cur_remote_nodes = [
+        dict(n)
+        for n in (getattr(api.settings, "remote_transcode_nodes", None) or [])
+        if isinstance(n, dict)
+    ]
+    old_capacity = max(1, _enabled_cpu_capacity(cur_local_enabled, cur_remote_nodes))
+
+    new_local_enabled = cur_local_enabled
+    new_remote_nodes = [dict(n) for n in cur_remote_nodes]
+    target_label: str | None = None
+
+    if req.node_id == "controller":
+        new_local_enabled = bool(req.enabled)
+        target_label = "Primary Controller"
+    else:
+        for node in new_remote_nodes:
+            host = str(node.get("host") or "").strip()
+            name = str(node.get("name") or "").strip()
+            if req.node_id in (host, name):
+                node["enabled"] = bool(req.enabled)
+                target_label = name or host
+                break
+
+    if target_label is None:
+        raise HTTPException(status_code=404, detail=f"Cluster node '{req.node_id}' not found.")
+
+    new_capacity = _enabled_cpu_capacity(new_local_enabled, new_remote_nodes)
+    if new_capacity < 1:
+        raise HTTPException(
+            status_code=400,
+            detail="At least one CPU processor must remain enabled in the cluster.",
+        )
+
+    delta_slots = new_capacity - old_capacity
+    current_max = int(getattr(api.settings, "max_cpu_transcodes", old_capacity) or old_capacity)
+    next_max_cpu = max(1, min(new_capacity, current_max + delta_slots))
+
+    api.settings.local_cpu_enabled = new_local_enabled
+    api.settings.remote_transcode_nodes = new_remote_nodes
+    api.settings.numa_nodes_count = new_capacity
+    api.settings.max_cpu_transcodes = next_max_cpu
+    api.save_settings(api.settings)
+
+    api.transcoder.set_local_cpu_enabled(new_local_enabled)
+    api.transcoder.set_remote_nodes(new_remote_nodes)
+    api.transcoder.set_cpu_concurrency(next_max_cpu)
+
+    api.cluster_telemetry._cached_response = None
+    api.cluster_telemetry._cached_at = 0.0
+
+    masked_settings = mask_settings(api.settings.model_dump(mode="json"))
+    await api.broadcast_ws("settings_updated", masked_settings)
+    await api.emit_log(
+        f"Cluster processor '{target_label}' {'enabled' if req.enabled else 'paused'} "
+        f"for CPU x265 transcoding (active slots: {next_max_cpu}/{new_capacity}).",
+        "info",
+    )
+    cluster_status = await api.cluster_telemetry.get_cluster_status(
+        remote_nodes=new_remote_nodes,
+        transcoder=api.transcoder,
+        force_refresh=True,
+        local_cpu_enabled=new_local_enabled,
+    )
+    return {
+        "status": "ok",
+        "node_id": req.node_id,
+        "enabled": bool(req.enabled),
+        "settings": masked_settings,
+        "cluster": cluster_status,
+    }

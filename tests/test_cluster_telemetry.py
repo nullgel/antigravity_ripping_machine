@@ -216,3 +216,105 @@ def test_cluster_telemetry_endpoint():
         _, kwargs = mock_fn.call_args
         assert kwargs["force_refresh"] is True
         assert kwargs["remote_nodes"] == settings.remote_transcode_nodes
+        assert kwargs["local_cpu_enabled"] == getattr(settings, "local_cpu_enabled", True)
+
+
+def test_cluster_toggle_controller_and_remote_workers(tmp_path):
+    from backend.api import main as api_main
+
+    orig_config_dir = api_main.settings.config_dir
+    orig_local = api_main.settings.local_cpu_enabled
+    orig_remote = [dict(n) for n in api_main.settings.remote_transcode_nodes]
+    orig_numa = api_main.settings.numa_nodes_count
+    orig_max_cpu = api_main.settings.max_cpu_transcodes
+    orig_tx = api_main.transcoder
+
+    remote_nodes = [
+        {"name": "Cold Worker 1", "host": "192.0.2.31", "user": "worker", "enabled": True, "slots": 1},
+        {"name": "Cold Worker 2", "host": "192.0.2.32", "user": "worker", "enabled": True, "slots": 1},
+    ]
+
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]), \
+         patch("backend.config._detect_local_numa_nodes_count", return_value=1), \
+         patch("backend.api.routers.system._detect_local_numa_nodes_count", return_value=1):
+        test_tx = HandBrakeTranscoder(encoder_type="cpu", max_cpu_transcodes=3, remote_nodes=remote_nodes)
+
+        async def fake_collect_status(*, remote_nodes=None, transcoder=None, force_refresh=False, local_cpu_enabled=True):
+            nodes = [
+                {
+                    "id": "controller",
+                    "name": "Primary Controller",
+                    "host": "nas-controller",
+                    "role": "controller",
+                    "enabled": bool(local_cpu_enabled),
+                    "online": True,
+                    "status": "online" if local_cpu_enabled else "disabled",
+                    "slots": 1,
+                    "active_encodes": 0,
+                }
+            ]
+            for n in remote_nodes or []:
+                nodes.append({
+                    "id": n["host"],
+                    "name": n["name"],
+                    "host": n["host"],
+                    "role": "worker",
+                    "enabled": bool(n.get("enabled", True)),
+                    "online": bool(n.get("enabled", True)),
+                    "status": "online" if n.get("enabled", True) else "disabled",
+                    "slots": 1,
+                    "active_encodes": 0,
+                })
+            return {"updated_at": "2026-11-28T23:00:00+00:00", "nodes": nodes}
+
+        try:
+            api_main.settings.config_dir = tmp_path / "cfg"
+            api_main.settings.local_cpu_enabled = True
+            api_main.settings.remote_transcode_nodes = [dict(n) for n in remote_nodes]
+            api_main.settings.numa_nodes_count = 3
+            api_main.settings.max_cpu_transcodes = 3
+            api_main.transcoder = test_tx
+
+            with patch.object(cluster_telemetry, "get_cluster_status", side_effect=fake_collect_status):
+                # 1. Disable controller CPU -> only the 2 remote workers remain active
+                res = client.post("/api/cluster/nodes/toggle", json={"node_id": "controller", "enabled": False})
+                assert res.status_code == 200
+                body = res.json()
+                assert body["settings"]["local_cpu_enabled"] is False
+                assert body["settings"]["max_cpu_transcodes"] == 2
+                assert body["settings"]["numa_nodes_count"] == 2
+                assert body["cluster"]["nodes"][0]["enabled"] is False
+                assert body["cluster"]["nodes"][0]["online"] is True
+                assert body["cluster"]["nodes"][0]["status"] == "disabled"
+                assert all(s["remote"] is True for s in test_tx._cpu_slots)
+                assert len(test_tx._cpu_slots) == 2
+
+                # 2. Disable Worker 1 -> max_cpu_transcodes shrinks 2 -> 1
+                res2 = client.post("/api/cluster/nodes/toggle", json={"node_id": "192.0.2.31", "enabled": False})
+                assert res2.status_code == 200
+                assert res2.json()["settings"]["max_cpu_transcodes"] == 1
+                assert len(test_tx._cpu_slots) == 1
+                assert test_tx._cpu_slots[0]["host"] == "192.0.2.32"
+
+                # 3. Attempting to disable the last remaining CPU processor fails with 400
+                res_err = client.post("/api/cluster/nodes/toggle", json={"node_id": "192.0.2.32", "enabled": False})
+                assert res_err.status_code == 400
+                assert api_main.settings.remote_transcode_nodes[1]["enabled"] is True
+
+                # 4. Re-enable controller CPU -> capacity & max_cpu_transcodes restore cleanly
+                res3 = client.post("/api/cluster/nodes/toggle", json={"node_id": "controller", "enabled": True})
+                assert res3.status_code == 200
+                assert res3.json()["settings"]["local_cpu_enabled"] is True
+                assert res3.json()["settings"]["max_cpu_transcodes"] == 2
+                assert len(test_tx._cpu_slots) == 2
+                assert test_tx._cpu_slots[0]["remote"] is False
+                assert test_tx._cpu_slots[1]["host"] == "192.0.2.32"
+        finally:
+            api_main.settings.config_dir = orig_config_dir
+            api_main.settings.local_cpu_enabled = orig_local
+            api_main.settings.remote_transcode_nodes = orig_remote
+            api_main.settings.numa_nodes_count = orig_numa
+            api_main.settings.max_cpu_transcodes = orig_max_cpu
+            api_main.transcoder = orig_tx
+            cluster_telemetry._cached_response = None
+            cluster_telemetry._cached_at = 0.0

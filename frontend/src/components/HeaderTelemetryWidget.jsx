@@ -5,10 +5,14 @@ import GpuCardIcon from './icons/GpuCardIcon';
 export default function HeaderTelemetryWidget({ cpuInfo, gpuInfo, settings, onOpenCluster }) {
   if (!cpuInfo && !gpuInfo) return null;
 
-  const remoteCount = Array.isArray(settings?.remote_transcode_nodes)
+  const configuredRemotes = Array.isArray(settings?.remote_transcode_nodes)
+    ? settings.remote_transcode_nodes.length
+    : 0;
+  const totalConfigured = 1 + configuredRemotes;
+  const enabledRemoteCount = Array.isArray(settings?.remote_transcode_nodes)
     ? settings.remote_transcode_nodes.filter(n => n?.enabled !== false).length
     : 0;
-  const totalSystems = 1 + remoteCount;
+  const enabledSystems = (settings?.local_cpu_enabled !== false ? 1 : 0) + enabledRemoteCount;
 
   return (
     <button
@@ -87,10 +91,12 @@ export default function HeaderTelemetryWidget({ cpuInfo, gpuInfo, settings, onOp
         })()}
       </div>
 
-      {totalSystems > 1 && (
+      {configuredRemotes > 0 && (
         <div className="pl-2.5 border-l border-slate-800 group-hover:border-slate-700 flex flex-col items-center justify-center text-slate-400 group-hover:text-brand-400 transition-colors">
           <Server className="w-3.5 h-3.5" />
-          <span className="text-[10px] font-sans font-semibold mt-0.5">{totalSystems}</span>
+          <span className="text-[10px] font-sans font-semibold mt-0.5">
+            {enabledSystems < totalConfigured ? `${enabledSystems}/${totalConfigured}` : enabledSystems}
+          </span>
         </div>
       )}
     </button>

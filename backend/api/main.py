@@ -87,6 +87,7 @@ transcoder = HandBrakeTranscoder(
     max_cpu_transcodes=getattr(settings, "max_cpu_transcodes", getattr(settings, "max_concurrent_transcodes", 3)),
     max_gpu_transcodes=getattr(settings, "max_gpu_transcodes", getattr(settings, "max_concurrent_transcodes", 3)),
     remote_nodes=getattr(settings, "remote_transcode_nodes", None),
+    local_cpu_enabled=getattr(settings, "local_cpu_enabled", True),
 )
 cluster_telemetry = ClusterTelemetryCollector(
     ssh_key_path=transcoder.ssh_key_path,

@@ -1429,6 +1429,7 @@ export default function App() {
         cpuInfo={cpuInfo}
         gpuInfo={gpuInfo}
         settings={settings}
+        onSettingsChange={setSettings}
       />
     </div>
   );
