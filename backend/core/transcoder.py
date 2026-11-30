@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 import glob
 import json
 import logging
@@ -100,6 +101,12 @@ class HandBrakeTranscoder:
         ssh_key_path: str = "/config/ssh/id_ed25519",
         remote_failure_cooldown_sec: float = 120.0,
         local_cpu_enabled: bool = True,
+        local_cpu_threads: int = 0,
+        local_cpu_encopts: str = "",
+        local_cpu_nice: int = 0,
+        thermal_guard_enabled: bool = False,
+        thermal_pause_c: int = 85,
+        thermal_resume_c: int = 75,
     ):
         self.handbrake_bin = handbrake_bin
         self.encoder_type = encoder_type.lower()
@@ -108,12 +115,20 @@ class HandBrakeTranscoder:
         self.max_cpu_transcodes = max_cpu_transcodes if max_cpu_transcodes is not None else max_concurrent_transcodes
         self.max_gpu_transcodes = max_gpu_transcodes if max_gpu_transcodes is not None else max_concurrent_transcodes
         self.local_cpu_enabled = bool(local_cpu_enabled)
+        self.local_cpu_threads = max(0, int(local_cpu_threads or 0))
+        self.local_cpu_encopts = (local_cpu_encopts or "").strip()
+        self.local_cpu_nice = max(0, min(19, int(local_cpu_nice or 0)))
+        self.thermal_guard_enabled = bool(thermal_guard_enabled)
+        self.thermal_pause_c = max(60, min(98, int(thermal_pause_c or 85)))
+        self.thermal_resume_c = max(50, min(self.thermal_pause_c - 2, int(thermal_resume_c or 75)))
         self.audio_passthrough = audio_passthrough
         self._active_processes: dict[str, asyncio.subprocess.Process] = {}
         self._active_node_jobs: dict[str, int] = {}
         self._cancelled_keys: set[str] = set()
         self.remote_failure_cooldown_sec = max(0.0, float(remote_failure_cooldown_sec))
         self._remote_node_cooldown_until: dict[str, float] = {}
+        self._thermal_paused_nodes: set[str] = set()
+        self._applied_remote_cpu_limits: dict[tuple[str, str], Optional[float]] = {}
         self._cpu_slot_released: asyncio.Event = asyncio.Event()
 
         self.remote_nodes = list(remote_nodes or [])
@@ -144,6 +159,8 @@ class HandBrakeTranscoder:
 
         self._cpu_slots: list[dict] = []
         self._cpu_slot_queue: asyncio.Queue = asyncio.Queue()
+        self._priority_cpu_waiters: deque[tuple[asyncio.Future, Optional[set[str]]]] = deque()
+        self._normal_cpu_waiters: deque[tuple[asyncio.Future, Optional[set[str]]]] = deque()
         self._slot_generation: int = 0
         self._slot_gen_by_obj: dict[int, int] = {}
         self._in_flight_cpu_slots: dict[int, dict] = {}
@@ -242,14 +259,48 @@ class HandBrakeTranscoder:
                 self._queued_current_slot_ids.add(sid)
                 self._cpu_slot_queue.put_nowait(slot)
 
+        self._dispatch_cpu_waiters()
+
     @staticmethod
-    def _build_remote_slot_templates(remote_nodes: list[dict]) -> list[dict]:
+    def _normalize_cpu_limit(val: Any) -> Optional[float]:
+        if val is None or val == "":
+            return None
+        try:
+            num = round(float(val), 2)
+            return num if num > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _normalize_x265_threads(val: Any) -> Optional[int]:
+        if val is None or val == "":
+            return None
+        try:
+            num = int(val)
+            return num if num > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _normalize_nice_level(val: Any) -> int:
+        if val is None or val == "":
+            return 0
+        try:
+            return max(0, min(19, int(val)))
+        except (TypeError, ValueError):
+            return 0
+
+    @classmethod
+    def _build_remote_slot_templates(cls, remote_nodes: list[dict]) -> list[dict]:
         """Builds normalized slot template dicts from enabled remote node configs."""
         templates: list[dict] = []
         for node in remote_nodes:
             if not isinstance(node, dict) or not node.get("enabled", True):
                 continue
             slot_count = max(1, int(node.get("slots", 1) or 1))
+            cpu_limit = cls._normalize_cpu_limit(node.get("cpu_limit"))
+            x265_threads = cls._normalize_x265_threads(node.get("x265_threads"))
+            nice_level = cls._normalize_nice_level(node.get("nice_level"))
             for slot_idx in range(slot_count):
                 templates.append({
                     "remote": True,
@@ -260,8 +311,76 @@ class HandBrakeTranscoder:
                     "work_dir": node.get("work_dir") or "/tmp/agrm-worker",
                     "container": node.get("container", "agrm-handbrake-worker"),
                     "encopts": node.get("encopts"),
+                    "cpu_limit": cpu_limit,
+                    "x265_threads": x265_threads,
+                    "nice_level": nice_level,
                 })
         return templates
+
+    def set_local_cpu_performance(
+        self,
+        threads: Optional[int] = None,
+        encopts: Optional[str] = None,
+        nice_level: Optional[int] = None,
+    ) -> None:
+        """Updates local controller CPU x265 threads, encopts, and process nice priority."""
+        if threads is not None:
+            self.local_cpu_threads = max(0, int(threads or 0))
+        if encopts is not None:
+            self.local_cpu_encopts = (encopts or "").strip()
+        if nice_level is not None:
+            self.local_cpu_nice = max(0, min(19, int(nice_level or 0)))
+
+    def set_thermal_guard(
+        self,
+        enabled: bool,
+        pause_c: Optional[int] = None,
+        resume_c: Optional[int] = None,
+    ) -> None:
+        """Configures cluster thermal hysteresis thresholds and clears pauses if disabled."""
+        self.thermal_guard_enabled = bool(enabled)
+        if pause_c is not None:
+            self.thermal_pause_c = max(60, min(98, int(pause_c)))
+        target_resume = self.thermal_resume_c if resume_c is None else int(resume_c)
+        self.thermal_resume_c = max(50, min(self.thermal_pause_c - 2, target_resume))
+        if not self.thermal_guard_enabled and self._thermal_paused_nodes:
+            self._thermal_paused_nodes.clear()
+            self._dispatch_cpu_waiters()
+            self._cpu_slot_released.set()
+
+    def get_thermal_paused_nodes(self) -> set[str]:
+        """Returns the set of node IDs currently paused due to thermal hysteresis."""
+        return set(self._thermal_paused_nodes)
+
+    def update_node_temperatures(self, temps_by_node: dict[str, Optional[int]]) -> tuple[list[str], list[str]]:
+        """Updates thermal pause/resume hysteresis state from latest node temperatures."""
+        if not self.thermal_guard_enabled:
+            if self._thermal_paused_nodes:
+                cleared = sorted(self._thermal_paused_nodes)
+                self._thermal_paused_nodes.clear()
+                self._dispatch_cpu_waiters()
+                self._cpu_slot_released.set()
+                return [], cleared
+            return [], []
+
+        newly_paused: list[str] = []
+        newly_resumed: list[str] = []
+        for node_key, temp in temps_by_node.items():
+            if not node_key or temp is None:
+                continue
+            if temp >= self.thermal_pause_c:
+                if node_key not in self._thermal_paused_nodes:
+                    self._thermal_paused_nodes.add(node_key)
+                    newly_paused.append(node_key)
+            elif temp <= self.thermal_resume_c:
+                if node_key in self._thermal_paused_nodes:
+                    self._thermal_paused_nodes.discard(node_key)
+                    newly_resumed.append(node_key)
+
+        if newly_resumed:
+            self._dispatch_cpu_waiters()
+            self._cpu_slot_released.set()
+        return newly_paused, newly_resumed
 
     def set_local_cpu_enabled(self, enabled: bool) -> None:
         """Enables or pauses local controller CPU slots and refreshes the CPU slot pool."""
@@ -391,9 +510,11 @@ class HandBrakeTranscoder:
 
     def _is_slot_blocked(self, slot: dict, exclude_hosts: Optional[set[str]] = None) -> bool:
         if not slot.get("remote"):
-            return False
+            return "controller" in self._thermal_paused_nodes
         host = slot.get("host", "")
         if exclude_hosts and host in exclude_hosts:
+            return True
+        if host in self._thermal_paused_nodes:
             return True
         return self._is_remote_host_in_cooldown(host)
 
@@ -426,6 +547,27 @@ class HandBrakeTranscoder:
             next_slot = preferred[0] if preferred else eligible[0]
             self._queued_current_slot_ids.add(next_slot["slot_id"])
             self._cpu_slot_queue.put_nowait(next_slot)
+        self._dispatch_cpu_waiters()
+
+    def _dispatch_cpu_waiters(self) -> None:
+        """Hands queued CPU slots directly to waiting futures, prioritizing failover retries."""
+        for waiter_deque in (self._priority_cpu_waiters, self._normal_cpu_waiters):
+            if not waiter_deque:
+                continue
+            remaining: deque[tuple[asyncio.Future, Optional[set[str]]]] = deque()
+            while waiter_deque:
+                fut, exclude_hosts = waiter_deque.popleft()
+                if fut.done():
+                    continue
+                if self._cpu_slot_queue.empty():
+                    remaining.append((fut, exclude_hosts))
+                    continue
+                slot = self._try_pop_healthy_cpu_slot(exclude_hosts=exclude_hosts)
+                if slot is not None:
+                    fut.set_result(slot)
+                else:
+                    remaining.append((fut, exclude_hosts))
+            waiter_deque.extend(remaining)
 
     def _try_pop_healthy_cpu_slot(self, exclude_hosts: Optional[set[str]] = None) -> Optional[dict]:
         """Attempts to pop an immediately available non-cooled-down CPU slot without blocking."""
@@ -443,43 +585,57 @@ class HandBrakeTranscoder:
             self._mark_slot_acquired(chosen)
         return chosen
 
-    async def _acquire_cpu_slot(self, exclude_hosts: Optional[set[str]] = None) -> dict:
+    async def _acquire_cpu_slot(
+        self,
+        exclude_hosts: Optional[set[str]] = None,
+        priority: bool = False,
+    ) -> dict:
         """Acquires a local NUMA or healthy remote CPU slot, skipping cooled-down workers."""
+        waiter_deque = self._priority_cpu_waiters if priority else self._normal_cpu_waiters
         while True:
-            self._cpu_slot_released.clear()
-            slot = await self._cpu_slot_queue.get()
-            if not self._is_slot_blocked(slot, exclude_hosts):
-                self._mark_slot_acquired(slot)
+            if not priority and self._priority_cpu_waiters:
+                self._dispatch_cpu_waiters()
+            slot = self._try_pop_healthy_cpu_slot(exclude_hosts=exclude_hosts)
+            if slot is not None:
                 return slot
 
-            deferred = [slot]
-            chosen: Optional[dict] = None
-            while not self._cpu_slot_queue.empty():
-                cand = self._cpu_slot_queue.get_nowait()
-                if not self._is_slot_blocked(cand, exclude_hosts):
-                    chosen = cand
-                    break
-                deferred.append(cand)
-
-            for d in deferred:
-                self._cpu_slot_queue.put_nowait(d)
-            if chosen is not None:
-                self._mark_slot_acquired(chosen)
-                return chosen
+            fut: asyncio.Future = asyncio.get_running_loop().create_future()
+            entry = (fut, exclude_hosts)
+            waiter_deque.append(entry)
 
             now = time.monotonic()
-            soonest = min(
-                (
-                    max(0.05, until - now)
-                    for host, until in self._remote_node_cooldown_until.items()
-                    if not (exclude_hosts and host in exclude_hosts)
-                ),
-                default=1.0,
-            )
+            active_cooldowns = [
+                max(0.05, until - now)
+                for host, until in self._remote_node_cooldown_until.items()
+                if not (exclude_hosts and host in exclude_hosts)
+            ]
             try:
-                await asyncio.wait_for(self._cpu_slot_released.wait(), timeout=min(1.0, soonest))
+                if active_cooldowns or self._thermal_paused_nodes:
+                    wait_timeout = min(1.0, min(active_cooldowns)) if active_cooldowns else 2.0
+                    return await asyncio.wait_for(
+                        asyncio.shield(fut),
+                        timeout=wait_timeout,
+                    )
+                return await fut
             except asyncio.TimeoutError:
-                pass
+                try:
+                    waiter_deque.remove(entry)
+                except ValueError:
+                    pass
+                if fut.done() and not fut.cancelled():
+                    return fut.result()
+                if not fut.done():
+                    fut.cancel()
+            except asyncio.CancelledError:
+                try:
+                    waiter_deque.remove(entry)
+                except ValueError:
+                    pass
+                if fut.done() and not fut.cancelled():
+                    self._release_cpu_slot(fut.result())
+                elif not fut.done():
+                    fut.cancel()
+                raise
 
     def _release_cpu_slot(self, slot: dict) -> None:
         self._in_flight_cpu_slots.pop(id(slot), None)
@@ -499,6 +655,7 @@ class HandBrakeTranscoder:
         else:
             self._slot_gen_by_obj.pop(id(slot), None)
             self._enqueue_replacement_slot_if_needed()
+        self._dispatch_cpu_waiters()
         self._cpu_slot_released.set()
 
     def _effective_encoder_type(self, profile: Optional[Any] = None, preset: str = "") -> str:
@@ -568,6 +725,7 @@ class HandBrakeTranscoder:
         slot: Optional[dict] = None,
         encopts: Optional[str] = None,
         binary_override: Optional[str] = None,
+        x265_threads: Optional[int] = None,
     ) -> list[str]:
         binary = binary_override or self._resolve_binary()
 
@@ -663,10 +821,21 @@ class HandBrakeTranscoder:
             cpu_cmd.extend(["--quality", str(q)])
 
             opts = []
-            if encopts:
-                opts.append(encopts)
-            if slot and slot.get("pool_spec") and encoder_name == "x265":
-                opts.append(f"pools={slot['pool_spec']}")
+            is_remote_slot = bool(slot and slot.get("remote"))
+            eff_encopts = (encopts if encopts is not None else (self.local_cpu_encopts if not is_remote_slot else "")) or ""
+            if eff_encopts.strip():
+                opts.append(eff_encopts.strip())
+            eff_threads = x265_threads if x265_threads is not None else (self.local_cpu_threads if not is_remote_slot else 0)
+            has_explicit_pools = any("pools=" in part for part in opts)
+            if encoder_name == "x265" and not has_explicit_pools:
+                if slot and slot.get("pool_spec"):
+                    if eff_threads and eff_threads > 0:
+                        pool_val = slot["pool_spec"].replace("+", str(int(eff_threads)))
+                    else:
+                        pool_val = slot["pool_spec"]
+                    opts.append(f"pools={pool_val}")
+                elif eff_threads and eff_threads > 0:
+                    opts.append(f"pools={int(eff_threads)}")
             if opts:
                 cpu_cmd.extend(["--encopts", ":".join(opts)])
 
@@ -710,6 +879,30 @@ class HandBrakeTranscoder:
                 await res
         except Exception as e:
             logger.warning("Error in on_start callback: %s", e)
+
+    async def _invoke_on_requeue(
+        self,
+        on_requeue: Optional[Callable[..., Any]],
+        failed_slot: Optional[dict],
+        error_message: str,
+    ) -> None:
+        """Invokes optional failover requeue callback before re-entering the CPU slot queue."""
+        if not on_requeue:
+            return
+        try:
+            import inspect
+            sig = inspect.signature(on_requeue)
+            param_count = len(sig.parameters)
+            if param_count >= 2:
+                res = on_requeue(failed_slot, error_message)
+            elif param_count == 1:
+                res = on_requeue(failed_slot)
+            else:
+                res = on_requeue()
+            if asyncio.iscoroutine(res):
+                await res
+        except Exception as e:
+            logger.warning("Error in on_requeue callback: %s", e)
 
     async def _run_handbrake_stream(
         self,
@@ -817,8 +1010,11 @@ class HandBrakeTranscoder:
                 local_slot.get("node_id"), local_slot.get("cpulist"), local_slot.get("pool_spec"), " ".join(cmd)
             )
         else:
-            exec_cmd = cmd
+            exec_cmd = list(cmd)
             logger.info("Starting HandBrake %s transcode: %s", engine_label, " ".join(cmd))
+
+        if engine_label == "CPU" and self.local_cpu_nice > 0 and shutil.which("nice"):
+            exec_cmd = ["nice", "-n", str(self.local_cpu_nice)] + exec_cmd
 
         async with self._track_node_job("controller"):
             rc = await self._run_handbrake_stream(exec_cmd, str(input_file), progress_callback)
@@ -851,6 +1047,45 @@ class HandBrakeTranscoder:
             await asyncio.wait_for(proc.wait(), timeout=5.0)
         except Exception as err:
             logger.debug("Remote worker cleanup skipped for %s on %s: %s", remote_id, target, err)
+
+    async def apply_remote_cpu_limit(self, node: dict) -> tuple[bool, str]:
+        """Applies or clears Docker --cpus limit on a remote worker container via SSH."""
+        host = str(node.get("host") or "").strip()
+        if not host:
+            return False, "Missing remote worker host"
+        user = str(node.get("user") or os.getenv("AGRM_REMOTE_USER", "root")).strip()
+        container = str(node.get("container") or "agrm-handbrake-worker").strip()
+        normalized_limit = self._normalize_cpu_limit(node.get("cpu_limit"))
+        cpus_arg = f"{normalized_limit:g}" if normalized_limit is not None else "0"
+        target = f"{user}@{host}"
+        cmd = [
+            "ssh", *self._ssh_base_args(connect_timeout=5),
+            target, f"sudo docker update --cpus {cpus_arg} {shlex.quote(container)}",
+        ]
+        proc: Optional[asyncio.subprocess.Process] = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+            out = (stdout_b or b"").decode("utf-8", errors="ignore").strip()
+            if proc.returncode != 0:
+                return False, f"docker update failed on {host} ({proc.returncode}): {out[-180:]}"
+            self._applied_remote_cpu_limits[(host, container)] = normalized_limit
+            return True, f"Updated {host} container '{container}' CPU limit to {cpus_arg}"
+        except asyncio.TimeoutError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            return False, f"Timed out updating Docker CPU limit on {host}"
+        except Exception as err:
+            return False, f"Error updating Docker CPU limit on {host}: {err}"
 
     async def _transcode_remote(
         self,
@@ -890,12 +1125,21 @@ class HandBrakeTranscoder:
             slot=None,
             encopts=slot.get("encopts"),
             binary_override="HandBrakeCLI",
+            x265_threads=slot.get("x265_threads"),
         )
         quoted_hb = " ".join(shlex.quote(arg) for arg in hb_cmd)
+        nice_level = self._normalize_nice_level(slot.get("nice_level"))
+        exec_cmd_str = f"nice -n {nice_level} {quoted_hb}" if nice_level > 0 else quoted_hb
         ssh_hb_cmd = [
             "ssh", *self._ssh_base_args(include_keepalive=True),
-            target, f"sudo docker exec -i {shlex.quote(container)} {quoted_hb}",
+            target, f"sudo docker exec -i {shlex.quote(container)} {exec_cmd_str}",
         ]
+
+        desired_cpu_limit = self._normalize_cpu_limit(slot.get("cpu_limit"))
+        if desired_cpu_limit is not None and self._applied_remote_cpu_limits.get((host, container)) != desired_cpu_limit:
+            ok, msg = await self.apply_remote_cpu_limit(slot)
+            if not ok:
+                logger.warning("Could not apply remote Docker CPU limit before encode: %s", msg)
 
         logger.info(
             "Starting remote HandBrake CPU transcode [Worker %s -> %s]: %s",
@@ -941,6 +1185,7 @@ class HandBrakeTranscoder:
         preset: str = "H.265 NVENC 1080p",
         progress_callback: Optional[Callable[[float, float, int], None]] = None,
         on_start: Optional[Callable[..., Any]] = None,
+        on_requeue: Optional[Callable[..., Any]] = None,
         quality: Optional[int] = None,
         encoder_tune: Optional[str] = None,
         series_hint: Optional[str] = None,
@@ -1044,7 +1289,8 @@ class HandBrakeTranscoder:
                                 "Remote worker %s failed (%s); local controller CPU is disabled — waiting for another remote worker",
                                 failed_slot_for_ui.get("name"), err,
                             )
-                            slot = await self._acquire_cpu_slot(exclude_hosts=failed_hosts)
+                            await self._invoke_on_requeue(on_requeue, failed_slot_for_ui, str(err))
+                            slot = await self._acquire_cpu_slot(exclude_hosts=failed_hosts, priority=True)
                         else:
                             raise RuntimeError(
                                 f"All enabled remote CPU workers failed and local controller CPU is disabled (last error: {err})"

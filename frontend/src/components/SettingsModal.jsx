@@ -3,6 +3,7 @@ import { X, Save, Settings } from 'lucide-react';
 import { SETTINGS_TABS } from './settings/constants';
 import GeneralTab from './settings/GeneralTab';
 import TranscodingTab from './settings/TranscodingTab';
+import ClusterTab from './settings/ClusterTab';
 import DrivesTab from './settings/DrivesTab';
 import AudioTab from './settings/AudioTab';
 import SeriesTab from './settings/SeriesTab';
@@ -19,6 +20,8 @@ export default function SettingsModal({ isOpen, onClose, onSave, currentSettings
   const [geminiModels, setGeminiModels] = useState([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [copiedTvLink, setCopiedTvLink] = useState(false);
+  const [clusterStatus, setClusterStatus] = useState(null);
+  const [loadingCluster, setLoadingCluster] = useState(false);
 
   const prevOpenRef = useRef(false);
   const initializedRef = useRef(false);
@@ -72,12 +75,33 @@ export default function SettingsModal({ isOpen, onClose, onSave, currentSettings
     }
   };
 
+  const fetchClusterTelemetry = async (force = false) => {
+    setLoadingCluster(true);
+    try {
+      const res = await fetch(`/api/cluster/telemetry${force ? '?force=true' : ''}`);
+      if (res.ok) {
+        const data = await res.json();
+        setClusterStatus(data);
+      }
+    } catch (err) {
+      console.error('Failed to load cluster telemetry:', err);
+    } finally {
+      setLoadingCluster(false);
+    }
+  };
+
   useEffect(() => {
     if (isOpen) {
       fetchRippedSeries();
       fetchGeminiModels();
     }
   }, [isOpen]);
+
+  useEffect(() => {
+    if (isOpen && activeTab === 'cluster') {
+      fetchClusterTelemetry(false);
+    }
+  }, [isOpen, activeTab]);
 
   if (!isOpen) return null;
 
@@ -221,6 +245,12 @@ export default function SettingsModal({ isOpen, onClose, onSave, currentSettings
     if (tabId === 'transcode') {
       return (formData.quality_profile ?? 'auto') === 'auto' ? 'Auto' : 'Custom';
     }
+    if (tabId === 'cluster') {
+      const remotes = Array.isArray(formData.remote_transcode_nodes) ? formData.remote_transcode_nodes : [];
+      const totalCount = 1 + remotes.length;
+      const enabledCount = (formData.local_cpu_enabled !== false ? 1 : 0) + remotes.filter(n => n && n.enabled !== false).length;
+      return `${enabledCount}/${totalCount}`;
+    }
     if (tabId === 'drives') {
       const spd = formData.max_read_speed ?? 0;
       return spd === 0 ? 'Max' : `${spd}x`;
@@ -338,6 +368,15 @@ export default function SettingsModal({ isOpen, onClose, onSave, currentSettings
                   onChange={handleChange}
                   showAdvanced={showAdvanced}
                   onToggleAdvanced={() => setShowAdvanced(prev => !prev)}
+                />
+              )}
+              {activeTab === 'cluster' && (
+                <ClusterTab
+                  formData={formData}
+                  onChange={handleChange}
+                  clusterStatus={clusterStatus}
+                  loadingCluster={loadingCluster}
+                  onRefreshCluster={() => fetchClusterTelemetry(true)}
                 />
               )}
               {activeTab === 'drives' && (

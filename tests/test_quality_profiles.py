@@ -61,11 +61,22 @@ def test_resolve_quality_profile_auto():
     assert p_bd_live.detelecine is False
     assert p_bd_live.audio_mode == "ac3_640k"
 
-    # Blu-ray Animation
+    # Blu-ray Animation & CGI (10-bit NVENC)
     p_bd_anim = resolve_quality_profile("auto", disc_type="BD", series_name="Avatar: The Last Airbender")
     assert p_bd_anim.id == "bluray_animation"
     assert p_bd_anim.encoder_type == "nvenc"
+    assert p_bd_anim.encoder == "nvenc_h265_10bit"
     assert p_bd_anim.quality == 20
+
+    # CGI split rules: 3D CGI on Blu-ray -> bluray_animation (10-bit CQ 20);
+    # 3D CGI on DVD -> dvd_live_action (clean 24p IVTC); 2D animation on DVD -> dvd_animation
+    p_bd_cgi = resolve_quality_profile("auto", disc_type="BD", series_name="Toy Story", animation_style="3d_cgi")
+    assert p_bd_cgi.id == "bluray_animation"
+    assert p_bd_cgi.encoder == "nvenc_h265_10bit"
+    p_dvd_cgi = resolve_quality_profile("auto", disc_type="DVD", series_name="Toy Story", animation_style="3d_cgi")
+    assert p_dvd_cgi.id == "dvd_live_action"
+    p_dvd_2d = resolve_quality_profile("auto", disc_type="DVD", series_name="Original Series", animation_style="2d")
+    assert p_dvd_2d.id == "dvd_animation"
 
     # Auto resolution with disc_label fallback
     p_av_b1 = resolve_quality_profile("auto", disc_type="DVD", series_name="Avatar: The Last Airbender", disc_label="AVATAR_B1_V4")

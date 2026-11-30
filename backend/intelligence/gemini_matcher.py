@@ -25,6 +25,7 @@ class DiscTriageResult(BaseModel):
     year: Optional[int] = None
     season: Optional[int] = None
     is_animated: Optional[bool] = None
+    animation_style: Literal["none", "2d", "3d_cgi", "unknown"] = "unknown"
     confidence: float = Field(ge=0.0, le=1.0, default=0.0)
     reasoning: str = ""
     tracks: list[TrackTriageDecision] = Field(default_factory=list)
@@ -69,6 +70,18 @@ class GeminiMatcher:
                     logger.info("Initialized legacy google-generativeai client.")
                 except Exception as e2:
                     logger.error("Could not initialize any Gemini client: %s", e2)
+
+    @staticmethod
+    def _load_image_parts(image_paths: Optional[list[Path]], max_images: int = 5) -> list[dict]:
+        """Reads up to `max_images` existing image files into `{mime_type, data}` dicts."""
+        parts: list[dict] = []
+        for img_path in (image_paths or [])[:max_images]:
+            p = Path(img_path)
+            if p.exists():
+                mime = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
+                with open(p, "rb") as f:
+                    parts.append({"mime_type": mime, "data": f.read()})
+        return parts
 
     async def match_track(
         self,
@@ -163,15 +176,7 @@ INSTRUCTIONS:
 """
         try:
             # Prepare up to 5 image parts (20s, 45s, 75s, 105s, 150s title-card/scene frames)
-            image_parts = []
-            for img_path in (title_card_images or [])[:5]:
-                if img_path.exists():
-                    with open(img_path, "rb") as f:
-                        img_bytes = f.read()
-                        image_parts.append({
-                            "mime_type": "image/jpeg",
-                            "data": img_bytes
-                        })
+            image_parts = self._load_image_parts(title_card_images, max_images=5)
 
             if self.client:
                 # google-genai SDK
@@ -329,6 +334,38 @@ INSTRUCTIONS:
                 t_conf = 0.0
             item["confidence"] = max(0.0, min(1.0, t_conf))
             norm_tracks.append(item)
+        style_aliases = {
+            "none": "none",
+            "live": "none",
+            "live_action": "none",
+            "live-action": "none",
+            "live action": "none",
+            "2d": "2d",
+            "cel": "2d",
+            "anime": "2d",
+            "cartoon": "2d",
+            "hand_drawn": "2d",
+            "hand-drawn": "2d",
+            "traditional": "2d",
+            "3d": "3d_cgi",
+            "cgi": "3d_cgi",
+            "3d_cgi": "3d_cgi",
+            "3d-cgi": "3d_cgi",
+            "3d cgi": "3d_cgi",
+            "pixar": "3d_cgi",
+            "dreamworks": "3d_cgi",
+        }
+        raw_style = str(data.get("animation_style") or "unknown").strip().lower()
+        norm_style = style_aliases.get(raw_style, "unknown")
+        is_anim_val = data.get("is_animated")
+        if norm_style in ("2d", "3d_cgi") and is_anim_val is None:
+            data["is_animated"] = True
+        elif norm_style == "none" and is_anim_val is None:
+            data["is_animated"] = False
+        elif norm_style == "unknown" and is_anim_val is False:
+            norm_style = "none"
+        data["animation_style"] = norm_style
+
         data["tracks"] = norm_tracks
 
         return DiscTriageResult(**data)
@@ -338,10 +375,13 @@ INSTRUCTIONS:
         disc_label: str,
         disc_type: str,
         tracks: list[dict],
+        sample_images: Optional[list[Path]] = None,
+        subtitles_sample: str = "",
     ) -> DiscTriageResult:
         """
-        Performs a single fast metadata-only Gemini disc triage pass right after ripping
-        to classify Movie vs. TV discs and identify bonus extras or Play-All tracks before transcoding.
+        Performs a fast multimodal (metadata + optional keyframes/subtitles) Gemini disc triage pass
+        right after ripping to classify Movie vs. TV, visual animation style (none / 2d / 3d_cgi),
+        and bonus extras or Play-All tracks before transcoding starts.
         """
         if not self.api_key or (not self.client and not hasattr(self, "legacy_model")):
             raise ValueError("Gemini API key is not configured.")
@@ -361,20 +401,44 @@ INSTRUCTIONS:
             )
         tracks_block = "\n".join(track_lines) if track_lines else "- (no tracks)"
 
+        subs_block = ""
+        if subtitles_sample and subtitles_sample.strip():
+            subs_block = f"""
+SUBTITLE DIALOGUE SAMPLE (from primary track):
+\"\"\"
+{subtitles_sample.strip()[:1500]}
+\"\"\"
+"""
+
+        image_parts = self._load_image_parts(sample_images, max_images=4)
+        frames_note = (
+            f"- Attached Preview Frames: {len(image_parts)} sample frames extracted across the main track — inspect these visually to determine live-action vs. 2D animation vs. 3D CGI, and read any title cards/characters."
+            if image_parts
+            else "- Attached Preview Frames: None available."
+        )
+
         prompt = f"""
-You are an optical disc analyzer for a Plex ripping pipeline. Classify this newly ripped disc using ONLY its volume metadata and track table so we know whether it is a Movie or TV disc before transcoding begins.
+You are an optical disc analyzer for a Plex ripping pipeline. Classify this newly ripped disc using its metadata, track table, any attached preview video frames, and any subtitle sample so we choose the right transcoding profile (Live Action vs. 2D Animation vs. 3D CGI) and Movie vs. TV handling before transcoding begins.
 
 DISC METADATA:
 - Disc Volume Label: {disc_label}
 - Disc Format: {disc_type}
+{frames_note}
 - Ripped Tracks:
 {tracks_block}
-
+{subs_block}
 INSTRUCTIONS:
 1. Determine "media_type": "movie", "tv", or "unknown".
-   - Provide clean human-readable "canonical_title" (for example, "BTTF_UPB75" -> "Back to the Future", "BTTF3_UPB75" -> "Back to the Future Part III", "DS9S1D1" -> "Star Trek: Deep Space Nine").
-   - Provide release/premiere "year" (integer or null), TV "season" (integer or null; MUST be null for movies), and "is_animated" (true/false/null).
-2. Classify every track by "track_index" into one of these exact "role" values:
+   - Provide clean human-readable "canonical_title" (even if the disc volume label is generic like LOGICAL_VOLUME_ID — use the attached frames, subtitle dialogue, or volume label like "BTTF_UPB75" -> "Back to the Future", "DS9S1D1" -> "Star Trek: Deep Space Nine").
+   - Provide release/premiere "year" (integer or null) and TV "season" (integer or null; MUST be null for movies).
+2. Determine visual style for transcode profile selection:
+   - "animation_style":
+     * "none" -> Live-action film/TV (photographic real actors/sets, even if it has CGI VFX).
+     * "2d" -> 2D hand-drawn cel animation, anime, or traditional 2D TV cartoons.
+     * "3d_cgi" -> Fully 3D CGI animated films/shows (e.g. Pixar, DreamWorks, Illumination, Epic, Sinbad/CGI features).
+     * "unknown" -> Only if you genuinely cannot tell from the images, subtitles, or title.
+   - "is_animated": true if "2d" or "3d_cgi", false if "none", null if "unknown".
+3. Classify every track by "track_index" into one of these exact "role" values:
    - Movie discs:
      * Full-length feature film(s), including theatrical/extended cuts -> "main_feature". NEVER mark a movie feature film as "play_all".
      * Short featurettes, behind-the-scenes, deleted scenes, trailers, or SD (480p/576p) extras on HD discs -> "extra".
@@ -384,15 +448,17 @@ INSTRUCTIONS:
      * Short behind-the-scenes, promos, or featurettes -> "extra".
      * Identical/duplicate title cuts -> "duplicate_cut".
    - If you are unsure about a track, use "role": "unknown" with low confidence so it is transcoded normally.
-3. Output ONLY valid JSON matching this schema:
+4. Set "confidence" (< 0.75 if you cannot confidently identify live-action vs. animation style or disc type).
+5. Output ONLY valid JSON matching this schema:
 {{
   "media_type": "movie" | "tv" | "unknown",
   "canonical_title": "<string>",
   "year": <int or null>,
   "season": <int or null>,
   "is_animated": <bool or null>,
+  "animation_style": "none" | "2d" | "3d_cgi" | "unknown",
   "confidence": <float 0.0 to 1.0>,
-  "reasoning": "<brief explanation>",
+  "reasoning": "<brief explanation referencing visual style / metadata>",
   "tracks": [
     {{
       "track_index": <int>,
@@ -406,6 +472,11 @@ INSTRUCTIONS:
 """
         try:
             if self.client:
+                contents: list[Any] = [prompt]
+                for img in image_parts:
+                    from google.genai import types
+                    contents.append(types.Part.from_bytes(data=img["data"], mime_type=img["mime_type"]))
+
                 models_to_try = [self.model_name, self.model_name]
                 alt_model = "gemini-3.8-flash" if "3.8" not in self.model_name else "gemini-3.6-flash"
                 if alt_model not in models_to_try:
@@ -419,13 +490,13 @@ INSTRUCTIONS:
                             asyncio.to_thread(
                                 self.client.models.generate_content,
                                 model=mod,
-                                contents=[prompt],
+                                contents=contents,
                                 config={
                                     "response_mime_type": "application/json",
                                     "thinking_config": {"thinking_budget": 1024},
                                 },
                             ),
-                            timeout=30.0,
+                            timeout=35.0,
                         )
                         response_text = (getattr(res, "text", None) or "").strip()
                         if not response_text:
@@ -434,7 +505,7 @@ INSTRUCTIONS:
                         break
                     except Exception as err:
                         err_msg = (
-                            f"Gemini triage timed out after 30s ({mod})"
+                            f"Gemini triage timed out after 35s ({mod})"
                             if isinstance(err, asyncio.TimeoutError)
                             else (str(err) or type(err).__name__)
                         )
@@ -444,9 +515,12 @@ INSTRUCTIONS:
                 else:
                     raise last_err or RuntimeError("All Gemini models failed during triage")
             elif hasattr(self, "legacy_model"):
+                legacy_contents: list[Any] = [prompt]
+                for img in image_parts:
+                    legacy_contents.append({"mime_type": img["mime_type"], "data": img["data"]})
                 res = await asyncio.wait_for(
-                    asyncio.to_thread(self.legacy_model.generate_content, [prompt]),
-                    timeout=30.0,
+                    asyncio.to_thread(self.legacy_model.generate_content, legacy_contents),
+                    timeout=35.0,
                 )
                 response_text = (getattr(res, "text", None) or "").strip()
                 if not response_text:
@@ -456,8 +530,9 @@ INSTRUCTIONS:
                 raise ValueError("Gemini API key is not configured.")
 
             logger.info(
-                "Gemini disc triage for '%s': type=%s title='%s' conf=%.2f tracks=%d",
-                disc_label, result.media_type, result.canonical_title, result.confidence, len(result.tracks),
+                "Gemini disc triage for '%s': type=%s title='%s' anim=%s style=%s conf=%.2f frames=%d",
+                disc_label, result.media_type, result.canonical_title,
+                result.is_animated, result.animation_style, result.confidence, len(image_parts),
             )
             return result
         except Exception as e:

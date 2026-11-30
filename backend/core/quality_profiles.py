@@ -263,12 +263,12 @@ PROFILES: Dict[str, QualityProfile] = {
     ),
     "bluray_animation": QualityProfile(
         id="bluray_animation",
-        name="Blu-ray: Animation (NVIDIA NVENC Fast)",
-        description="Fast 1080p GPU transcode tuned for high CQ sharpness on animated films and anime Blu-rays.",
+        name="Blu-ray: Animation & CGI (10-bit NVENC)",
+        description="10-bit 1080p GPU transcode for 2D animation, anime, and 3D CGI (Pixar/DreamWorks) without sky/gradient banding.",
         media_type="BD",
         content_type="animation",
         encoder_type="nvenc",
-        encoder="nvenc_h265",
+        encoder="nvenc_h265_10bit",
         preset="H.265 NVENC 1080p",
         encoder_preset="slow",
         quality=20,
@@ -380,11 +380,13 @@ def resolve_quality_profile(
     series_name: Optional[str] = None,
     disc_label: Optional[str] = None,
     is_animated_hint: Optional[bool] = None,
+    animation_style: Optional[str] = None,
 ) -> QualityProfile:
     """
     Resolves the effective QualityProfile to use for transcoding.
     If requested_profile is 'auto' (or omitted), it intelligently selects the optimal
-    profile based on optical media type (DVD vs. BD) and content genre (Animation vs. Live Action).
+    profile based on optical media type (DVD vs. BD vs. 4K) and content genre
+    (Animation/2D vs. 3D CGI vs. Live Action).
     """
     req = (requested_profile or "auto").lower().strip()
 
@@ -399,6 +401,10 @@ def resolve_quality_profile(
     # 'auto' mode: Smart Auto-Resolution
     is_4k = bool(disc_type and disc_type.upper() in ("4K", "UHD", "4K UHD", "4K-UHD"))
     is_bd = bool(disc_type and disc_type.upper() in ("BD", "BLURAY", "BLU-RAY", "BD-ROM"))
+    style = (animation_style or "").strip().lower() or None
+    if style not in ("2d", "3d_cgi", "none"):
+        style = None
+
     is_anim = (
         is_animated_hint
         if is_animated_hint is not None
@@ -408,25 +414,29 @@ def resolve_quality_profile(
     if is_4k:
         resolved_id = "uhd_4k"
     elif is_bd:
-        if is_anim:
+        if style in ("2d", "3d_cgi") or (style is None and is_anim):
             resolved_id = "bluray_animation"
         else:
             resolved_id = "bluray_live_action"
     else:
-        # Default to DVD for standard DVDs and unspecified media
-        if is_anim:
+        # DVDs: 3D CGI films are clean 24p transfers with fine shading/fur -> dvd_live_action;
+        # 2D cel / anime / TV cartoons benefit from EEDI2 decomb + animation tune -> dvd_animation.
+        if style == "3d_cgi":
+            resolved_id = "dvd_live_action"
+        elif style == "2d" or (style is None and is_anim):
             resolved_id = "dvd_animation"
         else:
             resolved_id = "dvd_live_action"
 
     resolved = PROFILES[resolved_id]
     logger.debug(
-        "Resolved Quality Profile 'auto' -> '%s' (disc_type=%s, series=%s, disc_label=%s, animated=%s)",
+        "Resolved Quality Profile 'auto' -> '%s' (disc_type=%s, series=%s, disc_label=%s, animated=%s, style=%s)",
         resolved.name,
         disc_type,
         series_name,
         disc_label,
         is_anim,
+        style,
     )
     return resolved
 

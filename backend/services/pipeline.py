@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import logging
 import os
 import re
@@ -940,6 +941,7 @@ async def process_ripped_tracks(
     device_path: Optional[str] = None,
     salvaged_filenames: Optional[set[str]] = None,
     disc_fingerprint: Optional[str] = None,
+    forced_profile_id: Optional[str] = None,
 ):
     api = _api()
     dev_tag = f"[{device_path}] " if device_path else ""
@@ -976,9 +978,11 @@ async def process_ripped_tracks(
 
         # 1. Probe ripped tracks up front (durations, resolutions, raw sizes)
         track_durations = []
+        raw_path_by_idx: dict[int, Path] = {}
         for idx, raw_file in enumerate(ripped_files):
             m = re.search(r'_t(\d+)', raw_file.stem)
             actual_track_idx = int(m.group(1)) if m else idx
+            raw_path_by_idx[actual_track_idx] = raw_file
             dur = await api.media_analyzer.get_duration(raw_file)
             v_bytes = 0
             v_frames = 0
@@ -1039,10 +1043,54 @@ async def process_ripped_tracks(
                 effective_disc_type = "BD"
                 await api.job_store.update_job(job_id, disc_type="BD")
 
-        # 2. Pre-Transcode AI Disc Triage (best-effort, never fails the job)
+        # 2. Pre-Transcode AI Disc Triage (multimodal: preview keyframes + optional subtitles + metadata)
         from backend.intelligence.disc_triage import TriagePlan, build_triage_plan
 
+        triage_frames: list[Path] = []
+        triage_subs = ""
+        if track_durations:
+            primary_track = max(
+                track_durations,
+                key=lambda t: (int(t.get("duration_seconds") or 0), int(t.get("raw_size_bytes") or 0)),
+            )
+            primary_raw_path = raw_path_by_idx.get(primary_track["track_index"])
+            primary_dur = int(primary_track.get("duration_seconds") or 0)
+            if primary_raw_path and primary_raw_path.exists() and getattr(api, "media_analyzer", None):
+                thumbs_dir = api.settings.staging_dir / "thumbnails"
+                frame_fn = getattr(api.media_analyzer, "extract_triage_preview_frames", None)
+                if frame_fn is not None:
+                    try:
+                        frame_res = frame_fn(
+                            primary_raw_path,
+                            thumbs_dir,
+                            job_id,
+                            duration_sec=primary_dur,
+                        )
+                        if inspect.isawaitable(frame_res):
+                            frame_res = await frame_res
+                        if isinstance(frame_res, list):
+                            triage_frames = [Path(p) for p in frame_res if isinstance(p, (str, Path)) and Path(p).exists()]
+                    except Exception as frame_err:
+                        logger.debug("Pre-transcode triage frame extraction skipped: %s", frame_err)
+
+                needs_sub_hint = api.is_generic_disc_label(disc_label) or not api.is_title_confirmed(
+                    disc_label, effective_disc_type
+                )
+                sub_fn = getattr(api.media_analyzer, "extract_subtitles_sample", None)
+                if needs_sub_hint and sub_fn is not None:
+                    try:
+                        sub_call = sub_fn(primary_raw_path, max_duration_sec=180)
+                        if inspect.isawaitable(sub_call):
+                            sub_res = await asyncio.wait_for(sub_call, timeout=12.0)
+                        else:
+                            sub_res = sub_call
+                        if isinstance(sub_res, str):
+                            triage_subs = sub_res.strip()[:1500]
+                    except Exception as sub_err:
+                        logger.debug("Pre-transcode triage subtitle sample skipped: %s", sub_err)
+
         triage_plan = TriagePlan()
+        raw_triage = None
         gemini_matcher = getattr(api, "gemini_matcher", None)
         gemini_ready = bool(
             getattr(api.settings, "pre_transcode_ai_triage", True)
@@ -1053,11 +1101,17 @@ async def process_ripped_tracks(
         )
         if gemini_ready:
             await api.emit_log(
-                f"{dev_tag}Running pre-transcode AI disc triage for '{disc_label}' ({len(track_durations)} track(s))...",
+                f"{dev_tag}Running pre-transcode AI disc triage for '{disc_label}' ({len(track_durations)} track(s), {len(triage_frames)} frame(s))...",
                 "ai",
             )
             try:
-                raw_triage = await gemini_matcher.triage_disc(disc_label, effective_disc_type, track_durations)
+                raw_triage = await gemini_matcher.triage_disc(
+                    disc_label,
+                    effective_disc_type,
+                    track_durations,
+                    sample_images=triage_frames,
+                    subtitles_sample=triage_subs,
+                )
                 triage_plan = build_triage_plan(
                     raw_triage,
                     track_durations,
@@ -1068,9 +1122,14 @@ async def process_ripped_tracks(
                     raw_triage.media_type.upper() if raw_triage else "UNKNOWN"
                 )
                 triage_year_tag = f" ({triage_plan.year_override})" if triage_plan.year_override else ""
+                style_tag = (
+                    f", style={triage_plan.animation_style_override}"
+                    if triage_plan.animation_style_override
+                    else ""
+                )
                 await api.emit_log(
                     f"{dev_tag}AI disc triage: {triage_kind} '{triage_plan.title_override or disc_label}'{triage_year_tag} "
-                    f"(conf {triage_plan.confidence*100:.0f}%, pre-skip extras={len(triage_plan.skipped_extra_indices)}, "
+                    f"(conf {triage_plan.confidence*100:.0f}%{style_tag}, pre-skip extras={len(triage_plan.skipped_extra_indices)}, "
                     f"play-all={len(triage_plan.ai_play_all_indices)}).",
                     "ai",
                 )
@@ -1083,6 +1142,7 @@ async def process_ripped_tracks(
 
         # 3. Disc Metadata Lookup & Quality Profile Resolution
         show_hint, season_hint, disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
+        boxset_matched = False
         if triage_plan.is_movie_disc:
             show_hint = triage_plan.title_override or show_hint
             season_hint = None
@@ -1109,6 +1169,8 @@ async def process_ripped_tracks(
                 )
                 if isinstance(boxset_hit, tuple) and len(boxset_hit) == 3:
                     bs_profile, bs_season, bs_disc = boxset_hit
+                    if bs_profile is not None:
+                        boxset_matched = True
                     if isinstance(bs_profile, dict) and bs_profile.get("series_name"):
                         show_hint = bs_profile["series_name"]
                     if bs_season is not None:
@@ -1142,17 +1204,126 @@ async def process_ripped_tracks(
                 is_anim = True
 
         # Resolve Quality Profile for this disc
-        from backend.core.quality_profiles import resolve_quality_profile
-        override_prof = api.drive_manager.get_profile_override(device_path) if device_path else None
+        from backend.core.quality_profiles import PROFILES, is_series_animated, resolve_quality_profile
+        override_prof = forced_profile_id or (api.drive_manager.get_profile_override(device_path) if device_path else None)
+        requested_prof = override_prof or getattr(api.settings, "quality_profile", "auto")
+        is_auto_mode = (requested_prof or "auto").lower().strip() == "auto"
+        is_anim_hint: Optional[bool]
+        if is_anim:
+            is_anim_hint = True
+        elif triage_plan.is_animated_override is False:
+            is_anim_hint = False
+        else:
+            is_anim_hint = None
+
         active_profile = resolve_quality_profile(
-            requested_profile=override_prof or getattr(api.settings, "quality_profile", "auto"),
+            requested_profile=requested_prof,
             disc_type=effective_disc_type,
             series_name=show_hint,
             disc_label=disc_label,
-            is_animated_hint=is_anim if is_anim else None,
+            is_animated_hint=is_anim_hint,
+            animation_style=triage_plan.animation_style_override,
         )
-        await api.job_store.update_job(job_id, active_profile=active_profile.id)
-        anim_note = " [Auto-detected Animation]" if is_anim else ""
+
+        # Last-resort pause if Auto profile remains uncertain and Pause on Uncertain Profile is enabled
+        is_4k_disc = (effective_disc_type or "").strip().upper() in ("4K", "UHD", "4K UHD", "4K-UHD")
+        triage_has_style = (
+            triage_plan.confidence >= 0.80
+            and (
+                triage_plan.is_animated_override is not None
+                or triage_plan.animation_style_override in ("none", "2d", "3d_cgi")
+            )
+        )
+        known_title_match = bool(
+            boxset_matched
+            or show_meta is not None
+            or is_series_animated(show_hint)
+            or is_series_animated(disc_label)
+        )
+        profile_is_certain = bool(
+            not is_auto_mode
+            or is_4k_disc
+            or known_title_match
+            or triage_has_style
+        )
+        ai_expected_or_generic = bool(
+            (getattr(api.settings, "pre_transcode_ai_triage", True) and getattr(api.settings, "gemini_api_key", ""))
+            or api.is_generic_disc_label(disc_label)
+        )
+        user_confirmed_profile = False
+        if (
+            not profile_is_certain
+            and ai_expected_or_generic
+            and getattr(api.settings, "pause_on_uncertain_profile", True)
+            and getattr(api.settings, "transcode_enabled", False)
+        ):
+            preview_urls = [f"/thumbnails/{p.name}" for p in triage_frames if p.exists()]
+            triage_reason = (
+                raw_triage.reasoning
+                if (raw_triage and getattr(raw_triage, "reasoning", None))
+                else f"Could not confidently confirm Live Action vs. Animation for '{disc_label}'. Choose a profile to begin transcoding."
+            )
+            confirm_event = asyncio.Event()
+            confirm_state = {
+                "event": confirm_event,
+                "profile_id": None,
+                "job_id": job_id,
+                "disc_label": disc_label,
+                "disc_type": effective_disc_type,
+                "raw_dir": str(raw_output_dir),
+                "device_path": device_path,
+                "preview_thumbnails": preview_urls,
+                "triage_reasoning": triage_reason,
+                "suggested_profile": active_profile.id,
+            }
+            api.pending_profile_confirmations[job_id] = confirm_state
+            await api.job_store.update_job(job_id, status="awaiting_profile", active_profile=active_profile.id)
+
+            awaiting_payload = {
+                "job_id": job_id,
+                "optical_device": device_path or "SSD Staging",
+                "stage": "awaiting_profile",
+                "status": "awaiting_profile",
+                "progress": 0.0,
+                "is_active_encode": False,
+                "total_tracks": len(ripped_files),
+                "operation": f"Awaiting transcode profile confirmation for {disc_label}",
+                "disc_label": disc_label,
+                "disc_type": effective_disc_type,
+                "active_profile": active_profile.id,
+                "profile_id": active_profile.id,
+                "profile_name": active_profile.name,
+                "encoder_type": active_profile.encoder_type,
+                "preview_thumbnails": preview_urls,
+                "triage_reasoning": triage_reason,
+                "suggested_profile": active_profile.id,
+                "force_progress_update": True,
+            }
+            api.active_job_progress_cache[job_id] = dict(awaiting_payload)
+            await api.broadcast_ws("job_progress", awaiting_payload)
+            await api.emit_log(
+                f"{dev_tag}Transcoding paused for '{disc_label}' — uncertain auto-profile. "
+                f"Confirm Live Action vs. Animation in Transcoding Queue.",
+                "warning",
+            )
+            try:
+                await confirm_event.wait()
+            finally:
+                api.pending_profile_confirmations.pop(job_id, None)
+
+            chosen_id = confirm_state.get("profile_id")
+            if chosen_id and chosen_id in PROFILES:
+                active_profile = PROFILES[chosen_id]
+                user_confirmed_profile = True
+            await api.job_store.update_job(job_id, status="transcoding", active_profile=active_profile.id)
+        else:
+            await api.job_store.update_job(job_id, active_profile=active_profile.id)
+
+        anim_note = (
+            f" [Auto-detected {triage_plan.animation_style_override.upper()}]"
+            if triage_plan.animation_style_override in ("2d", "3d_cgi")
+            else (" [Auto-detected Animation]" if is_anim else "")
+        )
         await api.emit_log(
             f"{dev_tag}Applied Quality Profile: '{active_profile.name}' "
             f"({active_profile.encoder.upper()} {'CRF' if active_profile.encoder_type == 'cpu' else 'CQ'} {active_profile.quality}){anim_note}",
@@ -1332,7 +1503,11 @@ async def process_ripped_tracks(
                 "profile_name": active_profile.name,
                 "encoder_type": active_profile.encoder_type,
                 "encoder_name": "NVIDIA NVENC" if active_profile.encoder_type == "nvenc" else "CPU x265",
-                "quality_val": getattr(api.settings, "handbrake_quality", active_profile.quality),
+                "quality_val": (
+                    active_profile.quality
+                    if (user_confirmed_profile or forced_profile_id or override_prof or is_auto_mode)
+                    else getattr(api.settings, "handbrake_quality", active_profile.quality)
+                ),
                 "disc_type": effective_disc_type,
             }
             if force_progress_update:
@@ -1686,6 +1861,35 @@ async def process_ripped_tracks(
                             except Exception:
                                 pass
 
+                        async def on_transcode_requeue(failed_slot=None, reason=""):
+                            if track_id in manually_ignored_tracks:
+                                return
+                            await api.job_store.update_track(track_id, status="ripped")
+                            async with progress_lock:
+                                active_track_indices.discard(idx + 1)
+                                remote_track_indices.discard(idx + 1)
+                                track_progresses[idx] = 0.0
+                                track_fps.pop(idx, None)
+                                track_etas.pop(idx, None)
+                            failed_name = (
+                                (failed_slot.get("name") or failed_slot.get("host"))
+                                if isinstance(failed_slot, dict)
+                                else None
+                            ) or "remote worker"
+                            await api.emit_log(
+                                f"{dev_tag}Remote worker {failed_name} failed for Track {idx+1}/{total_tracks}; "
+                                f"returning to front of queue to await another healthy worker...",
+                                "warning",
+                            )
+                            await emit_disc_progress(force_progress_update=True)
+                            try:
+                                await api.broadcast_ws(
+                                    "transcode_queue_update",
+                                    [TrackResponse(**t).model_dump() for t in await api.job_store.get_transcoding_tracks()],
+                                )
+                            except Exception:
+                                pass
+
                         def transcode_progress(pct: float, fps: float, eta_sec: int):
                             nonlocal last_ws_time
                             if track_id in manually_ignored_tracks:
@@ -1707,24 +1911,43 @@ async def process_ripped_tracks(
                             return
 
                         include_commentary = getattr(api.settings, "include_commentary_tracks", False)
-                        processed_file = await api.transcoder.transcode_track(
-                            raw_file,
-                            transcode_out,
-                            preset=active_profile.preset,
-                            progress_callback=transcode_progress,
-                            on_start=on_transcode_start,
-                            quality=getattr(api.settings, "handbrake_quality", active_profile.quality),
-                            series_hint=show_hint,
-                            profile=active_profile,
-                            include_commentary=include_commentary,
+                        effective_quality = (
+                            active_profile.quality
+                            if (user_confirmed_profile or forced_profile_id or override_prof or is_auto_mode)
+                            else getattr(api.settings, "handbrake_quality", active_profile.quality)
                         )
-
-                        async with progress_lock:
-                            active_track_indices.discard(idx + 1)
-                            remote_track_indices.discard(idx + 1)
-                            track_progresses[idx] = 100.0
-                            track_fps.pop(idx, None)
-                            track_etas.pop(idx, None)
+                        transcode_succeeded = False
+                        cancelled_err = False
+                        try:
+                            processed_file = await api.transcoder.transcode_track(
+                                raw_file,
+                                transcode_out,
+                                preset=active_profile.preset,
+                                progress_callback=transcode_progress,
+                                on_start=on_transcode_start,
+                                on_requeue=on_transcode_requeue,
+                                quality=effective_quality,
+                                series_hint=show_hint,
+                                profile=active_profile,
+                                include_commentary=include_commentary,
+                            )
+                            transcode_succeeded = True
+                        except asyncio.CancelledError:
+                            cancelled_err = True
+                            raise
+                        finally:
+                            async with progress_lock:
+                                active_track_indices.discard(idx + 1)
+                                remote_track_indices.discard(idx + 1)
+                                if transcode_succeeded:
+                                    track_progresses[idx] = 100.0
+                                track_fps.pop(idx, None)
+                                track_etas.pop(idx, None)
+                            if not transcode_succeeded and not cancelled_err and track_id not in manually_ignored_tracks:
+                                try:
+                                    await emit_disc_progress(force_progress_update=True)
+                                except Exception:
+                                    pass
 
                         if track_id in manually_ignored_tracks:
                             return

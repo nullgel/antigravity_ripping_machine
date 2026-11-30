@@ -100,6 +100,20 @@ export default function GeneralTab({ formData, onChange }) {
             onChange={() => onChange('pre_transcode_ai_triage', !(formData.pre_transcode_ai_triage ?? true))}
           />
         </div>
+
+        {/* Pause on Uncertain Auto-Profile */}
+        <div className="flex items-center justify-between pt-3.5 border-t border-slate-800/60">
+          <div className="pr-4 space-y-0.5">
+            <span className="text-xs font-semibold text-slate-200">Pause Transcoding on Uncertain Auto-Profile</span>
+            <p className="text-[11px] text-slate-400">
+              If Auto mode cannot confidently confirm Live Action vs. Animation from disc metadata or preview frames, pause the job in the Transcoding Queue with preview images until you choose the right profile.
+            </p>
+          </div>
+          <Switch
+            checked={formData.pause_on_uncertain_profile ?? true}
+            onChange={() => onChange('pause_on_uncertain_profile', !(formData.pause_on_uncertain_profile ?? true))}
+          />
+        </div>
       </div>
 
       {/* Min Title Length Filter */}

@@ -26,6 +26,7 @@ class DriveInfo(BaseModel):
     profile_confirmed: bool = True
     read_speed_multiplier: Optional[float] = None
     read_speed_mb: Optional[float] = None
+    capabilities: list[str] = Field(default_factory=list)
 
 
 class DriveStatusResponse(BaseModel):
@@ -52,6 +53,7 @@ class DriveStatusResponse(BaseModel):
     profile_override: Optional[str] = None
     read_speed_multiplier: Optional[float] = None
     read_speed_mb: Optional[float] = None
+    capabilities: list[str] = Field(default_factory=list)
 
 
 class DriveActionRequest(BaseModel):
@@ -175,6 +177,14 @@ class JobResponse(BaseModel):
     encoder_type: Optional[str] = None
     read_speed_multiplier: Optional[float] = None
     read_speed_mb: Optional[float] = None
+    preview_thumbnails: Optional[list[str]] = None
+    triage_reasoning: Optional[str] = None
+    suggested_profile: Optional[str] = None
+
+
+class ConfirmTranscodeProfileRequest(BaseModel):
+    job_id: str
+    profile_id: str
 
 
 class ApprovalRequest(BaseModel):
@@ -237,9 +247,16 @@ class SettingsUpdateRequest(BaseModel):
     max_gpu_transcodes: Optional[int] = None
     local_cpu_enabled: Optional[bool] = None
     remote_transcode_nodes: Optional[list[dict]] = None
+    local_cpu_threads: Optional[int] = None
+    local_cpu_encopts: Optional[str] = None
+    local_cpu_nice: Optional[int] = None
+    cluster_thermal_guard_enabled: Optional[bool] = None
+    cluster_thermal_pause_c: Optional[int] = None
+    cluster_thermal_resume_c: Optional[int] = None
     exclude_extras: Optional[bool] = None
     skip_play_all_tracks: Optional[bool] = None
     pre_transcode_ai_triage: Optional[bool] = None
+    pause_on_uncertain_profile: Optional[bool] = None
     allowed_rerip_series: Optional[list[str]] = None
     max_read_speed: Optional[int] = None
     drive_labels: Optional[dict[str, str]] = None
@@ -433,6 +450,10 @@ class ClusterNodeStatus(BaseModel):
     slots: int = 1
     active_encodes: int = 0
     encopts: Optional[str] = None
+    cpu_limit: Optional[float] = None
+    x265_threads: Optional[int] = None
+    nice_level: int = 0
+    thermal_paused: bool = False
     gpu: Optional[ClusterGpuInfo] = None
     error: Optional[str] = None
 

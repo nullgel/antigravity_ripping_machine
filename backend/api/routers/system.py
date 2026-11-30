@@ -56,14 +56,19 @@ async def websocket_telemetry(ws: WebSocket):
                 "data": primary_drive.model_dump(),
             })
         for j in jobs:
-            if j.get("status") in ("ripping", "transcoding", "processing"):
+            if j.get("status") in ("ripping", "transcoding", "processing", "awaiting_profile"):
                 cached = api.active_job_progress_cache.get(j["id"])
                 ws_payload = dict(cached) if cached else {
                     "job_id": j["id"],
                     "optical_device": j.get("optical_device"),
                     "stage": j.get("status"),
+                    "status": j.get("status"),
                     "progress": j.get("progress", 0.0),
-                    "operation": f"Ripping {j.get('disc_label') or 'disc'}" if j.get("status") == "ripping" else "Transcoding",
+                    "operation": (
+                        f"Awaiting transcode profile confirmation for {j.get('disc_label') or 'disc'}"
+                        if j.get("status") == "awaiting_profile"
+                        else (f"Ripping {j.get('disc_label') or 'disc'}" if j.get("status") == "ripping" else "Transcoding")
+                    ),
                     "eta": j.get("eta_seconds", 0),
                 }
                 await ws.send_json({
@@ -110,7 +115,7 @@ async def get_jobs():
         j_copy["active_profile"] = prof.id if prof else None
         j_copy["profile_name"] = prof.name if prof else None
         j_copy["encoder_type"] = prof.encoder_type if prof else None
-        if j.get("status") in ("ripping", "transcoding", "processing"):
+        if j.get("status") in ("ripping", "transcoding", "processing", "awaiting_profile"):
             cached = api.active_job_progress_cache.get(j["id"])
             if cached:
                 for k in (
@@ -118,6 +123,7 @@ async def get_jobs():
                     "tracks_progress", "tracks_eta", "tracks_duration",
                     "tracks_weight", "tracks_resolution", "tracks_size_bytes",
                     "tracks_id", "tracks_filename", "tracks_ignored",
+                    "preview_thumbnails", "triage_reasoning", "suggested_profile",
                 ):
                     if k in cached:
                         j_copy[k] = cached[k]

@@ -1,4 +1,4 @@
-import { Sliders, Film, Gauge, Volume2, Tv, Key } from 'lucide-react';
+import { Sliders, Film, Server, Gauge, Volume2, Tv, Key } from 'lucide-react';
 
 export const SPEED_TIERS = [4, 6, 8, 10, 12, 14, 16, 0];
 
@@ -41,11 +41,11 @@ export const DEFAULT_QUALITY_PROFILES = [
   },
   {
     id: 'bluray_animation',
-    name: 'Blu-ray: Animation',
-    description: 'Fast 1080p GPU transcode tuned for high CQ sharpness on animated films and anime Blu-rays.',
-    badge: 'GPU NVENC • CQ 20',
+    name: 'Blu-ray: Animation & CGI',
+    description: '10-bit 1080p GPU transcode for 2D animation, anime, and 3D CGI (Pixar/DreamWorks) without sky or gradient banding.',
+    badge: 'GPU 10-bit • CQ 20',
     icon: 'sparkles',
-    codec: 'NVIDIA NVENC',
+    codec: '10-bit NVENC',
     size: '~1.1 GB/hr',
   },
   {
@@ -80,6 +80,7 @@ export const DEFAULT_QUALITY_PROFILES = [
 export const SETTINGS_TABS = [
   { id: 'general', label: 'General & Workflow', icon: Sliders },
   { id: 'transcode', label: 'Transcoding & Quality', icon: Film },
+  { id: 'cluster', label: 'Cluster & Workers', icon: Server },
   { id: 'drives', label: 'Drives & Spindle Speed', icon: Gauge },
   { id: 'audio', label: 'Audio & Commentary', icon: Volume2 },
   { id: 'series', label: 'Series & Box Sets', icon: Tv },

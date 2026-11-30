@@ -35,6 +35,7 @@ import {
   updateTrackApi,
   approveAllStagingApi,
   ignoreTranscodeTrackApi,
+  confirmTranscodeProfileApi,
   saveSettingsApi,
 } from './api/agrmApi';
 
@@ -179,7 +180,7 @@ export default function App() {
           const next = { ...prev };
           const activeIds = new Set();
           for (const j of jobsRes) {
-            if (j.status === 'ripping' || j.status === 'transcoding' || j.status === 'processing') {
+            if (j.status === 'ripping' || j.status === 'transcoding' || j.status === 'processing' || j.status === 'awaiting_profile') {
               activeIds.add(j.id);
               const prevJob = next[j.id];
               const apiPct = typeof j.progress === 'number' ? j.progress : 0;
@@ -231,7 +232,10 @@ export default function App() {
                 fps: hasRecentWs ? (prevJob?.fps || j.fps) : (j.fps || prevJob?.fps),
                 read_speed_multiplier: hasRecentWs ? (prevJob?.read_speed_multiplier ?? j.read_speed_multiplier) : (j.read_speed_multiplier ?? prevJob?.read_speed_multiplier),
                 read_speed_mb: hasRecentWs ? (prevJob?.read_speed_mb ?? j.read_speed_mb) : (j.read_speed_mb ?? prevJob?.read_speed_mb),
-                operation: prevJob?.operation || (j.status === 'ripping' ? `Ripping ${j.disc_label || 'disc'}` : 'Transcoding')
+                preview_thumbnails: j.preview_thumbnails || prevJob?.preview_thumbnails,
+                triage_reasoning: j.triage_reasoning || prevJob?.triage_reasoning,
+                suggested_profile: j.suggested_profile || prevJob?.suggested_profile,
+                operation: prevJob?.operation || (j.status === 'awaiting_profile' ? `Awaiting profile for ${j.disc_label || 'disc'}` : (j.status === 'ripping' ? `Ripping ${j.disc_label || 'disc'}` : 'Transcoding'))
               };
             } else if (j.status === 'completed' || j.status === 'failed') {
               delete next[j.id];
@@ -921,6 +925,19 @@ export default function App() {
     return data;
   };
 
+  const handleConfirmTranscodeProfile = async (jobId, profileId) => {
+    const res = await confirmTranscodeProfileApi(jobId, profileId);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = data.detail || res.statusText || 'Failed to confirm profile';
+      addLog(`Failed to confirm profile for ${jobId}: ${msg}`, 'error');
+      throw new Error(msg);
+    }
+    addLog(`Confirmed profile '${data.profile_name || profileId}' — starting transcode.`, 'ai');
+    await refreshData();
+    return data;
+  };
+
   const handleSaveSettings = async (newSettings) => {
     try {
       const res = await saveSettingsApi(newSettings);
@@ -1203,7 +1220,7 @@ export default function App() {
                 );
               })()}
               <div>
-                <div className="flex items-center space-x-2">
+                <div className="flex items-center flex-wrap gap-2">
                   <h2 className="text-base font-bold text-white tracking-wide">Optical Ingestion Drives</h2>
                   <span className="pill-neutral">
                     <span>{drives.length} {drives.length === 1 ? 'Drive' : 'Drives'}</span>
@@ -1220,6 +1237,55 @@ export default function App() {
                       </>
                     )}
                   </span>
+                  {drives.length > 0 && (() => {
+                    const getDriveCaps = (d) => {
+                      if (Array.isArray(d.capabilities) && d.capabilities.length > 0) return d.capabilities;
+                      const m = (d.model || '').toUpperCase();
+                      const dt = (d.disc_type || '').toUpperCase();
+                      const has4k = dt === '4K' || dt === 'UHD' || /(WH16NS60|BH16NS40|BH16NS55|BDR-XD08U|BDR-XD07U|BDR-S13|BDR-S12|BDR-212|BDR-213|BW-16D1HT|BU40N|BP60NB10|UHD)/.test(m);
+                      const hasBd = has4k || dt === 'BD' || /(BD|BDR|BLU-RAY|WH16|BH16|BW-16|BU40|BP60|BP50)/.test(m);
+                      return has4k ? ['DVD', 'BD', '4K'] : hasBd ? ['DVD', 'BD'] : ['DVD'];
+                    };
+                    const capDrives = { DVD: [], BD: [], '4K': [] };
+                    for (const d of drives) {
+                      const caps = getDriveCaps(d);
+                      const bay = d.tray_label || d.device_path;
+                      if (caps.includes('DVD')) capDrives.DVD.push(bay);
+                      if (caps.includes('BD')) capDrives.BD.push(bay);
+                      if (caps.includes('4K')) capDrives['4K'].push(bay);
+                    }
+                    const capBadges = [
+                      {
+                        key: 'DVD',
+                        label: 'DVD',
+                        classes: 'bg-purple-500/15 text-purple-300 border-purple-500/30',
+                        title: `DVD Capable • ${capDrives.DVD.length} ${capDrives.DVD.length === 1 ? 'drive' : 'drives'} (${capDrives.DVD.join(', ')})`,
+                      },
+                      {
+                        key: 'BD',
+                        label: 'Blu-ray',
+                        classes: 'bg-blue-500/15 text-blue-300 border-blue-500/30',
+                        title: `Blu-ray Capable • ${capDrives.BD.length} ${capDrives.BD.length === 1 ? 'drive' : 'drives'} (${capDrives.BD.join(', ')})`,
+                      },
+                      {
+                        key: '4K',
+                        label: '4K UHD',
+                        classes: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
+                        title: `4K UHD Capable • ${capDrives['4K'].length} ${capDrives['4K'].length === 1 ? 'drive' : 'drives'} (${capDrives['4K'].join(', ')})`,
+                      },
+                    ];
+                    return capBadges
+                      .filter(b => capDrives[b.key].length > 0)
+                      .map(b => (
+                        <span
+                          key={b.key}
+                          title={b.title}
+                          className={`inline-flex items-center px-2.5 py-0.5 text-[11px] font-mono font-semibold rounded-full border shadow-sm ${b.classes}`}
+                        >
+                          {b.label}
+                        </span>
+                      ));
+                  })()}
                 </div>
                 <p className="text-xs text-slate-400">High-speed laser dumping & automated tray ejection</p>
               </div>
@@ -1335,6 +1401,7 @@ export default function App() {
             gpuInfo={gpuInfo}
             settings={settings}
             onIgnoreTrack={handleIgnoreTranscodeTrack}
+            onConfirmProfile={handleConfirmTranscodeProfile}
           />
         </div>
 

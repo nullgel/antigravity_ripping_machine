@@ -32,43 +32,43 @@ function getProfileBadgeInfo(profileId) {
   switch (profileId) {
     case 'dvd_animation':
       return {
-        label: 'DVD • Animation (CPU)',
+        label: 'Animation (CPU)',
         classes: 'bg-purple-500/15 text-purple-300 border-purple-500/30',
         title: 'Auto Profile: DVD Animation (CPU x265, IVTC detelecine, tune animation)'
       };
     case 'dvd_live_action':
       return {
-        label: 'DVD • Live Action (CPU)',
+        label: 'Live Action (CPU)',
         classes: 'bg-purple-500/15 text-purple-300 border-purple-500/30',
         title: 'Auto Profile: DVD Live Action (CPU x265, IVTC detelecine)'
       };
     case 'bluray_animation':
       return {
-        label: 'BD • Animation (GPU)',
+        label: 'Animation (GPU)',
         classes: 'bg-blue-500/15 text-blue-300 border-blue-500/30',
-        title: 'Auto Profile: Blu-ray Animation (NVIDIA NVENC Fast)'
+        title: 'Auto Profile: Blu-ray Animation & 3D CGI (10-bit NVIDIA NVENC CQ 20)'
       };
     case 'bluray_live_action':
       return {
-        label: 'BD • Live Action (GPU)',
+        label: 'Live Action (GPU)',
         classes: 'bg-blue-500/15 text-blue-300 border-blue-500/30',
         title: 'Auto Profile: Blu-ray Live Action (NVIDIA NVENC)'
       };
     case 'bluray_archival':
       return {
-        label: 'BD • Archival (CPU)',
+        label: 'Archival (CPU)',
         classes: 'bg-blue-500/15 text-blue-300 border-blue-500/30',
         title: 'Profile: Blu-ray Archival (CPU x265)'
       };
     case 'uhd_4k':
       return {
-        label: '4K • Remux Passthrough',
+        label: 'Remux Passthrough',
         classes: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
         title: 'Auto Profile: 4K UHD Remux Passthrough (1:1 Lossless HDR/Atmos)'
       };
     case 'uhd_4k_compressed':
       return {
-        label: '4K • Compressed (GPU)',
+        label: 'Compressed (GPU)',
         classes: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
         title: 'Profile: 4K UHD Compressed (NVIDIA NVENC 2160p)'
       };
@@ -437,25 +437,21 @@ export default function DriveCard({ drive, driveStatus, activeJob, latestJob, on
               }
               const isOverridden = Boolean(currentDrive.profile_override && currentDrive.profile_override !== 'auto');
               const isConfirmed = isOverridden || currentDrive.profile_confirmed !== false;
+              const isPendingAuto = !isConfirmed && !isOverridden && !is4K;
+              const discTypeLabel = is4K ? '4K UHD' : isBd ? 'Blu-ray' : isDvd ? 'DVD' : 'Optical Disc';
               return (
-                <div className={`inline-flex items-stretch -space-x-px rounded-full shrink-0 shadow-sm ${
-                  !isConfirmed ? 'ring-1 ring-amber-500/50 rounded-full' : ''
-                }`}>
+                <div className="inline-flex items-stretch -space-x-px rounded-full shrink-0 shadow-sm">
                   <span
-                    className={`px-2.5 py-0.5 rounded-l-full text-[11px] font-mono font-semibold border border-r-0 flex items-center ${
-                      !isConfirmed
-                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                        : badge.classes
-                    }`}
+                    className={`px-2.5 py-0.5 rounded-l-full text-[11px] font-mono font-semibold border border-r-0 flex items-center ${badge.classes}`}
                     title={
                       isOverridden
                         ? `Manual Override: ${badge.title}`
-                        : !isConfirmed
-                        ? `Title not automatically confirmed • Fallback default applied (${badge.title})`
+                        : isPendingAuto
+                        ? `${discTypeLabel} • Profile will be auto-detected visually via AI right after ripping • Click to override manually`
                         : badge.title
                     }
                   >
-                    {badge.label}
+                    {isPendingAuto ? 'Auto (Pending AI)' : badge.label}
                   </span>
                   <button
                     type="button"
@@ -463,27 +459,19 @@ export default function DriveCard({ drive, driveStatus, activeJob, latestJob, on
                       e.stopPropagation();
                       setIsProfileModalOpen(true);
                     }}
-                    className={`px-2 rounded-r-full text-[11px] font-mono font-semibold border hover:brightness-125 active:brightness-95 transition flex items-center justify-center cursor-pointer self-stretch ${
-                      !isConfirmed
-                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/40 hover:bg-amber-500/30'
-                        : badge.classes
-                    }`}
+                    className={`px-2 rounded-r-full text-[11px] font-mono font-semibold border hover:brightness-125 active:brightness-95 transition flex items-center justify-center cursor-pointer self-stretch ${badge.classes}`}
                     title={
-                      !isConfirmed
-                        ? "Title not automatically confirmed • Click to verify or choose profile"
-                        : "Change transcoding quality profile for this disc"
+                      isPendingAuto
+                        ? `${discTypeLabel} • Profile will be auto-detected visually via AI right after ripping • Click to choose manually`
+                        : 'Change transcoding quality profile for this disc'
                     }
                     aria-label={
-                      !isConfirmed
-                        ? "Title not automatically confirmed. Change transcoding quality profile"
-                        : "Change transcoding quality profile"
+                      isPendingAuto
+                        ? `${discTypeLabel} auto profile pending AI visual triage. Click to override manually`
+                        : 'Change transcoding quality profile'
                     }
                   >
-                    {!isConfirmed ? (
-                      <span className="font-mono font-black text-[11px] leading-none px-0.5 text-amber-300 animate-pulse">?</span>
-                    ) : (
-                      <ChevronRight className="w-3 h-3 stroke-[2.5]" />
-                    )}
+                    <ChevronRight className="w-3 h-3 stroke-[2.5]" />
                   </button>
                 </div>
               );

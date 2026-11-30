@@ -674,6 +674,16 @@ def test_set_drive_read_speed_uses_dvd_base_in_bd_drive():
         assert bd_cmd[2:6] == ["bb", "00", "23", "1e"]
 
 
+def test_detect_drive_capabilities():
+    assert DriveManager.detect_drive_capabilities("HL-DT-ST DVD+-RW GH82N") == ["DVD"]
+    assert DriveManager.detect_drive_capabilities("TSSTcorp DVD-ROM TS-H353C") == ["DVD"]
+    assert DriveManager.detect_drive_capabilities("PIONEER BD-RW BDR-209D") == ["DVD", "BD"]
+    assert DriveManager.detect_drive_capabilities("HL-DT-ST BD-RE  WH16NS60") == ["DVD", "BD", "4K"]
+    assert DriveManager.detect_drive_capabilities("HL-DT-ST BD-RE  BH16NS40") == ["DVD", "BD", "4K"]
+    assert DriveManager.detect_drive_capabilities("PIONEER BD-RW  BDR-XD08U") == ["DVD", "BD", "4K"]
+    assert DriveManager.detect_drive_capabilities("Optical Drive", disc_type="4K") == ["DVD", "BD", "4K"]
+
+
 
 
 

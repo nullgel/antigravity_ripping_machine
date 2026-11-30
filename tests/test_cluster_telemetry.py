@@ -228,6 +228,7 @@ def test_cluster_toggle_controller_and_remote_workers(tmp_path):
     orig_numa = api_main.settings.numa_nodes_count
     orig_max_cpu = api_main.settings.max_cpu_transcodes
     orig_tx = api_main.transcoder
+    orig_file_org = api_main.file_organizer
 
     remote_nodes = [
         {"name": "Cold Worker 1", "host": "192.0.2.31", "user": "worker", "enabled": True, "slots": 1},
@@ -316,5 +317,105 @@ def test_cluster_toggle_controller_and_remote_workers(tmp_path):
             api_main.settings.numa_nodes_count = orig_numa
             api_main.settings.max_cpu_transcodes = orig_max_cpu
             api_main.transcoder = orig_tx
+            api_main.file_organizer = orig_file_org
             cluster_telemetry._cached_response = None
             cluster_telemetry._cached_at = 0.0
+
+
+def test_post_settings_updates_cluster_performance_and_thermal_guard(tmp_path):
+    from backend.api import main as api_main
+
+    orig_config_dir = api_main.settings.config_dir
+    orig_local_enabled = api_main.settings.local_cpu_enabled
+    orig_local_threads = api_main.settings.local_cpu_threads
+    orig_local_encopts = api_main.settings.local_cpu_encopts
+    orig_local_nice = api_main.settings.local_cpu_nice
+    orig_thermal_en = api_main.settings.cluster_thermal_guard_enabled
+    orig_pause_c = api_main.settings.cluster_thermal_pause_c
+    orig_resume_c = api_main.settings.cluster_thermal_resume_c
+    orig_remote = [dict(n) for n in api_main.settings.remote_transcode_nodes]
+    orig_numa = api_main.settings.numa_nodes_count
+    orig_max_cpu = api_main.settings.max_cpu_transcodes
+    orig_tx = api_main.transcoder
+    orig_file_org = api_main.file_organizer
+
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]), \
+         patch("backend.config._detect_local_numa_nodes_count", return_value=1):
+        test_tx = HandBrakeTranscoder(encoder_type="cpu", max_cpu_transcodes=1, remote_nodes=[])
+        try:
+            api_main.settings.config_dir = tmp_path / "cfg"
+            api_main.transcoder = test_tx
+
+            with patch.object(
+                test_tx,
+                "apply_remote_cpu_limit",
+                new=AsyncMock(return_value=(True, "Updated 192.0.2.20 container CPU limit to 4.5")),
+            ) as mock_limit:
+                res = client.post(
+                    "/api/settings",
+                    json={
+                        "local_cpu_enabled": True,
+                        "local_cpu_threads": 6,
+                        "local_cpu_encopts": "no-sao=1",
+                        "local_cpu_nice": 10,
+                        "cluster_thermal_guard_enabled": True,
+                        "cluster_thermal_pause_c": 82,
+                        "cluster_thermal_resume_c": 72,
+                        "remote_transcode_nodes": [
+                            {
+                                "name": "Worker 20",
+                                "host": "192.0.2.20",
+                                "user": "worker",
+                                "slots": 1,
+                                "enabled": True,
+                                "encopts": "no-sao=1",
+                                "cpu_limit": 4.5,
+                                "x265_threads": 4,
+                                "nice_level": 10,
+                            },
+                            {
+                                "name": "Empty Row",
+                                "host": "   ",
+                                "enabled": True,
+                            },
+                        ],
+                    },
+                )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["local_cpu_threads"] == 6
+            assert body["local_cpu_encopts"] == "no-sao=1"
+            assert body["local_cpu_nice"] == 10
+            assert body["cluster_thermal_guard_enabled"] is True
+            assert body["cluster_thermal_pause_c"] == 82
+            assert body["cluster_thermal_resume_c"] == 72
+            assert len(body["remote_transcode_nodes"]) == 1
+            node = body["remote_transcode_nodes"][0]
+            assert node["host"] == "192.0.2.20"
+            assert node["cpu_limit"] == 4.5
+            assert node["x265_threads"] == 4
+            assert node["nice_level"] == 10
+
+            assert test_tx.local_cpu_threads == 6
+            assert test_tx.local_cpu_nice == 10
+            assert test_tx.thermal_guard_enabled is True
+            assert test_tx.thermal_pause_c == 82
+            assert test_tx.thermal_resume_c == 72
+            mock_limit.assert_awaited_once()
+        finally:
+            api_main.settings.config_dir = orig_config_dir
+            api_main.settings.local_cpu_enabled = orig_local_enabled
+            api_main.settings.local_cpu_threads = orig_local_threads
+            api_main.settings.local_cpu_encopts = orig_local_encopts
+            api_main.settings.local_cpu_nice = orig_local_nice
+            api_main.settings.cluster_thermal_guard_enabled = orig_thermal_en
+            api_main.settings.cluster_thermal_pause_c = orig_pause_c
+            api_main.settings.cluster_thermal_resume_c = orig_resume_c
+            api_main.settings.remote_transcode_nodes = orig_remote
+            api_main.settings.numa_nodes_count = orig_numa
+            api_main.settings.max_cpu_transcodes = orig_max_cpu
+            api_main.transcoder = orig_tx
+            api_main.file_organizer = orig_file_org
+            cluster_telemetry._cached_response = None
+            cluster_telemetry._cached_at = 0.0
+

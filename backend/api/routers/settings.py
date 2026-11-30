@@ -17,6 +17,7 @@ from backend.api.schemas import (
 )
 from backend.api.security import is_masked, mask_settings, sanitize_settings_update
 from backend.config import _detect_numa_nodes_count
+from backend.core.transcoder import HandBrakeTranscoder
 from backend.intelligence.file_organizer import FileOrganizer
 from backend.intelligence.gemini_matcher import GeminiMatcher
 
@@ -28,6 +29,32 @@ router = APIRouter(tags=["settings"])
 def _api():
     from backend.api import main as api_main
     return api_main
+
+
+def _sanitize_remote_nodes(nodes: list[dict]) -> list[dict]:
+    """Normalizes user-submitted remote worker dicts and drops empty entries."""
+    cleaned: list[dict] = []
+    for raw in nodes or []:
+        if not isinstance(raw, dict):
+            continue
+        host = str(raw.get("host") or "").strip()
+        if not host:
+            continue
+        entry: dict = {
+            "host": host,
+            "name": str(raw.get("name") or host).strip() or host,
+            "user": str(raw.get("user") or "root").strip() or "root",
+            "slots": max(1, min(4, int(raw.get("slots") or 1))),
+            "work_dir": str(raw.get("work_dir") or "/tmp/agrm-worker").strip() or "/tmp/agrm-worker",
+            "container": str(raw.get("container") or "agrm-handbrake-worker").strip() or "agrm-handbrake-worker",
+            "enabled": bool(raw.get("enabled", True)),
+            "encopts": (str(raw.get("encopts") or "").strip() or None),
+            "cpu_limit": HandBrakeTranscoder._normalize_cpu_limit(raw.get("cpu_limit")),
+            "x265_threads": HandBrakeTranscoder._normalize_x265_threads(raw.get("x265_threads")),
+            "nice_level": HandBrakeTranscoder._normalize_nice_level(raw.get("nice_level")),
+        }
+        cleaned.append(entry)
+    return cleaned
 
 
 @router.get("/api/quality-profiles", response_model=list[QualityProfileItem])
@@ -66,6 +93,23 @@ async def update_settings(req: SettingsUpdateRequest):
         if secret not in data:
             setattr(req, secret, None)
     prev_remote_nodes = list(getattr(api.settings, "remote_transcode_nodes", None) or [])
+    if "remote_transcode_nodes" in data and isinstance(data["remote_transcode_nodes"], list):
+        data["remote_transcode_nodes"] = _sanitize_remote_nodes(data["remote_transcode_nodes"])
+    if "local_cpu_threads" in data:
+        data["local_cpu_threads"] = max(0, int(data["local_cpu_threads"] or 0))
+    if "local_cpu_encopts" in data:
+        data["local_cpu_encopts"] = str(data["local_cpu_encopts"] or "").strip()
+    if "local_cpu_nice" in data:
+        data["local_cpu_nice"] = HandBrakeTranscoder._normalize_nice_level(data["local_cpu_nice"])
+    if "cluster_thermal_pause_c" in data:
+        data["cluster_thermal_pause_c"] = max(60, min(98, int(data["cluster_thermal_pause_c"] or 85)))
+    if "cluster_thermal_resume_c" in data:
+        pause_ref = data.get("cluster_thermal_pause_c", getattr(api.settings, "cluster_thermal_pause_c", 85))
+        data["cluster_thermal_resume_c"] = max(50, min(int(pause_ref) - 2, int(data["cluster_thermal_resume_c"] or 75)))
+    elif "cluster_thermal_pause_c" in data:
+        cur_resume = int(getattr(api.settings, "cluster_thermal_resume_c", 75) or 75)
+        if cur_resume > data["cluster_thermal_pause_c"] - 2:
+            data["cluster_thermal_resume_c"] = max(50, data["cluster_thermal_pause_c"] - 2)
     for k, v in data.items():
         try:
             setattr(api.settings, k, v)
@@ -108,6 +152,58 @@ async def update_settings(req: SettingsUpdateRequest):
             api.transcoder.set_cpu_concurrency(clamped_cpu)
         api.cluster_telemetry._cached_response = None
         api.save_settings(api.settings)
+
+        # Apply live Docker --cpus updates for enabled remote nodes whose cpu_limit changed
+        prev_limits_by_host = {
+            str(n.get("host") or "").strip(): HandBrakeTranscoder._normalize_cpu_limit(n.get("cpu_limit"))
+            for n in prev_remote_nodes
+            if isinstance(n, dict)
+        }
+        for node in api.settings.remote_transcode_nodes or []:
+            if not isinstance(node, dict) or not node.get("enabled", True):
+                continue
+            host = str(node.get("host") or "").strip()
+            new_limit = HandBrakeTranscoder._normalize_cpu_limit(node.get("cpu_limit"))
+            if host and (
+                (host in prev_limits_by_host and prev_limits_by_host[host] != new_limit)
+                or (host not in prev_limits_by_host and new_limit is not None)
+            ):
+                try:
+                    ok, msg = await api.transcoder.apply_remote_cpu_limit(node)
+                    await api.emit_log(msg, "info" if ok else "warning")
+                except Exception as err:
+                    await api.emit_log(f"Failed applying CPU limit on {host}: {err}", "warning")
+
+    if any(f in data for f in ("local_cpu_threads", "local_cpu_encopts", "local_cpu_nice")):
+        api.transcoder.set_local_cpu_performance(
+            threads=getattr(api.settings, "local_cpu_threads", 0),
+            encopts=getattr(api.settings, "local_cpu_encopts", ""),
+            nice_level=getattr(api.settings, "local_cpu_nice", 0),
+        )
+        api.cluster_telemetry._cached_response = None
+
+    if any(f in data for f in ("cluster_thermal_guard_enabled", "cluster_thermal_pause_c", "cluster_thermal_resume_c")):
+        api.transcoder.set_thermal_guard(
+            enabled=bool(getattr(api.settings, "cluster_thermal_guard_enabled", False)),
+            pause_c=int(getattr(api.settings, "cluster_thermal_pause_c", 85) or 85),
+            resume_c=int(getattr(api.settings, "cluster_thermal_resume_c", 75) or 75),
+        )
+        api.cluster_telemetry._cached_response = None
+
+    if any(
+        f in data
+        for f in (
+            "remote_transcode_nodes",
+            "local_cpu_enabled",
+            "local_cpu_threads",
+            "local_cpu_encopts",
+            "local_cpu_nice",
+            "cluster_thermal_guard_enabled",
+            "cluster_thermal_pause_c",
+            "cluster_thermal_resume_c",
+        )
+    ):
+        await api.broadcast_ws("settings_updated", mask_settings(api.settings.model_dump(mode="json")))
     if req.max_cpu_transcodes is not None:
         if getattr(api.settings, "numa_nodes_count", 1) > 1:
             req.max_cpu_transcodes = min(req.max_cpu_transcodes, api.settings.numa_nodes_count)

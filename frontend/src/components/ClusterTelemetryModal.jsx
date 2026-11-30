@@ -320,6 +320,26 @@ export default function ClusterTelemetryModal({ isOpen, onClose, cpuInfo, gpuInf
                           AVX-512
                         </span>
                       )}
+                      {node.thermal_paused && (
+                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/35">
+                          Thermal Cooldown
+                        </span>
+                      )}
+                      {typeof node.cpu_limit === 'number' && node.cpu_limit > 0 && (
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 border border-sky-500/25">
+                          ≤{node.cpu_limit} CPUs
+                        </span>
+                      )}
+                      {typeof node.x265_threads === 'number' && node.x265_threads > 0 && (
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-300 border border-purple-500/25">
+                          x265 {node.x265_threads}T
+                        </span>
+                      )}
+                      {typeof node.nice_level === 'number' && node.nice_level > 0 && (
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                          nice {node.nice_level}
+                        </span>
+                      )}
                     </div>
                     <div className="text-xs text-slate-400 font-mono mt-0.5 flex flex-wrap items-center gap-x-2">
                       <span>{node.host || 'localhost'}</span>

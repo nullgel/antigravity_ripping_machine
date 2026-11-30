@@ -1,3 +1,4 @@
+import asyncio
 import pytest
 import json
 from unittest.mock import patch, AsyncMock
@@ -956,6 +957,346 @@ async def test_local_cpu_disabled_skips_local_fallback_on_remote_failure(tmp_pat
 
         assert local_called_single is False
         assert tx_single._cpu_slot_queue.qsize() == 1
+
+
+@pytest.mark.asyncio
+async def test_remote_failover_prioritizes_retry_and_invokes_on_requeue(tmp_path):
+    worker1 = {
+        "host": "192.0.2.20",
+        "user": "worker",
+        "name": "Worker 20",
+        "slots": 1,
+        "work_dir": "/tmp/agrm-worker",
+        "container": "agrm-handbrake-worker",
+        "enabled": True,
+    }
+    worker2 = {
+        "host": "192.0.2.22",
+        "user": "worker",
+        "name": "Worker 22",
+        "slots": 1,
+        "work_dir": "/tmp/agrm-worker",
+        "container": "agrm-handbrake-worker",
+        "enabled": True,
+    }
+
+    in_file = tmp_path / "retry.mkv"
+    out_file = tmp_path / "retry_out.mkv"
+    in_file.write_bytes(b"raw")
+
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=2,
+            remote_nodes=[worker1, worker2],
+            local_cpu_enabled=False,
+        )
+
+        # Hold worker2 busy while allowing the failing track to claim worker1
+        first = await tx._acquire_cpu_slot()
+        second = await tx._acquire_cpu_slot()
+        slot_w1 = first if first["host"] == "192.0.2.20" else second
+        slot_w2 = second if first["host"] == "192.0.2.20" else first
+        tx._release_cpu_slot(slot_w1)
+
+        # Queue 2 normal waiters behind the active slots (they must wait since only worker1 is freed for the retry task first)
+        normal_order: list[str] = []
+
+        async def normal_waiter(label: str):
+            s = await tx._acquire_cpu_slot()
+            normal_order.append(f"{label}:{s['host']}")
+            tx._release_cpu_slot(s)
+
+        events: list[str] = []
+        requeued_gate = asyncio.Event()
+
+        async def fake_on_start(slot):
+            events.append(f"start:{slot.get('host')}")
+
+        async def fake_on_requeue(failed_slot, reason):
+            events.append(f"requeue:{failed_slot.get('host')}:{reason}")
+            requeued_gate.set()
+
+        async def fake_transcode_remote(input_file, output_file, preset, slot, **kwargs):
+            if slot["host"] == "192.0.2.20":
+                raise RuntimeError("segfault 139")
+            events.append(f"complete:{slot['host']}")
+            output_file.write_bytes(b"ok")
+            return output_file
+
+        with patch.object(tx, "_transcode_remote", side_effect=fake_transcode_remote):
+            retry_task = asyncio.create_task(
+                tx.transcode_track(
+                    in_file,
+                    out_file,
+                    preset="H.265 MKV 1080p30",
+                    on_start=fake_on_start,
+                    on_requeue=fake_on_requeue,
+                )
+            )
+            await requeued_gate.wait()
+
+            # Spawn 2 normal waiters behind the requeued track
+            w1 = asyncio.create_task(normal_waiter("n1"))
+            w2 = asyncio.create_task(normal_waiter("n2"))
+            await asyncio.sleep(0)
+
+            assert len(tx._priority_cpu_waiters) == 1
+            assert len(tx._normal_cpu_waiters) == 2
+
+            # Free worker2: priority failover retry must win worker2 before either normal waiter
+            tx._release_cpu_slot(slot_w2)
+            res = await retry_task
+            await asyncio.gather(w1, w2)
+
+        assert res == out_file
+        assert out_file.read_bytes() == b"ok"
+        assert events == [
+            "start:192.0.2.20",
+            "requeue:192.0.2.20:segfault 139",
+            "start:192.0.2.22",
+            "complete:192.0.2.22",
+        ]
+        assert len(normal_order) == 2
+
+
+@pytest.mark.asyncio
+async def test_normal_waiter_receives_recovered_worker_while_priority_waiter_excludes_it():
+    worker1 = {"host": "192.0.2.20", "user": "worker", "name": "Worker 20", "slots": 1, "enabled": True}
+    worker2 = {"host": "192.0.2.22", "user": "worker", "name": "Worker 22", "slots": 1, "enabled": True}
+
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=2,
+            remote_nodes=[worker1, worker2],
+            local_cpu_enabled=False,
+        )
+        s1 = await tx._acquire_cpu_slot()
+        s2 = await tx._acquire_cpu_slot()
+        slot_w1 = s1 if s1["host"] == "192.0.2.20" else s2
+        slot_w2 = s2 if s1["host"] == "192.0.2.20" else s1
+
+        prio_task = asyncio.create_task(
+            tx._acquire_cpu_slot(exclude_hosts={"192.0.2.20"}, priority=True)
+        )
+        normal_task = asyncio.create_task(tx._acquire_cpu_slot())
+        await asyncio.sleep(0)
+
+        # Releasing non-cooled-down worker1 should go straight to normal_task while prio_task still waits for worker2
+        tx._release_cpu_slot(slot_w1)
+        normal_slot = await asyncio.wait_for(normal_task, timeout=1.0)
+        assert normal_slot["host"] == "192.0.2.20"
+        assert not prio_task.done()
+
+        # Releasing worker2 unblocks prio_task
+        tx._release_cpu_slot(slot_w2)
+        prio_slot = await asyncio.wait_for(prio_task, timeout=1.0)
+        assert prio_slot["host"] == "192.0.2.22"
+
+        tx._release_cpu_slot(normal_slot)
+        tx._release_cpu_slot(prio_slot)
+        assert tx._cpu_slot_queue.qsize() == 2
+
+
+@pytest.mark.asyncio
+async def test_waiter_cancellation_releases_raced_slot_without_leaking():
+    worker1 = {"host": "192.0.2.20", "user": "worker", "name": "Worker 20", "slots": 1, "enabled": True}
+
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=1,
+            remote_nodes=[worker1],
+            local_cpu_enabled=False,
+        )
+        held = await tx._acquire_cpu_slot()
+        waiter = asyncio.create_task(tx._acquire_cpu_slot())
+        await asyncio.sleep(0)
+
+        # Simulate a race where the waiter's future resolves right before the task is cancelled
+        tx._release_cpu_slot(held)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        assert tx._cpu_slot_queue.qsize() == 1
+        assert len(tx._in_flight_cpu_slots) == 0
+        assert len(tx._normal_cpu_waiters) == 0
+
+
+def test_build_command_cpu_threads_and_encopts(tmp_path):
+    in_file = tmp_path / "in.mkv"
+    out_file = tmp_path / "out.mkv"
+
+    # 1. Local NUMA slot with thread cap + extra encopts
+    with patch(
+        "backend.core.transcoder.detect_numa_nodes",
+        return_value=[
+            {"node_id": 0, "cpulist": "0-7"},
+            {"node_id": 1, "cpulist": "8-15"},
+        ],
+    ), patch("shutil.which", return_value="/usr/bin/taskset"):
+        tx_numa = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=2,
+            local_cpu_threads=6,
+            local_cpu_encopts="no-sao=1",
+        )
+        slot0 = tx_numa._create_slot(0)
+        cmd_numa = tx_numa.build_command(in_file, out_file, preset="H.265 MKV 1080p30", slot=slot0)
+        encopts_idx = cmd_numa.index("--encopts")
+        assert cmd_numa[encopts_idx + 1] == "no-sao=1:pools=6,-"
+
+    # 2. Local non-NUMA with thread cap
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx_flat = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=1,
+            local_cpu_threads=4,
+        )
+        cmd_flat = tx_flat.build_command(in_file, out_file, preset="H.265 MKV 1080p30")
+        assert cmd_flat[cmd_flat.index("--encopts") + 1] == "pools=4"
+
+        # 3. Remote x265_threads merges with encopts without duplicating explicit pools=
+        cmd_remote = tx_flat.build_command(
+            in_file,
+            out_file,
+            preset="H.265 MKV 1080p30",
+            encopts="asm=avx512",
+            x265_threads=4,
+            binary_override="HandBrakeCLI",
+        )
+        assert cmd_remote[cmd_remote.index("--encopts") + 1] == "asm=avx512:pools=4"
+
+        cmd_explicit_pools = tx_flat.build_command(
+            in_file,
+            out_file,
+            preset="H.265 MKV 1080p30",
+            encopts="asm=avx512:pools=3",
+            x265_threads=4,
+            binary_override="HandBrakeCLI",
+        )
+        assert cmd_explicit_pools[cmd_explicit_pools.index("--encopts") + 1] == "asm=avx512:pools=3"
+
+
+@pytest.mark.asyncio
+async def test_remote_nice_level_and_apply_cpu_limit(tmp_path):
+    in_file = tmp_path / "in.mkv"
+    out_file = tmp_path / "out.mkv"
+    in_file.write_bytes(b"raw")
+
+    worker = {
+        "host": "192.0.2.20",
+        "user": "worker",
+        "name": "Worker 20",
+        "slots": 1,
+        "work_dir": "/tmp/agrm-worker",
+        "container": "agrm-handbrake-worker",
+        "enabled": True,
+        "cpu_limit": 4.5,
+        "x265_threads": 4,
+        "nice_level": 10,
+    }
+
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=1,
+            remote_nodes=[worker],
+            local_cpu_enabled=False,
+        )
+
+        # Verify apply_remote_cpu_limit runs docker update --cpus 4.5 and 0 for unlimited
+        recorded_cmds: list[tuple] = []
+
+        async def fake_subproc(*args, **kwargs):
+            recorded_cmds.append(args)
+            proc = AsyncMock()
+            cmd_str = " ".join(str(a) for a in args)
+            if "docker update --cpus" in cmd_str:
+                proc.returncode = 0
+                proc.communicate = AsyncMock(return_value=(b"agrm-handbrake-worker\n", b""))
+            elif args[0] == "scp" and str(args[-1]).endswith(".mkv.part"):
+                tmp_path.joinpath("out.mkv.part").write_bytes(b"encoded")
+                proc.returncode = 0
+                proc.communicate = AsyncMock(return_value=(b"", b""))
+            elif args[0] == "ssh" and "sudo docker exec -i" in cmd_str:
+                proc.returncode = 0
+                proc.stdout.readline.side_effect = [
+                    b"Encoding: task 1 of 1, 100.0 % (40.0 fps, avg 40.0 fps, ETA 00h00m00s)\n",
+                    b"",
+                ]
+                proc.wait = AsyncMock(return_value=0)
+            else:
+                proc.returncode = 0
+                proc.communicate = AsyncMock(return_value=(b"", b""))
+                proc.wait = AsyncMock(return_value=0)
+            return proc
+
+        with patch("asyncio.create_subprocess_exec", side_effect=fake_subproc):
+            res = await tx.transcode_track(in_file, out_file, preset="H.265 MKV 1080p30")
+            assert res == out_file
+
+            ok, msg = await tx.apply_remote_cpu_limit({"host": "192.0.2.20", "user": "worker", "cpu_limit": None})
+            assert ok is True
+            assert "to 0" in msg
+
+        docker_update_cmds = [" ".join(map(str, c)) for c in recorded_cmds if "docker update --cpus" in " ".join(map(str, c))]
+        assert any("--cpus 4.5 agrm-handbrake-worker" in c for c in docker_update_cmds)
+        assert any("--cpus 0 agrm-handbrake-worker" in c for c in docker_update_cmds)
+
+        hb_ssh_cmds = [" ".join(map(str, c)) for c in recorded_cmds if "sudo docker exec -i" in " ".join(map(str, c))]
+        assert len(hb_ssh_cmds) == 1
+        assert "nice -n 10 HandBrakeCLI" in hb_ssh_cmds[0]
+        assert "pools=4" in hb_ssh_cmds[0]
+
+
+@pytest.mark.asyncio
+async def test_thermal_guard_hysteresis_pauses_and_resumes():
+    w1 = {"host": "192.0.2.20", "user": "worker", "name": "Worker 20", "slots": 1, "enabled": True}
+    w2 = {"host": "192.0.2.22", "user": "worker", "name": "Worker 22", "slots": 1, "enabled": True}
+
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=2,
+            remote_nodes=[w1, w2],
+            local_cpu_enabled=False,
+            thermal_guard_enabled=True,
+            thermal_pause_c=85,
+            thermal_resume_c=75,
+        )
+
+        paused, resumed = tx.update_node_temperatures({"192.0.2.20": 86, "192.0.2.22": 60})
+        assert paused == ["192.0.2.20"]
+        assert resumed == []
+
+        # Acquire must skip thermal-paused .20 and pick healthy .22
+        slot = await tx._acquire_cpu_slot()
+        assert slot["host"] == "192.0.2.22"
+
+        # Next waiter blocks while .22 is busy and .20 is paused
+        waiter = asyncio.create_task(tx._acquire_cpu_slot())
+        await asyncio.sleep(0.02)
+        assert not waiter.done()
+
+        # Cooling to 78°C (between 75°C and 85°C) must keep hysteresis pause active
+        paused2, resumed2 = tx.update_node_temperatures({"192.0.2.20": 78})
+        assert paused2 == []
+        assert resumed2 == []
+        await asyncio.sleep(0.02)
+        assert not waiter.done()
+
+        # Cooling to <= 75°C resumes .20 and dispatches waiting task
+        paused3, resumed3 = tx.update_node_temperatures({"192.0.2.20": 75})
+        assert paused3 == []
+        assert resumed3 == ["192.0.2.20"]
+        resumed_slot = await asyncio.wait_for(waiter, timeout=1.0)
+        assert resumed_slot["host"] == "192.0.2.20"
+
+        tx._release_cpu_slot(slot)
+        tx._release_cpu_slot(resumed_slot)
 
 
 

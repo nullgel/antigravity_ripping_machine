@@ -76,6 +76,8 @@ export const updateTrackApi = (trackId, updateData) => postJson('/api/staging/up
 export const approveAllStagingApi = (filter) => postJson('/api/staging/approve_all', filter || {});
 export const ignoreTranscodeTrackApi = (trackId, jobId = null, reason = null) =>
   postJson('/api/transcoding/ignore', { track_id: trackId, job_id: jobId, reason });
+export const confirmTranscodeProfileApi = (jobId, profileId) =>
+  postJson('/api/transcoding/confirm-profile', { job_id: jobId, profile_id: profileId });
 export const saveSettingsApi = (newSettings) => postJson('/api/settings', newSettings);
 export const toggleClusterNodeApi = (nodeId, enabled) =>
   postJson('/api/cluster/nodes/toggle', { node_id: nodeId, enabled });

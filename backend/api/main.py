@@ -88,6 +88,12 @@ transcoder = HandBrakeTranscoder(
     max_gpu_transcodes=getattr(settings, "max_gpu_transcodes", getattr(settings, "max_concurrent_transcodes", 3)),
     remote_nodes=getattr(settings, "remote_transcode_nodes", None),
     local_cpu_enabled=getattr(settings, "local_cpu_enabled", True),
+    local_cpu_threads=getattr(settings, "local_cpu_threads", 0),
+    local_cpu_encopts=getattr(settings, "local_cpu_encopts", ""),
+    local_cpu_nice=getattr(settings, "local_cpu_nice", 0),
+    thermal_guard_enabled=getattr(settings, "cluster_thermal_guard_enabled", False),
+    thermal_pause_c=getattr(settings, "cluster_thermal_pause_c", 85),
+    thermal_resume_c=getattr(settings, "cluster_thermal_resume_c", 75),
 )
 cluster_telemetry = ClusterTelemetryCollector(
     ssh_key_path=transcoder.ssh_key_path,
@@ -103,6 +109,8 @@ GENERIC_DISC_LABELS = {
     "NEW", "VOLUME1", "VOL1", "UNTITLED", "PLAYALL", "DEFAULTLABEL",
     "DISC1", "DISC2", "DISC3", "DISC4", "DISC5", "DISC6", "DISC7", "DISC8",
     "TITLE", "TITLES", "BLURAY", "BD", "BDROM", "BDMV",
+    "LOGICALVOLUMEID", "VOLUMEID", "BLURAYDISC", "BDVIDEO",
+    "MAINMOVIE", "FEATURE", "MYDISC", "MOVIE",
 }
 
 
@@ -156,10 +164,11 @@ def resolve_drive_active_profile(disc_type: Optional[str], disc_label: Optional[
 
 def is_title_confirmed(disc_label: Optional[str], disc_type: Optional[str] = None) -> bool:
     """Determines if a disc title has been automatically confirmed via aliases, boxsets, or online lookup."""
+    if disc_type and disc_type.strip().upper() in ("4K", "UHD", "4K UHD", "4K-UHD"):
+        return True
     if not disc_label:
         return True
-    raw_upper = disc_label.strip().upper()
-    if raw_upper in ("DISC", "DVD_VIDEO", "BD_ROM", "UNTITLED", ""):
+    if is_generic_disc_label(disc_label):
         return False
 
     if getattr(metadata_fetcher, "boxset_registry", None):
@@ -313,6 +322,7 @@ async def emit_log(text: str, level: str = "info"):
 active_pipeline_drives: set[str] = set()
 active_job_progress_cache: dict[str, dict] = {}
 active_transcode_controllers: dict[str, dict] = {}
+pending_profile_confirmations: dict[str, dict] = {}
 cleaning_status: dict[str, dict] = {}
 active_reidentify_progress: dict = {
     "is_active": False,
@@ -373,6 +383,45 @@ def compute_weighted_overall_progress(
     return weighted_sum / total_weight
 
 
+async def _cluster_thermal_monitor_loop():
+    """Monitors cluster node temperatures when thermal auto-guard is enabled during active encodes."""
+    while True:
+        try:
+            await asyncio.sleep(15.0)
+            if not getattr(settings, "cluster_thermal_guard_enabled", False):
+                continue
+            has_activity = bool(transcoder.get_active_node_jobs()) or bool(transcoder.get_thermal_paused_nodes())
+            if not has_activity:
+                continue
+            prev_paused = transcoder.get_thermal_paused_nodes()
+            status_payload = await cluster_telemetry.get_cluster_status(
+                remote_nodes=getattr(settings, "remote_transcode_nodes", None),
+                transcoder=transcoder,
+                force_refresh=True,
+                local_cpu_enabled=getattr(settings, "local_cpu_enabled", True),
+            )
+            curr_paused = transcoder.get_thermal_paused_nodes()
+            nodes_by_id = {n.get("id"): n for n in status_payload.get("nodes", []) if isinstance(n, dict)}
+            for node_id in sorted(curr_paused - prev_paused):
+                info = nodes_by_id.get(node_id, {})
+                label = info.get("hostname") or info.get("name") or node_id
+                await emit_log(
+                    f"Thermal guard paused new tracks on '{label}' ({info.get('temp')}°C >= {transcoder.thermal_pause_c}°C).",
+                    "warning",
+                )
+            for node_id in sorted(prev_paused - curr_paused):
+                info = nodes_by_id.get(node_id, {})
+                label = info.get("hostname") or info.get("name") or node_id
+                await emit_log(
+                    f"Thermal guard resumed '{label}' ({info.get('temp')}°C <= {transcoder.thermal_resume_c}°C).",
+                    "info",
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            logger.debug("Cluster thermal monitor iteration error: %s", err)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await job_store.init_db()
@@ -380,10 +429,12 @@ async def lifespan(app: FastAPI):
     await job_store.cleanup_stale_jobs()
     ripper.apply_registration_key(settings.makemkv_key, settings.config_dir)
     poll_task = asyncio.create_task(drive_manager.poll_loop())
+    thermal_task = asyncio.create_task(_cluster_thermal_monitor_loop())
     spawn(auto_resume_raw_folders(), name="auto_resume_raw_folders")
     yield
     drive_manager.stop()
     poll_task.cancel()
+    thermal_task.cancel()
     await metadata_fetcher.close()
 
 

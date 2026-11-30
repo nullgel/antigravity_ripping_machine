@@ -109,6 +109,49 @@ class MediaAnalyzer:
 
         return extracted_images
 
+    async def extract_triage_preview_frames(
+        self,
+        video_path: Path,
+        output_dir: Path,
+        job_id: str,
+        duration_sec: int = 0,
+    ) -> list[Path]:
+        """Extracts 3 fast keyframes (~15%, 45%, 75%) from the primary track for visual profile triage."""
+        output_dir.mkdir(parents=True, exist_ok=True)
+        dur = duration_sec if duration_sec and duration_sec > 0 else await self.get_duration(video_path)
+        if dur >= 120:
+            timestamps = [max(15, int(dur * frac)) for frac in (0.15, 0.45, 0.75)]
+        elif dur > 30:
+            timestamps = [max(5, int(dur * frac)) for frac in (0.2, 0.5, 0.8)]
+        else:
+            timestamps = [15, 45, 75]
+
+        async def _grab(idx: int, ts: int) -> Optional[Path]:
+            out_img = output_dir / f"triage_{job_id}_{idx}.jpg"
+            cmd = [
+                self.ffmpeg_bin,
+                "-y",
+                "-ss", str(ts),
+                "-i", str(video_path),
+                "-frames:v", "1",
+                "-vf", "scale=640:-1",
+                "-q:v", "4",
+                str(out_img),
+            ]
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                )
+                await asyncio.wait_for(proc.communicate(), timeout=10.0)
+                if out_img.exists() and out_img.stat().st_size > 2000:
+                    return out_img
+            except Exception as e:
+                logger.debug("Triage preview extraction at %ds failed for %s: %s", ts, video_path.name, e)
+            return None
+
+        results = await asyncio.gather(*(_grab(idx, ts) for idx, ts in enumerate(timestamps)))
+        return [p for p in results if p is not None]
+
     async def extract_thumbnail(
         self,
         video_path: Path,

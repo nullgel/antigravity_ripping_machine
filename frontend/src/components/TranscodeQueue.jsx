@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Cpu, Zap, Activity, Clock, Layers, Film, ChevronDown, ChevronUp, CheckCircle2, Play, Columns2, Columns3, Columns4 } from 'lucide-react';
+import { Cpu, Zap, Activity, Clock, Layers, Film, ChevronDown, ChevronUp, CheckCircle2, Play, PauseCircle, Sparkles, Columns2, Columns3, Columns4 } from 'lucide-react';
 import GpuCardIcon from './icons/GpuCardIcon';
 import TranscodeTrackModal from './TranscodeTrackModal';
 import { formatDurationCompact as formatDuration, formatFileSizeShort as formatFileSize, formatEta } from '../utils/formatters';
@@ -39,7 +39,7 @@ function getJobEncoderInfo(job, settings) {
     const isAnim = prof.includes('animation') || label.includes('RICK_AND_MORTY') || prof.includes('cartoon');
     let profileName = job.profile_name;
     if (!profileName) {
-      profileName = isAnim ? 'Blu-ray • Animation' : 'Blu-ray • Live Action';
+      profileName = isAnim ? 'Blu-ray • Animation & CGI' : 'Blu-ray • Live Action';
     } else {
       profileName = profileName.replace(/\s*\([^)]*\)/g, '').replace(':', ' •');
     }
@@ -49,7 +49,7 @@ function getJobEncoderInfo(job, settings) {
       badgeLabel: 'NVIDIA NVENC',
       engineName: 'NVIDIA GPU (NVENC)',
       profileName,
-      techSummary: isAnim ? '1080p • CQ 20 • Animation' : '1080p • CQ 22 • High Quality',
+      techSummary: isAnim ? '1080p • CQ 20 • 10-bit NVENC' : '1080p • CQ 22 • High Quality',
       isGpu: true,
       badgeClasses: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30 shadow-sm shadow-emerald-500/10',
       cardActiveClasses: 'bg-surface-950/90 border border-emerald-500/40 ring-1 ring-emerald-500/30 shadow-lg shadow-emerald-950/40',
@@ -236,16 +236,42 @@ function buildJobTrackItems(job, { isActive, isDoneOrFinalizing, totalTracks, en
   });
 }
 
-export default function TranscodeQueue({ activeJobs = {}, transcodeQueue = [], gpuInfo = null, settings = {}, onIgnoreTrack = null }) {
+function getQuickProfileChoices(discRaw) {
+  const is4K = discRaw.includes('4K') || discRaw.includes('UHD');
+  const isBd = !is4K && (discRaw.includes('BD') || discRaw.includes('BLURAY') || discRaw.includes('BLU-RAY'));
+  if (is4K) {
+    return [
+      { id: 'uhd_4k', label: 'Remux Passthrough', icon: Zap },
+      { id: 'uhd_4k_compressed', label: 'Compressed (GPU)', icon: GpuCardIcon },
+    ];
+  }
+  if (isBd) {
+    return [
+      { id: 'bluray_live_action', label: 'Live Action (GPU)', icon: Zap },
+      { id: 'bluray_animation', label: 'Animation / CGI (10-bit)', icon: Sparkles },
+      { id: 'bluray_archival', label: 'Archival (CPU)', icon: Cpu },
+    ];
+  }
+  return [
+    { id: 'dvd_live_action', label: 'Live Action / 3D CGI (CPU)', icon: Film },
+    { id: 'dvd_animation', label: '2D Animation (CPU)', icon: Sparkles },
+  ];
+}
+
+export default function TranscodeQueue({ activeJobs = {}, transcodeQueue = [], gpuInfo = null, settings = {}, onIgnoreTrack = null, onConfirmProfile = null }) {
   const [showQueuedList, setShowQueuedList] = useState(false);
   const [layoutCols, setLayoutCols] = useState(2);
   const [selectedTrackRef, setSelectedTrackRef] = useState(null);
+  const [confirmingByJob, setConfirmingByJob] = useState({});
   const isGlobalCpu = (settings?.encoder_type || 'nvenc').toLowerCase() === 'cpu';
 
-  // Filter all jobs currently in the transcoding or finalizing stage
-  const allTranscodeJobs = Object.values(activeJobs).filter(j => 
-    j && (j.stage === 'transcoding' || j.stage === 'finalizing' || j.track_progress !== undefined || j.status === 'transcoding')
+  const isAwaitingProfileJob = (j) => j && (j.stage === 'awaiting_profile' || j.status === 'awaiting_profile');
+
+  // Filter all jobs currently in the transcoding, awaiting_profile, or finalizing stage
+  const allTranscodeJobs = Object.values(activeJobs).filter(j =>
+    j && (j.stage === 'transcoding' || j.stage === 'finalizing' || j.stage === 'awaiting_profile' || j.status === 'awaiting_profile' || j.track_progress !== undefined || j.status === 'transcoding')
   );
+  const awaitingProfileCount = allTranscodeJobs.filter(isAwaitingProfileJob).length;
 
   const maxConcurrent = Number(settings?.max_concurrent_transcodes) || 3;
   const maxCpuConcurrent = Number(settings?.max_cpu_transcodes) || maxConcurrent;
@@ -257,6 +283,7 @@ export default function TranscodeQueue({ activeJobs = {}, transcodeQueue = [], g
   // 2. Otherwise, check recent progress ticks (< 15s) with fps > 0 and track_progress < 100.
   const activeCandidates = allTranscodeJobs
     .filter(j => {
+      if (isAwaitingProfileJob(j)) return false;
       if (j.is_active_encode === false) return false;
       if (j.is_active_encode === true) return true;
       const isRecent = j.last_progress_time ? (now - j.last_progress_time < 15000) : false;
@@ -299,15 +326,18 @@ export default function TranscodeQueue({ activeJobs = {}, transcodeQueue = [], g
     return sum + (j.is_active_encode ? 1 : 0);
   }, 0);
 
-  // Discs waiting for a transcode slot (exclude completed or finalizing discs)
-  const waitingJobs = allTranscodeJobs.filter(j => 
-    !activeJobIds.has(j.job_id || j.id) && (j.progress || 0) < 99.9 && j.stage !== 'finalizing' && j.status !== 'completed'
+  // Discs waiting for a transcode slot (exclude awaiting_profile, completed, or finalizing discs)
+  const waitingJobs = allTranscodeJobs.filter(j =>
+    !isAwaitingProfileJob(j) && !activeJobIds.has(j.job_id || j.id) && (j.progress || 0) < 99.9 && j.stage !== 'finalizing' && j.status !== 'completed'
   );
   const waitingCount = waitingJobs.length;
 
-  // STABLE SORT: Sort active jobs first, then queued jobs.
+  // STABLE SORT: Sort awaiting_profile first, then active jobs, then queued jobs.
   // Within each group, sort deterministically by disc_label / job_id.
   const sortedTranscodeJobs = [...allTranscodeJobs].sort((a, b) => {
+    const aAwait = isAwaitingProfileJob(a) ? 1 : 0;
+    const bAwait = isAwaitingProfileJob(b) ? 1 : 0;
+    if (aAwait !== bAwait) return bAwait - aAwait;
     const aActive = activeJobIds.has(a.job_id || a.id) ? 1 : 0;
     const bActive = activeJobIds.has(b.job_id || b.id) ? 1 : 0;
     if (aActive !== bActive) return bActive - aActive; // Active first
@@ -392,7 +422,8 @@ export default function TranscodeQueue({ activeJobs = {}, transcodeQueue = [], g
     }
 
     const discRaw = ((job.disc_type || '') + ' ' + (job.active_profile || '') + ' ' + (job.disc_label || '')).toUpperCase();
-    const discBadgeClasses = getDiscBadgeClasses(discRaw, isActive, isDoneOrFinalizing);
+    const awaitingProfile = isAwaitingProfileJob(job);
+    const discBadgeClasses = getDiscBadgeClasses(discRaw, isActive || awaitingProfile, isDoneOrFinalizing);
     const trackItems = buildJobTrackItems(job, {
       isActive,
       isDoneOrFinalizing,
@@ -411,6 +442,8 @@ export default function TranscodeQueue({ activeJobs = {}, transcodeQueue = [], g
       job,
       jobId,
       isActive,
+      awaitingProfile,
+      discRaw,
       overallPct,
       isDoneOrFinalizing,
       fpsVal,
@@ -483,6 +516,12 @@ export default function TranscodeQueue({ activeJobs = {}, transcodeQueue = [], g
           <div>
             <div className="flex items-center space-x-2">
               <h2 className="text-base font-bold text-white tracking-wide">Transcoding Queue</h2>
+              {awaitingProfileCount > 0 && (
+                <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                  <PauseCircle className="w-3 h-3 shrink-0" />
+                  <span>{awaitingProfileCount} Needs Profile</span>
+                </span>
+              )}
               <span
                 className="pill-neutral"
                 title={totalActiveEncodes > 0 ? `Total encoding throughput: ${totalFps.toLocaleString()} FPS across ${totalActiveEncodes} active encode${totalActiveEncodes === 1 ? '' : 's'}` : undefined}
@@ -586,6 +625,8 @@ export default function TranscodeQueue({ activeJobs = {}, transcodeQueue = [], g
             job,
             jobId,
             isActive,
+            awaitingProfile,
+            discRaw,
             overallPct,
             isDoneOrFinalizing,
             fpsVal,
@@ -597,6 +638,83 @@ export default function TranscodeQueue({ activeJobs = {}, transcodeQueue = [], g
             discBadgeClasses,
             trackItems,
           }) => {
+            if (awaitingProfile) {
+              const previewThumbs = Array.isArray(job.preview_thumbnails) ? job.preview_thumbnails : [];
+              const choices = getQuickProfileChoices(discRaw);
+              const pendingChoice = confirmingByJob[jobId];
+              return (
+                <div
+                  key={jobId}
+                  className="rounded-xl p-4 shadow-lg relative overflow-hidden space-y-3 bg-surface-950/95 border border-amber-500/50 ring-1 ring-amber-500/25 shadow-amber-950/30"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center min-w-0 truncate">
+                      <span className={`px-2.5 py-0.5 text-xs font-bold font-mono rounded-md border truncate ${discBadgeClasses}`} title={job.disc_label || 'DISC'}>
+                        {job.disc_label || 'DISC'}
+                      </span>
+                    </div>
+                    <span className="px-2.5 py-0.5 text-[11px] font-bold font-mono rounded-full border flex items-center space-x-1.5 shrink-0 bg-amber-500/15 text-amber-300 border-amber-500/30">
+                      <PauseCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>Needs Profile</span>
+                    </span>
+                  </div>
+
+                  {previewThumbs.length > 0 && (
+                    <div className="grid grid-cols-3 gap-2">
+                      {previewThumbs.slice(0, 3).map((src, pIdx) => (
+                        <div key={pIdx} className="aspect-video rounded-lg overflow-hidden bg-slate-900 border border-slate-800">
+                          <img
+                            src={src}
+                            alt={`Preview frame ${pIdx + 1} for ${job.disc_label || 'disc'}`}
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <p className="text-xs text-amber-200/90 leading-relaxed line-clamp-3">
+                    {job.triage_reasoning || 'Could not confidently determine Live Action vs. Animation automatically. Choose the profile below to start transcoding.'}
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {choices.map((choice) => {
+                      const ChoiceIcon = choice.icon;
+                      const isSuggested = job.suggested_profile === choice.id;
+                      const isSubmitting = pendingChoice === choice.id;
+                      return (
+                        <button
+                          key={choice.id}
+                          type="button"
+                          disabled={Boolean(pendingChoice) || !onConfirmProfile}
+                          onClick={async () => {
+                            if (!onConfirmProfile) return;
+                            setConfirmingByJob(prev => ({ ...prev, [jobId]: choice.id }));
+                            try {
+                              await onConfirmProfile(jobId, choice.id);
+                            } finally {
+                              setConfirmingByJob(prev => {
+                                const next = { ...prev };
+                                delete next[jobId];
+                                return next;
+                              });
+                            }
+                          }}
+                          className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition disabled:opacity-50 ${
+                            isSuggested
+                              ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 border-amber-400/50'
+                              : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700 hover:border-slate-500'
+                          }`}
+                        >
+                          <ChoiceIcon className={`w-3.5 h-3.5 shrink-0 ${isSubmitting ? 'animate-spin' : ''}`} />
+                          <span>{isSubmitting ? 'Starting...' : choice.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            }
             return (
               <div
                 key={jobId}

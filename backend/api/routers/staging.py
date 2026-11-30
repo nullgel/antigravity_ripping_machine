@@ -12,6 +12,7 @@ from backend.api.schemas import (
     BulkApproveRequest,
     BulkAssignRequest,
     ChapterInfo,
+    ConfirmTranscodeProfileRequest,
     DiscardTrackRequest,
     IgnoreTranscodeTrackRequest,
     ReidentifyRequest,
@@ -132,7 +133,82 @@ async def ignore_transcode_track(req: IgnoreTranscodeTrackRequest):
     )
     staged = await api.job_store.get_staged_tracks()
     await api.broadcast_ws("staging_update", [TrackResponse(**t).model_dump() for t in staged])
-    return {"status": "ignored", "track_id": req.track_id, "job_id": track.get("job_id")}
+    return {
+        "status": "ignored",
+        "track_id": req.track_id,
+        "job_id": track.get("job_id"),
+    }
+
+
+@router.post("/api/transcoding/confirm-profile")
+async def confirm_transcode_profile(req: ConfirmTranscodeProfileRequest):
+    """Confirms a quality profile for a paused `awaiting_profile` job and starts transcoding."""
+    api = _api()
+    from backend.core.quality_profiles import PROFILES
+    from backend.core.tasks import spawn
+    from backend.services.pipeline import process_ripped_tracks
+
+    if req.profile_id not in PROFILES:
+        raise HTTPException(status_code=400, detail=f"Unknown quality profile '{req.profile_id}'")
+
+    chosen_prof = PROFILES[req.profile_id]
+    pending = getattr(api, "pending_profile_confirmations", {}).get(req.job_id)
+    if pending is not None:
+        pending["profile_id"] = req.profile_id
+        pending["event"].set()
+        await api.emit_log(
+            f"Confirmed Quality Profile '{chosen_prof.name}' for '{pending.get('disc_label') or req.job_id}'. Starting transcode...",
+            "ai",
+        )
+        return {
+            "status": "confirmed",
+            "job_id": req.job_id,
+            "profile_id": req.profile_id,
+            "profile_name": chosen_prof.name,
+        }
+
+    job = await api.job_store.get_job(req.job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job.get("status") != "awaiting_profile":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Job is in '{job.get('status')}' state and not awaiting profile confirmation",
+        )
+
+    raw_base = api.settings.staging_dir / "raw"
+    raw_dir = None
+    if raw_base.exists():
+        matches = sorted(p for p in raw_base.iterdir() if p.is_dir() and p.name.startswith(f"{req.job_id}_"))
+        if matches:
+            raw_dir = matches[0]
+    if raw_dir is None:
+        raise HTTPException(status_code=404, detail="Raw staging folder for paused job no longer exists")
+
+    await api.job_store.update_job(req.job_id, status="transcoding", active_profile=req.profile_id)
+    saved_fp = api.drive_manager.get_fingerprint_for_job(req.job_id)
+    spawn(
+        process_ripped_tracks(
+            req.job_id,
+            job.get("disc_label") or raw_dir.name.split("_", 1)[-1],
+            job.get("disc_type") or "BD",
+            raw_dir,
+            job.get("optical_device") or "SSD Staging",
+            disc_fingerprint=saved_fp,
+            forced_profile_id=req.profile_id,
+        ),
+        name=f"process_tracks:{req.job_id}",
+    )
+    await api.emit_log(
+        f"Confirmed Quality Profile '{chosen_prof.name}' for '{job.get('disc_label') or req.job_id}'. Resuming transcode...",
+        "ai",
+    )
+    return {
+        "status": "confirmed",
+        "job_id": req.job_id,
+        "profile_id": req.profile_id,
+        "profile_name": chosen_prof.name,
+    }
 
 
 @router.get("/api/staging", response_model=list[TrackResponse])

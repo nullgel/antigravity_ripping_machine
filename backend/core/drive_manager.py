@@ -10,7 +10,9 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import time
+import xml.etree.ElementTree as ET
 from enum import Enum
 from pathlib import Path
 from typing import Callable, Optional
@@ -41,6 +43,31 @@ class DriveState(str, Enum):
     DISC_DETECTED = "disc_detected"
     BUSY = "busy"
     ERROR = "error"
+
+
+_PLACEHOLDER_DISC_LABELS = frozenset({
+    "", "DISC", "DVD", "DVDVIDEO", "DVDROM", "CDROM", "UNKNOWN",
+    "UNTITLED", "BD", "BDROM", "BDMV", "BLURAY", "BLURAYDISC", "BDVIDEO",
+    "NEW", "VOLUME1", "VOL1", "LOGICALVOLUMEID", "VOLUMEID",
+    "MAINMOVIE", "FEATURE", "MYDISC", "MOVIE",
+})
+
+
+_UHD_4K_MODEL_MARKERS = (
+    "WH16NS60", "BU40N", "BU50N", "BP60NB10", "WP50NB40",
+    "BDR-S12U", "BDR-S13U", "BDR-S13J", "BDR-S13C",
+    "BDR-212U", "BDR-212DBK", "BDR-213",
+    "BDR-XD07U", "BDR-XD08U", "BDR-XS07U", "BDR-X13U",
+    "BRXL-PUV6U3", "BRUHD-PU3",
+    "BH16NS40", "BH16NS55", "BH14NS40", "WH16NS40", "WH14NS40",
+    "BW-16D1HT", "BW-16D1H-U", "BC-12D2HT", "BP50NB40", "BP55EB40",
+    "UHD",
+)
+_BD_MODEL_MARKERS = (
+    "BD", "BDR", "BLU-RAY", "BH16", "BH14", "WH16", "WH14", "BW-16",
+    "BP50", "BP55", "BP60", "BU40", "BU50", "WP50", "BC-12", "SBC-06",
+    "UH12", "UJ260", "UJ272",
+)
 
 
 class DriveManager:
@@ -237,6 +264,24 @@ class DriveManager:
             logger.debug("Failed to query drive serial numbers via MakeMKV: %s", e)
         return serials
 
+    @staticmethod
+    def detect_drive_capabilities(model: Optional[str], disc_type: Optional[str] = None) -> list[str]:
+        """Returns supported optical media tiers (`DVD`, `BD`, `4K`) inferred from drive model & disc type."""
+        caps = ["DVD"]
+        model_up = (model or "").upper()
+        dtype_up = (disc_type or "").upper()
+        is_4k = dtype_up in ("4K", "UHD", "4K UHD", "4K-UHD") or any(
+            marker in model_up for marker in _UHD_4K_MODEL_MARKERS
+        )
+        is_bd = is_4k or dtype_up in ("BD", "BLURAY", "BLU-RAY", "BD-ROM") or any(
+            marker in model_up for marker in _BD_MODEL_MARKERS
+        )
+        if is_bd:
+            caps.append("BD")
+        if is_4k:
+            caps.append("4K")
+        return caps
+
     def scan_drives(self) -> list[DriveInfo]:
         """Scans sysfs for all available optical /dev/sr* block devices."""
         found_sr = sorted(glob.glob("/dev/sr*"))
@@ -290,6 +335,7 @@ class DriveManager:
 
             serial_num = self._drive_serials.get(sr_path) or None
             can_close = self.can_drive_close_tray(sr_path, full_model)
+            caps = self.detect_drive_capabilities(full_model)
             if sr_path not in self._drives:
                 logger.info("Discovered optical drive: %s (%s, rev: %s, serial: %s, sg: %s, can_close: %s)", sr_path, full_model, firmware or None, serial_num, sg_dev, can_close)
                 self._drives[sr_path] = DriveInfo(
@@ -300,7 +346,8 @@ class DriveManager:
                     serial_number=serial_num,
                     firmware_revision=firmware or None,
                     state=DriveState.EMPTY.value,
-                    can_close_tray=can_close
+                    can_close_tray=can_close,
+                    capabilities=caps,
                 )
             else:
                 self._drives[sr_path].model = full_model
@@ -311,6 +358,9 @@ class DriveManager:
                 if serial_num:
                     self._drives[sr_path].serial_number = serial_num
                 self._drives[sr_path].can_close_tray = can_close
+                self._drives[sr_path].capabilities = self.detect_drive_capabilities(
+                    full_model, self._drives[sr_path].disc_type
+                )
 
             self.assign_tower_metadata(self._drives[sr_path])
 
@@ -444,6 +494,7 @@ class DriveManager:
 
     def _sync_drive_profile(self, drive: DriveInfo) -> None:
         """Synchronizes active_profile and confirmation state for a drive without clearing active jobs."""
+        drive.capabilities = self.detect_drive_capabilities(drive.model, drive.disc_type)
         if drive.active_job_id:
             drive.state = DriveState.BUSY.value
         elif drive.state in (DriveState.EMPTY.value, DriveState.TRAY_OPEN.value) or not drive.disc_label:
@@ -703,6 +754,67 @@ class DriveManager:
                 return fp
         return None
 
+    @staticmethod
+    def _parse_bluray_meta_xml(xml_text: str) -> Optional[str]:
+        """Extracts `<di:name>` title from Blu-ray `bdmt_*.xml` metadata, rejecting placeholders."""
+        if not xml_text or not xml_text.strip():
+            return None
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError:
+            return None
+
+        for elem in root.iter():
+            tag_local = elem.tag.rsplit("}", 1)[-1].lower()
+            if tag_local == "name" and elem.text:
+                cand = re.sub(r"\s+", " ", elem.text).strip()
+                norm = re.sub(r"[^A-Z0-9]", "", cand.upper())
+                if cand and norm not in _PLACEHOLDER_DISC_LABELS and len(norm) >= 2:
+                    return cand
+        return None
+
+    def _read_bluray_xml_title(self, device_path: str) -> Optional[str]:
+        """Attempts a brief read-only UDF mount to read BDMV/META/DL/bdmt_eng.xml title."""
+        tmpdir = None
+        mounted = False
+        try:
+            tmpdir = tempfile.mkdtemp(prefix="agrm-bdmeta-")
+            res = subprocess.run(
+                ["mount", "-o", "ro,nosuid,nodev,noexec", "-t", "udf", device_path, tmpdir],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+            )
+            if res.returncode != 0:
+                return None
+            mounted = True
+            meta_dir = Path(tmpdir) / "BDMV" / "META" / "DL"
+            if not meta_dir.is_dir():
+                return None
+            candidates = []
+            eng_xml = meta_dir / "bdmt_eng.xml"
+            if eng_xml.is_file():
+                candidates.append(eng_xml)
+            candidates.extend(sorted(p for p in meta_dir.glob("bdmt_*.xml") if p != eng_xml))
+            for xml_path in candidates:
+                try:
+                    title = self._parse_bluray_meta_xml(xml_path.read_text(encoding="utf-8", errors="ignore"))
+                    if title:
+                        return title
+                except Exception:
+                    continue
+        except Exception as e:
+            logger.debug("[%s] Blu-ray XML metadata read skipped: %s", device_path, e)
+        finally:
+            if mounted and tmpdir:
+                try:
+                    subprocess.run(["umount", tmpdir], capture_output=True, timeout=4.0)
+                except Exception:
+                    pass
+            if tmpdir:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+        return None
+
     def get_hardware_status(
         self,
         device_path: Optional[str] = None,
@@ -795,6 +907,13 @@ class DriveManager:
                         norm_lbl = (label or "").upper()
                         if any(kw in norm_lbl for kw in ("_4K", "4K_", "-4K", "4K-", " UHD", "_UHD", "UHD_", "ULTRA_HD", "ULTRAHD", "2160P")):
                             disc_type = "4K"
+
+                    norm_label_key = re.sub(r"[^A-Z0-9]", "", (label or "").upper())
+                    if disc_type in ("BD", "4K") and norm_label_key in _PLACEHOLDER_DISC_LABELS:
+                        xml_title = self._read_bluray_xml_title(dev)
+                        if xml_title:
+                            logger.info("[%s] Recovered Blu-ray XML title '%s' (replacing '%s')", dev, xml_title, label)
+                            label = xml_title
 
                     return DriveState.DISC_DETECTED, label, disc_type
                 elif status == CDS_DRIVE_NOT_READY:

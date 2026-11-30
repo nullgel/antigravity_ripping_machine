@@ -305,6 +305,7 @@ async def _run_bttf_pipeline_scenario(
         patch.object(api_main.settings, "exclude_extras", exclude_extras),
         patch.object(api_main.settings, "skip_play_all_tracks", True),
         patch.object(api_main.settings, "pre_transcode_ai_triage", True),
+        patch.object(api_main.settings, "pause_on_uncertain_profile", False),
         patch.object(api_main.settings, "gemini_api_key", "test-key"),
         patch.object(api_main, "gemini_matcher", fake_matcher),
         patch.object(api_main, "transcoder", fake_transcoder),
@@ -529,4 +530,259 @@ async def test_pipeline_skipped_tv_extra_uses_clean_show_name(tmp_path: Path):
     by_idx = {t["track_index"]: t for t in tracks}
     assert by_idx[1]["status"] == "ignored"
     assert by_idx[1]["canonical_show"] == "Star Trek: Deep Space Nine"
+
+
+@pytest.mark.asyncio
+async def test_triage_disc_multimodal_frames_subtitles_and_animation_style(tmp_path: Path):
+    matcher = GeminiMatcher(api_key="")
+    matcher.api_key = "test-key"
+    mock_client = MagicMock()
+    matcher.client = mock_client
+
+    img1 = tmp_path / "f1.jpg"
+    img2 = tmp_path / "f2.jpg"
+    img1.write_bytes(b"\xff\xd8\xff\xe0FAKEJPEG1")
+    img2.write_bytes(b"\xff\xd8\xff\xe0FAKEJPEG2")
+
+    cgi_payload = {
+        "media_type": "movie",
+        "canonical_title": "Epic",
+        "year": 2013,
+        "season": None,
+        "is_animated": True,
+        "animation_style": "3d_cgi",
+        "confidence": 0.96,
+        "reasoning": "3D CGI animated characters and forest environments visible in preview frames.",
+        "tracks": [
+            {"track_index": 0, "role": "main_feature", "title": "Epic", "confidence": 0.98},
+        ],
+    }
+    mock_client.models.generate_content.return_value = SimpleNamespace(text=json.dumps(cgi_payload))
+
+    res = await matcher.triage_disc(
+        "LOGICAL_VOLUME_ID",
+        "BD",
+        [{"track_index": 0, "raw_filename": "title_t00.mkv", "duration_seconds": 6120, "resolution": "1920x1080"}],
+        sample_images=[img1, img2],
+        subtitles_sample="NOD: We are the Leafmen, protectors of the forest.",
+    )
+    assert res.canonical_title == "Epic"
+    assert res.is_animated is True
+    assert res.animation_style == "3d_cgi"
+    _, call_kwargs = mock_client.models.generate_content.call_args
+    contents = call_kwargs["contents"]
+    assert len(contents) == 3  # prompt + 2 JPEG parts
+    assert "SUBTITLE DIALOGUE SAMPLE" in contents[0]
+    assert "LOGICAL_VOLUME_ID" in contents[0]
+
+
+@pytest.mark.asyncio
+async def test_pipeline_logical_volume_id_bd_cgi_auto_selects_10bit_without_pausing(tmp_path: Path):
+    store = JobStore(tmp_path / "bd_cgi.db")
+    await store.init_db()
+    job_id = "job_sinbad"
+    disc_label = "LOGICAL_VOLUME_ID"
+    staging_dir = tmp_path / "staging"
+    raw_dir = _make_raw_disc(staging_dir, job_id, disc_label, [(0, 5200, 4096)])
+    await store.create_job(job_id, disc_label, "BD", "/dev/sr8")
+
+    frame_file = staging_dir / "thumbnails" / f"triage_{job_id}_0.jpg"
+    frame_file.parent.mkdir(parents=True, exist_ok=True)
+    frame_file.write_bytes(b"\xff\xd8\xff\xe0FRAME")
+
+    captured_profiles = []
+
+    async def fake_transcode_track(input_file, output_file, preset="", progress_callback=None, on_start=None, **kwargs):
+        captured_profiles.append((kwargs.get("profile"), kwargs.get("quality")))
+        if on_start:
+            await on_start({"remote": False})
+        if progress_callback:
+            progress_callback(100.0, 120.0, 0)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        output_file.write_bytes(b"encoded")
+        return output_file
+
+    fake_transcoder = MagicMock()
+    fake_transcoder.transcode_track = fake_transcode_track
+    fake_transcoder.cancel = AsyncMock()
+
+    fake_analyzer = MagicMock()
+    fake_analyzer.get_duration = AsyncMock(return_value=5200)
+    fake_analyzer.probe = AsyncMock(return_value={"streams": [{"codec_type": "video", "width": 1920, "height": 1080}]})
+    fake_analyzer.extract_triage_preview_frames = AsyncMock(return_value=[frame_file])
+    fake_analyzer.extract_subtitles_sample = AsyncMock(return_value="Sinbad! Eris stole the Book of Peace!")
+    fake_analyzer.extract_thumbnail = AsyncMock(return_value=None)
+
+    fake_fetcher = MagicMock()
+    fake_fetcher.clean_disc_title.return_value = ("Logical Volume Id", None, 1)
+    fake_fetcher.get_canonical_episodes = AsyncMock(return_value=[])
+    fake_fetcher.search_show = AsyncMock(return_value=None)
+    fake_fetcher.is_show_animated = AsyncMock(return_value=False)
+    fake_fetcher.map_disc_tracks_deterministically.return_value = []
+    fake_fetcher.boxset_registry = None
+
+    triage_res = DiscTriageResult(
+        media_type="movie",
+        canonical_title="Sinbad: Legend of the Seven Seas",
+        year=2003,
+        is_animated=True,
+        animation_style="3d_cgi",
+        confidence=0.94,
+        tracks=[TrackTriageDecision(track_index=0, role="main_feature", confidence=0.96)],
+    )
+    fake_matcher = MagicMock()
+    fake_matcher.api_key = "test-key"
+    fake_matcher.client = MagicMock()
+    fake_matcher.triage_disc = AsyncMock(return_value=triage_res)
+
+    with (
+        patch.object(api_main, "job_store", store),
+        patch.object(api_main.settings, "staging_dir", staging_dir),
+        patch.object(api_main.settings, "transcode_enabled", True),
+        patch.object(api_main.settings, "review_mode", True),
+        patch.object(api_main.settings, "quality_profile", "auto"),
+        patch.object(api_main.settings, "handbrake_quality", 22),
+        patch.object(api_main.settings, "pause_on_uncertain_profile", True),
+        patch.object(api_main.settings, "pre_transcode_ai_triage", True),
+        patch.object(api_main.settings, "gemini_api_key", "test-key"),
+        patch.object(api_main, "gemini_matcher", fake_matcher),
+        patch.object(api_main, "transcoder", fake_transcoder),
+        patch.object(api_main, "media_analyzer", fake_analyzer),
+        patch.object(api_main, "metadata_fetcher", fake_fetcher),
+        patch.object(api_main, "_probe_video_size", return_value=(1920, 1080)),
+        patch.object(api_main, "broadcast_ws", new=AsyncMock()),
+        patch.object(api_main, "emit_log", new=AsyncMock()),
+    ):
+        await process_ripped_tracks(job_id, disc_label, "BD", raw_dir, "/dev/sr8")
+
+    job = await store.get_job(job_id)
+    assert job["status"] == "completed"
+    assert job["active_profile"] == "bluray_animation"
+    assert len(captured_profiles) == 1
+    assert captured_profiles[0][0].id == "bluray_animation"
+    assert captured_profiles[0][0].encoder == "nvenc_h265_10bit"
+    assert captured_profiles[0][1] == 20  # Profile CQ 20, NOT overridden by global handbrake_quality=22
+
+
+@pytest.mark.asyncio
+async def test_pipeline_pauses_on_uncertain_profile_and_resumes_on_confirm(tmp_path: Path):
+    import asyncio
+    from fastapi.testclient import TestClient
+
+    store = JobStore(tmp_path / "awaiting.db")
+    await store.init_db()
+    job_id = "job_uncertain"
+    disc_label = "MYSTERY_BD"
+    staging_dir = tmp_path / "staging"
+    raw_dir = _make_raw_disc(staging_dir, job_id, disc_label, [(0, 5600, 4096)])
+    await store.create_job(job_id, disc_label, "BD", "/dev/sr6")
+
+    frame_file = staging_dir / "thumbnails" / f"triage_{job_id}_0.jpg"
+    frame_file.parent.mkdir(parents=True, exist_ok=True)
+    frame_file.write_bytes(b"\xff\xd8\xff\xe0FRAME")
+
+    encoded_profiles = []
+
+    async def fake_transcode_track(input_file, output_file, preset="", progress_callback=None, on_start=None, **kwargs):
+        encoded_profiles.append((kwargs.get("profile").id, kwargs.get("quality")))
+        if on_start:
+            await on_start({"remote": False})
+        if progress_callback:
+            progress_callback(100.0, 100.0, 0)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        output_file.write_bytes(b"encoded")
+        return output_file
+
+    fake_transcoder = MagicMock()
+    fake_transcoder.transcode_track = fake_transcode_track
+    fake_transcoder.cancel = AsyncMock()
+
+    fake_analyzer = MagicMock()
+    fake_analyzer.get_duration = AsyncMock(return_value=5600)
+    fake_analyzer.probe = AsyncMock(return_value={"streams": [{"codec_type": "video", "width": 1920, "height": 1080}]})
+    fake_analyzer.extract_triage_preview_frames = AsyncMock(return_value=[frame_file])
+    fake_analyzer.extract_subtitles_sample = AsyncMock(return_value="")
+    fake_analyzer.extract_thumbnail = AsyncMock(return_value=None)
+
+    fake_fetcher = MagicMock()
+    fake_fetcher.clean_disc_title.return_value = ("Mystery Bd", None, 1)
+    fake_fetcher.get_canonical_episodes = AsyncMock(return_value=[])
+    fake_fetcher.search_show = AsyncMock(return_value=None)
+    fake_fetcher.is_show_animated = AsyncMock(return_value=False)
+    fake_fetcher.map_disc_tracks_deterministically.return_value = []
+    fake_fetcher.boxset_registry = None
+
+    uncertain_triage = DiscTriageResult(
+        media_type="movie",
+        canonical_title="Mystery Movie",
+        is_animated=None,
+        animation_style="unknown",
+        confidence=0.45,
+        reasoning="Dark title cards prevent confident visual classification.",
+    )
+    fake_matcher = MagicMock()
+    fake_matcher.api_key = "test-key"
+    fake_matcher.client = MagicMock()
+    fake_matcher.triage_disc = AsyncMock(return_value=uncertain_triage)
+
+    with (
+        patch.object(api_main, "job_store", store),
+        patch.object(api_main.settings, "staging_dir", staging_dir),
+        patch.object(api_main.settings, "transcode_enabled", True),
+        patch.object(api_main.settings, "review_mode", True),
+        patch.object(api_main.settings, "quality_profile", "auto"),
+        patch.object(api_main.settings, "pause_on_uncertain_profile", True),
+        patch.object(api_main.settings, "pre_transcode_ai_triage", True),
+        patch.object(api_main.settings, "gemini_api_key", "test-key"),
+        patch.object(api_main, "gemini_matcher", fake_matcher),
+        patch.object(api_main, "transcoder", fake_transcoder),
+        patch.object(api_main, "media_analyzer", fake_analyzer),
+        patch.object(api_main, "metadata_fetcher", fake_fetcher),
+        patch.object(api_main, "_probe_video_size", return_value=(1920, 1080)),
+        patch.object(api_main, "broadcast_ws", new=AsyncMock()),
+        patch.object(api_main, "emit_log", new=AsyncMock()),
+    ):
+        task = asyncio.create_task(process_ripped_tracks(job_id, disc_label, "BD", raw_dir, "/dev/sr6"))
+        for _ in range(40):
+            if job_id in api_main.pending_profile_confirmations:
+                break
+            await asyncio.sleep(0.05)
+
+        assert job_id in api_main.pending_profile_confirmations
+        paused_job = await store.get_job(job_id)
+        assert paused_job["status"] == "awaiting_profile"
+        assert api_main.active_job_progress_cache[job_id]["preview_thumbnails"] == [f"/thumbnails/triage_{job_id}_0.jpg"]
+
+        client = TestClient(api_main.app)
+        resp = client.post(
+            "/api/transcoding/confirm-profile",
+            json={"job_id": job_id, "profile_id": "bluray_animation"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["profile_id"] == "bluray_animation"
+
+        await asyncio.wait_for(task, timeout=5.0)
+
+    final_job = await store.get_job(job_id)
+    assert final_job["status"] == "completed"
+    assert final_job["active_profile"] == "bluray_animation"
+    assert encoded_profiles == [("bluray_animation", 20)]
+
+
+def test_parse_bluray_meta_xml():
+    from backend.core.drive_manager import DriveManager
+
+    valid_xml = """<?xml version="1.0" encoding="utf-8"?>
+<disclib xmlns="urn:BDA:bdmv;disclib">
+  <di:discinfo xmlns:di="urn:BDA:bdmv;discinfo">
+    <di:title>
+      <di:name>  Sinbad: Legend of the Seven Seas  </di:name>
+    </di:title>
+  </di:discinfo>
+</disclib>"""
+    assert DriveManager._parse_bluray_meta_xml(valid_xml) == "Sinbad: Legend of the Seven Seas"
+
+    placeholder_xml = """<disclib><title><name>LOGICAL_VOLUME_ID</name></title></disclib>"""
+    assert DriveManager._parse_bluray_meta_xml(placeholder_xml) is None
+    assert DriveManager._parse_bluray_meta_xml("<broken") is None
 

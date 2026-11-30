@@ -16,6 +16,7 @@ class TriagePlan:
     year_override: Optional[int] = None
     season_override: Optional[int] = None
     is_animated_override: Optional[bool] = None
+    animation_style_override: Optional[str] = None
     confidence: float = 0.0
     skipped_extra_indices: set[int] = field(default_factory=set)
     ai_play_all_indices: set[int] = field(default_factory=set)
@@ -37,6 +38,9 @@ def build_triage_plan(
     is_movie = triage.media_type == "movie"
     title_override = (triage.canonical_title or "").strip() or None
 
+    style_val = getattr(triage, "animation_style", "unknown")
+    anim_style = style_val if style_val in ("none", "2d", "3d_cgi") else None
+
     plan = TriagePlan(
         triage=triage,
         is_movie_disc=is_movie,
@@ -45,6 +49,7 @@ def build_triage_plan(
         year_override=triage.year,
         season_override=None if is_movie else triage.season,
         is_animated_override=triage.is_animated,
+        animation_style_override=anim_style,
         confidence=triage.confidence,
         track_decisions=decisions_by_idx,
     )

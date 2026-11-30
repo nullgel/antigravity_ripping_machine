@@ -101,6 +101,14 @@ class AGRMSettings(BaseModel):
     remote_transcode_nodes: list[dict] = Field(
         default_factory=lambda: [dict(n) for n in DEFAULT_REMOTE_TRANSCODE_NODES]
     )
+    local_cpu_threads: int = int(os.getenv("LOCAL_CPU_THREADS", "0"))
+    local_cpu_encopts: str = os.getenv("LOCAL_CPU_ENCOPTS", "")
+    local_cpu_nice: int = int(os.getenv("LOCAL_CPU_NICE", "0"))
+    cluster_thermal_guard_enabled: bool = (
+        os.getenv("CLUSTER_THERMAL_GUARD_ENABLED", "false").lower() in ("true", "1", "yes")
+    )
+    cluster_thermal_pause_c: int = int(os.getenv("CLUSTER_THERMAL_PAUSE_C", "85"))
+    cluster_thermal_resume_c: int = int(os.getenv("CLUSTER_THERMAL_RESUME_C", "75"))
 
     # Gemini AI Intelligence
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
@@ -110,6 +118,7 @@ class AGRMSettings(BaseModel):
     exclude_extras: bool = os.getenv("EXCLUDE_EXTRAS", "true").lower() in ("true", "1", "yes")
     skip_play_all_tracks: bool = os.getenv("SKIP_PLAY_ALL_TRACKS", "true").lower() in ("true", "1", "yes")
     pre_transcode_ai_triage: bool = os.getenv("PRE_TRANSCODE_AI_TRIAGE", "true").lower() in ("true", "1", "yes")
+    pause_on_uncertain_profile: bool = os.getenv("PAUSE_ON_UNCERTAIN_PROFILE", "true").lower() in ("true", "1", "yes")
 
     # Plex & Media Server Integration
     plex_url: str = os.getenv("PLEX_URL", "http://localhost:32400")

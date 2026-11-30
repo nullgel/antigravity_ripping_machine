@@ -344,6 +344,10 @@ class ClusterTelemetryCollector:
         local_slots: int,
         active_encodes: int,
         local_cpu_enabled: bool = True,
+        local_encopts: Optional[str] = None,
+        local_x265_threads: Optional[int] = None,
+        local_nice_level: int = 0,
+        thermal_paused: bool = False,
     ) -> dict[str, Any]:
         cpu_data: Optional[dict[str, Any]] = None
         gpu_data: Optional[dict[str, Any]] = None
@@ -413,7 +417,11 @@ class ClusterTelemetryCollector:
             "memory_total_gb": mem_total,
             "slots": max(1, local_slots),
             "active_encodes": active_encodes,
-            "encopts": None,
+            "encopts": local_encopts or None,
+            "cpu_limit": None,
+            "x265_threads": local_x265_threads or None,
+            "nice_level": max(0, min(19, int(local_nice_level or 0))),
+            "thermal_paused": bool(thermal_paused),
             "gpu": gpu_data,
             "error": None,
         }
@@ -422,6 +430,7 @@ class ClusterTelemetryCollector:
         self,
         node: dict[str, Any],
         active_encodes: int,
+        thermal_paused: bool = False,
     ) -> dict[str, Any]:
         host = str(node.get("host") or "").strip()
         name = str(node.get("name") or host or "Remote Worker")
@@ -429,6 +438,24 @@ class ClusterTelemetryCollector:
         slots = max(1, int(node.get("slots", 1) or 1))
         encopts = node.get("encopts")
         enabled = bool(node.get("enabled", True))
+        raw_cpu_limit = node.get("cpu_limit")
+        try:
+            cpu_limit = round(float(raw_cpu_limit), 2) if raw_cpu_limit not in (None, "") else None
+            if cpu_limit is not None and cpu_limit <= 0:
+                cpu_limit = None
+        except (TypeError, ValueError):
+            cpu_limit = None
+        raw_x265_threads = node.get("x265_threads")
+        try:
+            x265_threads = int(raw_x265_threads) if raw_x265_threads not in (None, "") else None
+            if x265_threads is not None and x265_threads <= 0:
+                x265_threads = None
+        except (TypeError, ValueError):
+            x265_threads = None
+        try:
+            nice_level = max(0, min(19, int(node.get("nice_level") or 0)))
+        except (TypeError, ValueError):
+            nice_level = 0
 
         base_entry: dict[str, Any] = {
             "id": host or name,
@@ -451,6 +478,10 @@ class ClusterTelemetryCollector:
             "slots": slots,
             "active_encodes": active_encodes,
             "encopts": encopts,
+            "cpu_limit": cpu_limit,
+            "x265_threads": x265_threads,
+            "nice_level": nice_level,
+            "thermal_paused": bool(thermal_paused),
             "gpu": None,
             "error": None,
         }
@@ -545,11 +576,25 @@ class ClusterTelemetryCollector:
                     local_slots = max(1, len(numa_nodes))
 
             nodes_cfg = [n for n in (remote_nodes or []) if isinstance(n, dict)]
+            thermal_paused_nodes: set[str] = (
+                transcoder.get_thermal_paused_nodes()
+                if transcoder is not None and hasattr(transcoder, "get_thermal_paused_nodes")
+                else set()
+            )
+            local_encopts = getattr(transcoder, "local_cpu_encopts", "") if transcoder is not None else ""
+            local_threads_raw = getattr(transcoder, "local_cpu_threads", 0) if transcoder is not None else 0
+            local_x265_threads = int(local_threads_raw) if isinstance(local_threads_raw, int) and local_threads_raw > 0 else None
+            local_nice_raw = getattr(transcoder, "local_cpu_nice", 0) if transcoder is not None else 0
+            local_nice_level = int(local_nice_raw) if isinstance(local_nice_raw, int) else 0
             tasks = [
                 self._collect_local_controller(
                     local_slots=local_slots,
                     active_encodes=int(node_jobs.get("controller", 0)),
                     local_cpu_enabled=local_cpu_enabled,
+                    local_encopts=local_encopts or None,
+                    local_x265_threads=local_x265_threads,
+                    local_nice_level=local_nice_level,
+                    thermal_paused="controller" in thermal_paused_nodes,
                 )
             ]
             for node in nodes_cfg:
@@ -558,6 +603,7 @@ class ClusterTelemetryCollector:
                     self._probe_remote_node(
                         node=node,
                         active_encodes=int(node_jobs.get(host, 0)),
+                        thermal_paused=host in thermal_paused_nodes,
                     )
                 )
 
@@ -568,6 +614,20 @@ class ClusterTelemetryCollector:
                     nodes_out.append(item)
                 else:
                     logger.warning("Cluster telemetry task failed unexpectedly: %s", item)
+
+            if (
+                transcoder is not None
+                and getattr(transcoder, "thermal_guard_enabled", False) is True
+                and hasattr(transcoder, "update_node_temperatures")
+            ):
+                transcoder.update_node_temperatures({n["id"]: n.get("temp") for n in nodes_out})
+                refreshed_paused = (
+                    transcoder.get_thermal_paused_nodes()
+                    if hasattr(transcoder, "get_thermal_paused_nodes")
+                    else set()
+                )
+                for n in nodes_out:
+                    n["thermal_paused"] = n.get("id") in refreshed_paused
 
             payload = {
                 "updated_at": datetime.now(timezone.utc).isoformat(),
