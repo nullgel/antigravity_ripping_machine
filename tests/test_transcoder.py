@@ -1253,50 +1253,96 @@ async def test_remote_nice_level_and_apply_cpu_limit(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_thermal_guard_hysteresis_pauses_and_resumes():
+async def test_thermal_guard_dynamic_cpu_stepping_and_emergency_fallback():
     w1 = {"host": "192.0.2.20", "user": "worker", "name": "Worker 20", "slots": 1, "enabled": True}
     w2 = {"host": "192.0.2.22", "user": "worker", "name": "Worker 22", "slots": 1, "enabled": True}
 
     with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
         tx = HandBrakeTranscoder(
             encoder_type="cpu",
-            max_cpu_transcodes=2,
+            max_cpu_transcodes=3,
             remote_nodes=[w1, w2],
-            local_cpu_enabled=False,
+            local_cpu_enabled=True,
             thermal_guard_enabled=True,
             thermal_pause_c=85,
             thermal_resume_c=75,
         )
 
-        paused, resumed = tx.update_node_temperatures({"192.0.2.20": 86, "192.0.2.22": 60})
-        assert paused == ["192.0.2.20"]
-        assert resumed == []
+        # 1. Remote 8-core worker steps down smoothly (8 -> 7 -> 6) without pausing
+        paused1, resumed1 = tx.update_node_temperatures(
+            {"192.0.2.20": 86, "192.0.2.22": 60},
+            cores_by_node={"192.0.2.20": 8, "192.0.2.22": 16},
+            active_encodes_by_node={"192.0.2.20": 1, "192.0.2.22": 1},
+        )
+        assert paused1 == []
+        assert resumed1 == []
+        assert tx.get_thermal_cpu_caps()["192.0.2.20"] == 7.0
+        assert tx._pending_thermal_cpu_updates["192.0.2.20"] == 7.0
 
-        # Acquire must skip thermal-paused .20 and pick healthy .22
-        slot = await tx._acquire_cpu_slot()
-        assert slot["host"] == "192.0.2.22"
+        paused2, _ = tx.update_node_temperatures(
+            {"192.0.2.20": 86},
+            cores_by_node={"192.0.2.20": 8},
+            active_encodes_by_node={"192.0.2.20": 1},
+        )
+        assert paused2 == []
+        assert tx.get_thermal_cpu_caps()["192.0.2.20"] == 6.0
 
-        # Next waiter blocks while .22 is busy and .20 is paused
+        # Deadband 78°C holds 6.0 steady
+        tx._pending_thermal_cpu_updates.clear()
+        tx.update_node_temperatures({"192.0.2.20": 78}, active_encodes_by_node={"192.0.2.20": 1})
+        assert tx.get_thermal_cpu_caps()["192.0.2.20"] == 6.0
+        assert tx._pending_thermal_cpu_updates == {}
+
+        # Cooling to <= 75°C while encoding steps up gently (6.0 -> 6.5)
+        tx.update_node_temperatures({"192.0.2.20": 75}, active_encodes_by_node={"192.0.2.20": 1})
+        assert tx.get_thermal_cpu_caps()["192.0.2.20"] == 6.5
+
+        # Cooling to <= 75°C when idle restores baseline (None)
+        tx.update_node_temperatures({"192.0.2.20": 74}, active_encodes_by_node={"192.0.2.20": 0})
+        assert "192.0.2.20" not in tx.get_thermal_cpu_caps()
+        assert tx._pending_thermal_cpu_updates["192.0.2.20"] is None
+
+        # 2. Emergency fallback: >= pause_c + 5 (90°C) triggers hard pause + reduces CPU cap
+        tx._pending_thermal_cpu_updates.clear()
+        em_paused, em_resumed = tx.update_node_temperatures(
+            {"192.0.2.20": 90, "192.0.2.22": 60, "controller": 50},
+            cores_by_node={"192.0.2.20": 8},
+            active_encodes_by_node={"192.0.2.20": 1},
+        )
+        assert em_paused == ["192.0.2.20"]
+        assert em_resumed == []
+        assert tx.get_thermal_cpu_caps()["192.0.2.20"] == 7.0
+
+        # Acquire skips thermal-paused .20 and picks controller / .22
+        held = [await tx._acquire_cpu_slot(), await tx._acquire_cpu_slot()]
+        assert all(s.get("host") != "192.0.2.20" for s in held)
+
+        # Waiter blocks while .20 is emergency-paused
         waiter = asyncio.create_task(tx._acquire_cpu_slot())
         await asyncio.sleep(0.02)
         assert not waiter.done()
 
-        # Cooling to 78°C (between 75°C and 85°C) must keep hysteresis pause active
-        paused2, resumed2 = tx.update_node_temperatures({"192.0.2.20": 78})
-        assert paused2 == []
-        assert resumed2 == []
-        await asyncio.sleep(0.02)
-        assert not waiter.done()
-
-        # Cooling to <= 75°C resumes .20 and dispatches waiting task
-        paused3, resumed3 = tx.update_node_temperatures({"192.0.2.20": 75})
-        assert paused3 == []
-        assert resumed3 == ["192.0.2.20"]
+        # Cooling <= 75°C unpauses .20 while preserving reduced 7.0 CPU cap
+        p_res, r_res = tx.update_node_temperatures({"192.0.2.20": 75}, active_encodes_by_node={"192.0.2.20": 1})
+        assert p_res == []
+        assert r_res == ["192.0.2.20"]
+        assert tx.get_thermal_cpu_caps()["192.0.2.20"] == 7.0
         resumed_slot = await asyncio.wait_for(waiter, timeout=1.0)
         assert resumed_slot["host"] == "192.0.2.20"
 
-        tx._release_cpu_slot(slot)
-        tx._release_cpu_slot(resumed_slot)
+        for s in [*held, resumed_slot]:
+            tx._release_cpu_slot(s)
+
+        # 3. Reaching >= pause_c (86°C) when already at 1.0 CPU minimum also triggers emergency pause
+        tx._thermal_cpu_caps["192.0.2.20"] = 1.0
+        p_min, _ = tx.update_node_temperatures({"192.0.2.20": 86}, active_encodes_by_node={"192.0.2.20": 1})
+        assert p_min == ["192.0.2.20"]
+
+        # 4. Controller pauses directly at >= 85°C and resumes at <= 75°C
+        c_p, _ = tx.update_node_temperatures({"controller": 85})
+        assert c_p == ["controller"]
+        _, c_r = tx.update_node_temperatures({"controller": 75})
+        assert c_r == ["controller"]
 
 
 @pytest.mark.asyncio
@@ -1369,12 +1415,15 @@ async def test_pause_and_resume_controller_cpu_only_and_resume_all():
 
     assert gpu_proc.send_signal.call_count == 0
 
-    # resume_all_thermal_paused_nodes clears paused nodes and invokes resume
+    # resume_all_thermal_paused_nodes clears paused nodes AND dynamic CPU caps and restores baseline
     tx._thermal_paused_nodes.update({"controller", "192.0.2.20"})
+    tx._thermal_cpu_caps["192.0.2.20"] = 5.0
     with patch.object(tx, "sync_thermal_pauses", new=AsyncMock()) as mock_sync:
         resumed = await tx.resume_all_thermal_paused_nodes()
     assert resumed == ["192.0.2.20", "controller"]
     assert tx.get_thermal_paused_nodes() == set()
+    assert tx.get_thermal_cpu_caps() == {}
+    assert tx._pending_thermal_cpu_updates["192.0.2.20"] is None
     mock_sync.assert_awaited_once_with([], ["192.0.2.20", "controller"])
 
 

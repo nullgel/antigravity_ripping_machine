@@ -320,17 +320,21 @@ export default function ClusterTelemetryModal({ isOpen, onClose, cpuInfo, gpuInf
                           AVX-512
                         </span>
                       )}
-                      {node.thermal_paused && (
-                        <span className="inline-flex items-center space-x-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/35">
-                          <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                      {node.thermal_paused ? (
+                        <span className="inline-flex items-center space-x-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/35">
+                          <span className="w-1.5 h-1.5 rounded-full bg-rose-400 animate-pulse" />
                           <span>Thermal Paused</span>
                         </span>
-                      )}
-                      {typeof node.cpu_limit === 'number' && node.cpu_limit > 0 && (
+                      ) : typeof node.thermal_cpu_limit === 'number' && node.thermal_cpu_limit > 0 ? (
+                        <span className="inline-flex items-center space-x-1 text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/35">
+                          <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                          <span>Thermal ≤{node.thermal_cpu_limit} CPUs</span>
+                        </span>
+                      ) : typeof node.cpu_limit === 'number' && node.cpu_limit > 0 ? (
                         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 border border-sky-500/25">
                           ≤{node.cpu_limit} CPUs
                         </span>
-                      )}
+                      ) : null}
                       {typeof node.x265_threads === 'number' && node.x265_threads > 0 && (
                         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-300 border border-purple-500/25">
                           x265 {node.x265_threads}T

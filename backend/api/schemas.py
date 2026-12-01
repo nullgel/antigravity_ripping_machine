@@ -454,6 +454,7 @@ class ClusterNodeStatus(BaseModel):
     x265_threads: Optional[int] = None
     nice_level: int = 0
     thermal_paused: bool = False
+    thermal_cpu_limit: Optional[float] = None
     gpu: Optional[ClusterGpuInfo] = None
     error: Optional[str] = None
 

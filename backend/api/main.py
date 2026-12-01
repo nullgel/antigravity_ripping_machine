@@ -388,14 +388,23 @@ async def _cluster_thermal_monitor_loop():
     while True:
         try:
             thermal_enabled = bool(getattr(settings, "cluster_thermal_guard_enabled", False))
-            has_activity = bool(transcoder.get_active_node_jobs()) or bool(transcoder.get_thermal_paused_nodes())
+            has_activity = (
+                bool(transcoder.get_active_node_jobs())
+                or bool(transcoder.get_thermal_paused_nodes())
+                or bool(transcoder.get_thermal_cpu_caps())
+            )
             await asyncio.sleep(6.0 if (thermal_enabled and has_activity) else 10.0)
             if not getattr(settings, "cluster_thermal_guard_enabled", False):
                 continue
-            has_activity = bool(transcoder.get_active_node_jobs()) or bool(transcoder.get_thermal_paused_nodes())
+            has_activity = (
+                bool(transcoder.get_active_node_jobs())
+                or bool(transcoder.get_thermal_paused_nodes())
+                or bool(transcoder.get_thermal_cpu_caps())
+            )
             if not has_activity:
                 continue
             prev_paused = transcoder.get_thermal_paused_nodes()
+            prev_caps = transcoder.get_thermal_cpu_caps()
             status_payload = await cluster_telemetry.get_cluster_status(
                 remote_nodes=getattr(settings, "remote_transcode_nodes", None),
                 transcoder=transcoder,
@@ -403,12 +412,13 @@ async def _cluster_thermal_monitor_loop():
                 local_cpu_enabled=getattr(settings, "local_cpu_enabled", True),
             )
             curr_paused = transcoder.get_thermal_paused_nodes()
+            curr_caps = transcoder.get_thermal_cpu_caps()
             nodes_by_id = {n.get("id"): n for n in status_payload.get("nodes", []) if isinstance(n, dict)}
             for node_id in sorted(curr_paused - prev_paused):
                 info = nodes_by_id.get(node_id, {})
                 label = info.get("hostname") or info.get("name") or node_id
                 await emit_log(
-                    f"Thermal guard suspended encode on '{label}' ({info.get('temp')}°C >= {transcoder.thermal_pause_c}°C).",
+                    f"Thermal guard EMERGENCY paused encode on '{label}' ({info.get('temp')}°C).",
                     "warning",
                 )
             for node_id in sorted(prev_paused - curr_paused):
@@ -418,6 +428,29 @@ async def _cluster_thermal_monitor_loop():
                     f"Thermal guard resumed encode on '{label}' ({info.get('temp')}°C <= {transcoder.thermal_resume_c}°C).",
                     "info",
                 )
+            for node_id in sorted(set(prev_caps) | set(curr_caps)):
+                old_cap = prev_caps.get(node_id)
+                new_cap = curr_caps.get(node_id)
+                if old_cap == new_cap:
+                    continue
+                info = nodes_by_id.get(node_id, {})
+                label = info.get("hostname") or info.get("name") or node_id
+                temp = info.get("temp")
+                if new_cap is None:
+                    await emit_log(
+                        f"Thermal guard restored '{label}' to configured CPU limit ({temp}°C <= {transcoder.thermal_resume_c}°C).",
+                        "info",
+                    )
+                elif old_cap is None or new_cap < old_cap:
+                    await emit_log(
+                        f"Thermal guard throttled '{label}' to {new_cap:g} CPUs ({temp}°C >= {transcoder.thermal_pause_c}°C).",
+                        "warning",
+                    )
+                else:
+                    await emit_log(
+                        f"Thermal guard raised '{label}' to {new_cap:g} CPUs ({temp}°C <= {transcoder.thermal_resume_c}°C).",
+                        "info",
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as err:

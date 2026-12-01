@@ -422,6 +422,7 @@ class ClusterTelemetryCollector:
             "x265_threads": local_x265_threads or None,
             "nice_level": max(0, min(19, int(local_nice_level or 0))),
             "thermal_paused": bool(thermal_paused),
+            "thermal_cpu_limit": None,
             "gpu": gpu_data,
             "error": None,
         }
@@ -431,6 +432,7 @@ class ClusterTelemetryCollector:
         node: dict[str, Any],
         active_encodes: int,
         thermal_paused: bool = False,
+        thermal_cpu_limit: Optional[float] = None,
     ) -> dict[str, Any]:
         host = str(node.get("host") or "").strip()
         name = str(node.get("name") or host or "Remote Worker")
@@ -482,6 +484,7 @@ class ClusterTelemetryCollector:
             "x265_threads": x265_threads,
             "nice_level": nice_level,
             "thermal_paused": bool(thermal_paused),
+            "thermal_cpu_limit": thermal_cpu_limit,
             "gpu": None,
             "error": None,
         }
@@ -581,6 +584,11 @@ class ClusterTelemetryCollector:
                 if transcoder is not None and hasattr(transcoder, "get_thermal_paused_nodes")
                 else set()
             )
+            thermal_cpu_caps: dict[str, float] = (
+                transcoder.get_thermal_cpu_caps()
+                if transcoder is not None and hasattr(transcoder, "get_thermal_cpu_caps")
+                else {}
+            )
             local_encopts = getattr(transcoder, "local_cpu_encopts", "") if transcoder is not None else ""
             local_threads_raw = getattr(transcoder, "local_cpu_threads", 0) if transcoder is not None else 0
             local_x265_threads = int(local_threads_raw) if isinstance(local_threads_raw, int) and local_threads_raw > 0 else None
@@ -604,6 +612,7 @@ class ClusterTelemetryCollector:
                         node=node,
                         active_encodes=int(node_jobs.get(host, 0)),
                         thermal_paused=host in thermal_paused_nodes,
+                        thermal_cpu_limit=thermal_cpu_caps.get(host),
                     )
                 )
 
@@ -621,17 +630,27 @@ class ClusterTelemetryCollector:
                 and hasattr(transcoder, "update_node_temperatures")
             ):
                 newly_paused, newly_resumed = transcoder.update_node_temperatures(
-                    {n["id"]: n.get("temp") for n in nodes_out}
+                    {n["id"]: n.get("temp") for n in nodes_out},
+                    cores_by_node={n["id"]: n.get("cores") for n in nodes_out},
+                    active_encodes_by_node={n["id"]: int(n.get("active_encodes") or 0) for n in nodes_out},
                 )
-                if (newly_paused or newly_resumed) and hasattr(transcoder, "sync_thermal_pauses"):
+                has_pending_caps = bool(getattr(transcoder, "_pending_thermal_cpu_updates", None))
+                if (newly_paused or newly_resumed or has_pending_caps) and hasattr(transcoder, "sync_thermal_pauses"):
                     await transcoder.sync_thermal_pauses(newly_paused, newly_resumed)
                 refreshed_paused = (
                     transcoder.get_thermal_paused_nodes()
                     if hasattr(transcoder, "get_thermal_paused_nodes")
                     else set()
                 )
+                refreshed_caps = (
+                    transcoder.get_thermal_cpu_caps()
+                    if hasattr(transcoder, "get_thermal_cpu_caps")
+                    else {}
+                )
                 for n in nodes_out:
-                    n["thermal_paused"] = n.get("id") in refreshed_paused
+                    nid = n.get("id")
+                    n["thermal_paused"] = nid in refreshed_paused
+                    n["thermal_cpu_limit"] = refreshed_caps.get(nid)
 
             payload = {
                 "updated_at": datetime.now(timezone.utc).isoformat(),

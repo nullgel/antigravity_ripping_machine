@@ -421,7 +421,7 @@ def test_post_settings_updates_cluster_performance_and_thermal_guard(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_cluster_collector_triggers_active_thermal_pause_and_resume(tmp_path):
+async def test_cluster_collector_triggers_dynamic_cpu_stepping_and_emergency_pause(tmp_path):
     status_file = tmp_path / "gpu_status.json"
     status_file.write_text(json.dumps({
         "status": "ok",
@@ -452,7 +452,8 @@ async def test_cluster_collector_triggers_active_thermal_pause_and_resume(tmp_pa
         "CPU_TEMP=86000\nHB_PROCS=1\n"
     ).encode("utf-8")
     cool_stdout = hot_stdout.replace(b"CPU_TEMP=86000", b"CPU_TEMP=74000")
-    payloads = iter([hot_stdout, cool_stdout])
+    emergency_stdout = hot_stdout.replace(b"CPU_TEMP=86000", b"CPU_TEMP=91000")
+    payloads = iter([hot_stdout, cool_stdout, emergency_stdout])
 
     async def fake_subprocess(*args, **kwargs):
         proc = MagicMock()
@@ -462,17 +463,26 @@ async def test_cluster_collector_triggers_active_thermal_pause_and_resume(tmp_pa
 
     with patch("asyncio.create_subprocess_exec", side_effect=fake_subprocess), \
          patch.object(tx, "sync_thermal_pauses", new=AsyncMock()) as mock_sync:
+        # 1. 86°C steps down 16 -> 14 without pausing
         res1 = await collector.get_cluster_status(remote_nodes=remote_nodes, transcoder=tx, force_refresh=True)
+        # 2. 74°C steps up 14 -> 15
         res2 = await collector.get_cluster_status(remote_nodes=remote_nodes, transcoder=tx, force_refresh=True)
+        # 3. 91°C triggers emergency pause and reduces 15 -> 13
+        res3 = await collector.get_cluster_status(remote_nodes=remote_nodes, transcoder=tx, force_refresh=True)
 
-    assert res1["nodes"][1]["thermal_paused"] is True
+    assert res1["nodes"][1]["thermal_paused"] is False
+    assert res1["nodes"][1]["thermal_cpu_limit"] == 14.0
     assert res2["nodes"][1]["thermal_paused"] is False
-    assert mock_sync.await_count == 2
-    assert mock_sync.await_args_list[0].args == (["192.0.2.22"], [])
-    assert mock_sync.await_args_list[1].args == ([], ["192.0.2.22"])
+    assert res2["nodes"][1]["thermal_cpu_limit"] == 15.0
+    assert res3["nodes"][1]["thermal_paused"] is True
+    assert res3["nodes"][1]["thermal_cpu_limit"] == 13.0
+    assert mock_sync.await_count == 3
+    assert mock_sync.await_args_list[0].args == ([], [])
+    assert mock_sync.await_args_list[1].args == ([], [])
+    assert mock_sync.await_args_list[2].args == (["192.0.2.22"], [])
 
 
-def test_disabling_thermal_guard_resumes_paused_nodes(tmp_path):
+def test_disabling_thermal_guard_resumes_paused_and_throttled_nodes(tmp_path):
     from backend.api import main as api_main
 
     orig_config_dir = api_main.settings.config_dir
@@ -481,13 +491,13 @@ def test_disabling_thermal_guard_resumes_paused_nodes(tmp_path):
     orig_file_org = api_main.file_organizer
 
     test_tx = HandBrakeTranscoder(encoder_type="cpu", max_cpu_transcodes=1, thermal_guard_enabled=True)
-    test_tx._thermal_paused_nodes.add("controller")
+    test_tx._thermal_cpu_caps["192.0.2.20"] = 5.0
     try:
         api_main.settings.config_dir = tmp_path / "cfg"
         api_main.settings.cluster_thermal_guard_enabled = True
         api_main.transcoder = test_tx
 
-        with patch.object(test_tx, "resume_all_thermal_paused_nodes", new=AsyncMock(return_value=["controller"])) as mock_resume:
+        with patch.object(test_tx, "resume_all_thermal_paused_nodes", new=AsyncMock(return_value=[])) as mock_resume:
             res = client.post("/api/settings", json={"cluster_thermal_guard_enabled": False})
         assert res.status_code == 200
         mock_resume.assert_awaited_once()

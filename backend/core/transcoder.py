@@ -130,6 +130,9 @@ class HandBrakeTranscoder:
         self.remote_failure_cooldown_sec = max(0.0, float(remote_failure_cooldown_sec))
         self._remote_node_cooldown_until: dict[str, float] = {}
         self._thermal_paused_nodes: set[str] = set()
+        self._thermal_cpu_caps: dict[str, float] = {}
+        self._thermal_node_cores: dict[str, int] = {}
+        self._pending_thermal_cpu_updates: dict[str, Optional[float]] = {}
         self._applied_remote_cpu_limits: dict[tuple[str, str], Optional[float]] = {}
         self._cpu_slot_released: asyncio.Event = asyncio.Event()
 
@@ -354,9 +357,56 @@ class HandBrakeTranscoder:
         """Returns the set of node IDs currently paused due to thermal hysteresis."""
         return set(self._thermal_paused_nodes)
 
-    def update_node_temperatures(self, temps_by_node: dict[str, Optional[int]]) -> tuple[list[str], list[str]]:
-        """Updates thermal pause/resume hysteresis state from latest node temperatures."""
+    def get_thermal_cpu_caps(self) -> dict[str, float]:
+        """Returns active dynamic Docker CPU limits keyed by remote host."""
+        return dict(self._thermal_cpu_caps)
+
+    def clear_thermal_cpu_cap(self, host: str) -> None:
+        """Clears any active dynamic thermal CPU cap and pending update for a host."""
+        clean_host = (host or "").strip()
+        if clean_host:
+            self._thermal_cpu_caps.pop(clean_host, None)
+            self._pending_thermal_cpu_updates.pop(clean_host, None)
+
+    def _baseline_remote_cpu_cap(
+        self,
+        host: str,
+        cores: Optional[int] = None,
+    ) -> tuple[float, Optional[float]]:
+        """Returns (effective_max_cpus, configured_static_limit) for a remote worker host."""
+        node = self._find_remote_node(host)
+        configured_limit = self._normalize_cpu_limit(node.get("cpu_limit")) if node else None
+        cached_cores = self._thermal_node_cores.get(host)
+        eff_cores = cores if (isinstance(cores, int) and cores > 0) else cached_cores
+        if configured_limit is not None:
+            max_cpus = min(configured_limit, float(eff_cores)) if eff_cores else configured_limit
+            return max(1.0, float(max_cpus)), configured_limit
+        return max(1.0, float(eff_cores or 8)), None
+
+    @staticmethod
+    def _thermal_step_sizes(baseline_cap: float) -> tuple[float, float]:
+        """Computes (step_down, step_up) increments in half-CPU units for dynamic thermal scaling."""
+        step_down = 1.0 if baseline_cap <= 8.0 else max(1.0, round((baseline_cap / 8.0) * 2.0) / 2.0)
+        step_up = max(0.5, round((step_down / 2.0) * 2.0) / 2.0)
+        return step_down, step_up
+
+    def update_node_temperatures(
+        self,
+        temps_by_node: dict[str, Optional[int]],
+        cores_by_node: Optional[dict[str, Optional[int]]] = None,
+        active_encodes_by_node: Optional[dict[str, int]] = None,
+    ) -> tuple[list[str], list[str]]:
+        """Updates dynamic Docker CPU stepping & emergency thermal pause state from latest telemetry."""
+        if cores_by_node:
+            for nk, cr in cores_by_node.items():
+                if nk and isinstance(cr, int) and cr > 0:
+                    self._thermal_node_cores[nk] = cr
+
         if not self.thermal_guard_enabled:
+            for host in list(self._thermal_cpu_caps.keys()):
+                _, configured_limit = self._baseline_remote_cpu_cap(host)
+                self._pending_thermal_cpu_updates[host] = configured_limit
+            self._thermal_cpu_caps.clear()
             if self._thermal_paused_nodes:
                 cleared = sorted(self._thermal_paused_nodes)
                 self._thermal_paused_nodes.clear()
@@ -365,19 +415,70 @@ class HandBrakeTranscoder:
                 return [], cleared
             return [], []
 
+        emergency_c = min(98, self.thermal_pause_c + 5)
         newly_paused: list[str] = []
         newly_resumed: list[str] = []
+
         for node_key, temp in temps_by_node.items():
             if not node_key or temp is None:
                 continue
-            if temp >= self.thermal_pause_c:
+
+            if node_key == "controller":
+                if temp >= self.thermal_pause_c:
+                    if node_key not in self._thermal_paused_nodes:
+                        self._thermal_paused_nodes.add(node_key)
+                        newly_paused.append(node_key)
+                elif temp <= self.thermal_resume_c:
+                    if node_key in self._thermal_paused_nodes:
+                        self._thermal_paused_nodes.discard(node_key)
+                        newly_resumed.append(node_key)
+                continue
+
+            baseline_cap, configured_limit = self._baseline_remote_cpu_cap(
+                node_key,
+                cores_by_node.get(node_key) if cores_by_node else None,
+            )
+            step_down, step_up = self._thermal_step_sizes(baseline_cap)
+            cur_cap = self._thermal_cpu_caps.get(node_key, baseline_cap)
+
+            if temp >= emergency_c:
+                if cur_cap > 1.0:
+                    next_cap = max(1.0, round((cur_cap - step_down) * 2.0) / 2.0)
+                    self._thermal_cpu_caps[node_key] = next_cap
+                    self._pending_thermal_cpu_updates[node_key] = next_cap
                 if node_key not in self._thermal_paused_nodes:
                     self._thermal_paused_nodes.add(node_key)
                     newly_paused.append(node_key)
+            elif temp >= self.thermal_pause_c:
+                if node_key in self._thermal_paused_nodes:
+                    continue
+                if cur_cap <= 1.0:
+                    self._thermal_paused_nodes.add(node_key)
+                    newly_paused.append(node_key)
+                else:
+                    next_cap = max(1.0, round((cur_cap - step_down) * 2.0) / 2.0)
+                    self._thermal_cpu_caps[node_key] = next_cap
+                    self._pending_thermal_cpu_updates[node_key] = next_cap
             elif temp <= self.thermal_resume_c:
                 if node_key in self._thermal_paused_nodes:
                     self._thermal_paused_nodes.discard(node_key)
                     newly_resumed.append(node_key)
+                elif node_key in self._thermal_cpu_caps:
+                    is_idle = (
+                        active_encodes_by_node is not None
+                        and int(active_encodes_by_node.get(node_key) or 0) == 0
+                    )
+                    if is_idle:
+                        self._thermal_cpu_caps.pop(node_key, None)
+                        self._pending_thermal_cpu_updates[node_key] = configured_limit
+                    else:
+                        next_cap = round((cur_cap + step_up) * 2.0) / 2.0
+                        if next_cap >= baseline_cap:
+                            self._thermal_cpu_caps.pop(node_key, None)
+                            self._pending_thermal_cpu_updates[node_key] = configured_limit
+                        else:
+                            self._thermal_cpu_caps[node_key] = next_cap
+                            self._pending_thermal_cpu_updates[node_key] = next_cap
 
         if newly_resumed:
             self._dispatch_cpu_waiters()
@@ -1197,8 +1298,14 @@ class HandBrakeTranscoder:
         return True, f"Resumed worker '{host}' container '{container}'"
 
     async def sync_thermal_pauses(self, newly_paused: list[str], newly_resumed: list[str]) -> None:
-        """Concurrently suspends newly overheated nodes and resumes cooled nodes."""
+        """Applies pending dynamic Docker CPU cap updates plus emergency pauses/resumes."""
+        pending_limits = dict(self._pending_thermal_cpu_updates)
+        self._pending_thermal_cpu_updates.clear()
+
         tasks: list[tuple[str, str, Any]] = []
+        for host, lim in pending_limits.items():
+            node_cfg = {**(self._find_remote_node(host) or {"host": host}), "cpu_limit": lim}
+            tasks.append((f"cpu_limit={lim}", host, self.apply_remote_cpu_limit(node_cfg)))
         for nid in newly_paused or []:
             tasks.append(("pause", nid, self.pause_node_encodes(nid)))
         for nid in newly_resumed or []:
@@ -1213,10 +1320,15 @@ class HandBrakeTranscoder:
                 logger.warning("Thermal %s failed for %s: %s", action, nid, res[1])
 
     async def resume_all_thermal_paused_nodes(self) -> list[str]:
-        """Resumes all thermally paused nodes and wakes queued CPU slot waiters."""
+        """Resumes all thermally paused nodes, restores dynamic CPU limits, and wakes waiters."""
         resumed = sorted(self._thermal_paused_nodes)
+        throttled_hosts = list(self._thermal_cpu_caps.keys())
         self._thermal_paused_nodes.clear()
-        if resumed:
+        self._thermal_cpu_caps.clear()
+        for host in throttled_hosts:
+            _, configured_limit = self._baseline_remote_cpu_cap(host)
+            self._pending_thermal_cpu_updates[host] = configured_limit
+        if resumed or self._pending_thermal_cpu_updates:
             await self.sync_thermal_pauses([], resumed)
         self._dispatch_cpu_waiters()
         self._cpu_slot_released.set()
@@ -1270,9 +1382,9 @@ class HandBrakeTranscoder:
             target, f"sudo docker exec -i {shlex.quote(container)} {exec_cmd_str}",
         ]
 
-        desired_cpu_limit = self._normalize_cpu_limit(slot.get("cpu_limit"))
+        desired_cpu_limit = self._thermal_cpu_caps.get(host) or self._normalize_cpu_limit(slot.get("cpu_limit"))
         if desired_cpu_limit is not None and self._applied_remote_cpu_limits.get((host, container)) != desired_cpu_limit:
-            ok, msg = await self.apply_remote_cpu_limit(slot)
+            ok, msg = await self.apply_remote_cpu_limit({**slot, "cpu_limit": desired_cpu_limit})
             if not ok:
                 logger.warning("Could not apply remote Docker CPU limit before encode: %s", msg)
 

@@ -170,6 +170,7 @@ async def update_settings(req: SettingsUpdateRequest):
                 or (host not in prev_limits_by_host and new_limit is not None)
             ):
                 try:
+                    api.transcoder.clear_thermal_cpu_cap(host)
                     ok, msg = await api.transcoder.apply_remote_cpu_limit(node)
                     await api.emit_log(msg, "info" if ok else "warning")
                 except Exception as err:
@@ -186,7 +187,11 @@ async def update_settings(req: SettingsUpdateRequest):
     if any(f in data for f in ("cluster_thermal_guard_enabled", "cluster_thermal_pause_c", "cluster_thermal_resume_c")):
         thermal_enabled = bool(getattr(api.settings, "cluster_thermal_guard_enabled", False))
         paused_nodes = api.transcoder.get_thermal_paused_nodes()
-        if not thermal_enabled and isinstance(paused_nodes, (set, list, tuple)) and paused_nodes:
+        caps_getter = getattr(api.transcoder, "get_thermal_cpu_caps", None)
+        thermal_caps = caps_getter() if callable(caps_getter) else {}
+        has_paused = isinstance(paused_nodes, (set, list, tuple)) and bool(paused_nodes)
+        has_caps = isinstance(thermal_caps, dict) and bool(thermal_caps)
+        if not thermal_enabled and (has_paused or has_caps):
             res = api.transcoder.resume_all_thermal_paused_nodes()
             if inspect.isawaitable(res):
                 await res

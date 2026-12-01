@@ -144,7 +144,7 @@ export default function ClusterTab({
               <span>Thermal Auto-Guard (Hysteresis Protection)</span>
             </span>
             <p className="text-[11px] text-slate-400">
-              Actively suspends in-flight HandBrake encodes (SIGSTOP / docker pause) when a CPU hits the pause threshold, then resumes at the exact frame once cooled below the resume threshold — zero lost progress.
+              Dynamically steps down remote worker Docker CPUs (docker update --cpus) when a CPU reaches the throttle threshold, holds steady in the deadband, and steps back up once cooled. Falls back to emergency pause (docker pause / SIGSTOP) at +5°C above target, at 1 CPU minimum, or on the local controller.
             </p>
           </div>
           <Switch
@@ -156,7 +156,7 @@ export default function ClusterTab({
         <div className={`grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 ${!thermalEnabled ? 'opacity-65' : ''}`}>
           <div className="space-y-1">
             <label className="block text-[11px] font-semibold text-rose-300 uppercase tracking-wider">
-              Pause Encode Above (°C)
+              Throttle Above (°C)
             </label>
             <input
               type="number"
@@ -177,7 +177,7 @@ export default function ClusterTab({
 
           <div className="space-y-1">
             <label className="block text-[11px] font-semibold text-emerald-300 uppercase tracking-wider">
-              Resume Encode Below (°C)
+              Step Back Up Below (°C)
             </label>
             <input
               type="number"
