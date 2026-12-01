@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -123,6 +124,7 @@ class HandBrakeTranscoder:
         self.thermal_resume_c = max(50, min(self.thermal_pause_c - 2, int(thermal_resume_c or 75)))
         self.audio_passthrough = audio_passthrough
         self._active_processes: dict[str, asyncio.subprocess.Process] = {}
+        self._active_local_cpu_procs: dict[str, asyncio.subprocess.Process] = {}
         self._active_node_jobs: dict[str, int] = {}
         self._cancelled_keys: set[str] = set()
         self.remote_failure_cooldown_sec = max(0.0, float(remote_failure_cooldown_sec))
@@ -909,14 +911,19 @@ class HandBrakeTranscoder:
         exec_cmd: list[str],
         task_key: str,
         progress_callback: Optional[Callable[[float, float, int], None]] = None,
+        is_local_cpu: bool = False,
     ) -> int:
-        proc = await asyncio.create_subprocess_exec(
-            *exec_cmd,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
+        exec_kwargs: dict[str, Any] = {
+            "stdin": asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.STDOUT,
+        }
+        if is_local_cpu:
+            exec_kwargs["start_new_session"] = True
+        proc = await asyncio.create_subprocess_exec(*exec_cmd, **exec_kwargs)
         self._active_processes[task_key] = proc
+        if is_local_cpu:
+            self._active_local_cpu_procs[task_key] = proc
 
         smoothed_eta: Optional[int] = None
         try:
@@ -948,6 +955,8 @@ class HandBrakeTranscoder:
             return int(proc.returncode or 0)
         finally:
             self._active_processes.pop(task_key, None)
+            if is_local_cpu:
+                self._active_local_cpu_procs.pop(task_key, None)
             if proc.returncode is None:
                 try:
                     proc.kill()
@@ -1017,7 +1026,12 @@ class HandBrakeTranscoder:
             exec_cmd = ["nice", "-n", str(self.local_cpu_nice)] + exec_cmd
 
         async with self._track_node_job("controller"):
-            rc = await self._run_handbrake_stream(exec_cmd, str(input_file), progress_callback)
+            rc = await self._run_handbrake_stream(
+                exec_cmd,
+                str(input_file),
+                progress_callback,
+                is_local_cpu=(engine_label == "CPU"),
+            )
         if rc != 0 or not output_file.exists():
             raise RuntimeError(f"HandBrake failed with return code {rc}")
 
@@ -1035,7 +1049,11 @@ class HandBrakeTranscoder:
         )
         cleanup_cmd = [
             "ssh", *self._ssh_base_args(connect_timeout=4),
-            target, f"sudo docker exec {shlex.quote(container)} sh -c {shlex.quote(cleanup_script)}",
+            target,
+            (
+                f"sudo docker unpause {shlex.quote(container)} 2>/dev/null || true; "
+                f"sudo docker exec {shlex.quote(container)} sh -c {shlex.quote(cleanup_script)}"
+            ),
         ]
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -1048,19 +1066,41 @@ class HandBrakeTranscoder:
         except Exception as err:
             logger.debug("Remote worker cleanup skipped for %s on %s: %s", remote_id, target, err)
 
-    async def apply_remote_cpu_limit(self, node: dict) -> tuple[bool, str]:
-        """Applies or clears Docker --cpus limit on a remote worker container via SSH."""
-        host = str(node.get("host") or "").strip()
-        if not host:
-            return False, "Missing remote worker host"
-        user = str(node.get("user") or os.getenv("AGRM_REMOTE_USER", "root")).strip()
-        container = str(node.get("container") or "agrm-handbrake-worker").strip()
-        normalized_limit = self._normalize_cpu_limit(node.get("cpu_limit"))
-        cpus_arg = f"{normalized_limit:g}" if normalized_limit is not None else "0"
+    def _find_remote_node(self, host: str) -> Optional[dict]:
+        clean_host = (host or "").strip()
+        if not clean_host:
+            return None
+        for node in self.remote_nodes or []:
+            if isinstance(node, dict) and str(node.get("host") or "").strip() == clean_host:
+                return node
+        return None
+
+    @staticmethod
+    def _signal_local_proc(proc: Any, sig: signal.Signals) -> None:
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            try:
+                os.killpg(pid, sig)
+                return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            proc.send_signal(sig)
+        except (ProcessLookupError, OSError, AttributeError):
+            pass
+
+    async def _run_remote_node_ssh(
+        self,
+        user: str,
+        host: str,
+        remote_cmd: str,
+        action_label: str,
+        timeout_sec: float = 8.0,
+    ) -> tuple[bool, str]:
         target = f"{user}@{host}"
         cmd = [
             "ssh", *self._ssh_base_args(connect_timeout=5),
-            target, f"sudo docker update --cpus {cpus_arg} {shlex.quote(container)}",
+            target, remote_cmd,
         ]
         proc: Optional[asyncio.subprocess.Process] = None
         try:
@@ -1070,12 +1110,11 @@ class HandBrakeTranscoder:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
-            stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+            stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
             out = (stdout_b or b"").decode("utf-8", errors="ignore").strip()
             if proc.returncode != 0:
-                return False, f"docker update failed on {host} ({proc.returncode}): {out[-180:]}"
-            self._applied_remote_cpu_limits[(host, container)] = normalized_limit
-            return True, f"Updated {host} container '{container}' CPU limit to {cpus_arg}"
+                return False, f"{action_label} failed on {host} ({proc.returncode}): {out[-180:]}"
+            return True, out
         except asyncio.TimeoutError:
             if proc is not None and proc.returncode is None:
                 try:
@@ -1083,9 +1122,105 @@ class HandBrakeTranscoder:
                     await proc.wait()
                 except Exception:
                     pass
-            return False, f"Timed out updating Docker CPU limit on {host}"
+            return False, f"Timed out {action_label} on {host}"
         except Exception as err:
-            return False, f"Error updating Docker CPU limit on {host}: {err}"
+            return False, f"Error {action_label} on {host}: {err}"
+
+    async def apply_remote_cpu_limit(self, node: dict) -> tuple[bool, str]:
+        """Applies or clears Docker --cpus limit on a remote worker container via SSH."""
+        host = str(node.get("host") or "").strip()
+        if not host:
+            return False, "Missing remote worker host"
+        user = str(node.get("user") or os.getenv("AGRM_REMOTE_USER", "root")).strip()
+        container = str(node.get("container") or "agrm-handbrake-worker").strip()
+        normalized_limit = self._normalize_cpu_limit(node.get("cpu_limit"))
+        cpus_arg = f"{normalized_limit:g}" if normalized_limit is not None else "0"
+        ok, msg = await self._run_remote_node_ssh(
+            user,
+            host,
+            f"sudo docker update --cpus {cpus_arg} {shlex.quote(container)}",
+            "docker update",
+        )
+        if not ok:
+            return False, msg
+        self._applied_remote_cpu_limits[(host, container)] = normalized_limit
+        return True, f"Updated {host} container '{container}' CPU limit to {cpus_arg}"
+
+    async def pause_node_encodes(self, node_id: str) -> tuple[bool, str]:
+        """Suspends active CPU encodes mid-track on controller (SIGSTOP) or remote worker (docker pause)."""
+        if node_id == "controller":
+            procs = [p for p in self._active_local_cpu_procs.values() if getattr(p, "returncode", None) is None]
+            for proc in procs:
+                self._signal_local_proc(proc, signal.SIGSTOP)
+            return True, f"Suspended {len(procs)} local CPU encode(s) via SIGSTOP"
+
+        node = self._find_remote_node(node_id) or {"host": node_id}
+        host = str(node.get("host") or node_id).strip()
+        if not host:
+            return False, "Missing remote worker host"
+        user = str(node.get("user") or os.getenv("AGRM_REMOTE_USER", "root")).strip()
+        container = str(node.get("container") or "agrm-handbrake-worker").strip()
+        q_container = shlex.quote(container)
+        ok, msg = await self._run_remote_node_ssh(
+            user,
+            host,
+            f"sudo docker pause {q_container} || sudo docker exec {q_container} pkill -STOP -x HandBrakeCLI",
+            "pausing worker encode",
+        )
+        if not ok:
+            return False, msg
+        return True, f"Paused worker '{host}' container '{container}'"
+
+    async def resume_node_encodes(self, node_id: str) -> tuple[bool, str]:
+        """Resumes suspended CPU encodes on controller (SIGCONT) or remote worker (docker unpause)."""
+        if node_id == "controller":
+            procs = [p for p in self._active_local_cpu_procs.values() if getattr(p, "returncode", None) is None]
+            for proc in procs:
+                self._signal_local_proc(proc, signal.SIGCONT)
+            return True, f"Resumed {len(procs)} local CPU encode(s) via SIGCONT"
+
+        node = self._find_remote_node(node_id) or {"host": node_id}
+        host = str(node.get("host") or node_id).strip()
+        if not host:
+            return False, "Missing remote worker host"
+        user = str(node.get("user") or os.getenv("AGRM_REMOTE_USER", "root")).strip()
+        container = str(node.get("container") or "agrm-handbrake-worker").strip()
+        q_container = shlex.quote(container)
+        ok, msg = await self._run_remote_node_ssh(
+            user,
+            host,
+            f"sudo docker unpause {q_container} 2>/dev/null || true; sudo docker exec {q_container} pkill -CONT -x HandBrakeCLI 2>/dev/null || true",
+            "resuming worker encode",
+        )
+        if not ok:
+            return False, msg
+        return True, f"Resumed worker '{host}' container '{container}'"
+
+    async def sync_thermal_pauses(self, newly_paused: list[str], newly_resumed: list[str]) -> None:
+        """Concurrently suspends newly overheated nodes and resumes cooled nodes."""
+        tasks: list[tuple[str, str, Any]] = []
+        for nid in newly_paused or []:
+            tasks.append(("pause", nid, self.pause_node_encodes(nid)))
+        for nid in newly_resumed or []:
+            tasks.append(("resume", nid, self.resume_node_encodes(nid)))
+        if not tasks:
+            return
+        results = await asyncio.gather(*(t[2] for t in tasks), return_exceptions=True)
+        for (action, nid, _), res in zip(tasks, results):
+            if isinstance(res, Exception):
+                logger.warning("Thermal %s failed for %s: %s", action, nid, res)
+            elif isinstance(res, tuple) and not res[0]:
+                logger.warning("Thermal %s failed for %s: %s", action, nid, res[1])
+
+    async def resume_all_thermal_paused_nodes(self) -> list[str]:
+        """Resumes all thermally paused nodes and wakes queued CPU slot waiters."""
+        resumed = sorted(self._thermal_paused_nodes)
+        self._thermal_paused_nodes.clear()
+        if resumed:
+            await self.sync_thermal_pauses([], resumed)
+        self._dispatch_cpu_waiters()
+        self._cpu_slot_released.set()
+        return resumed
 
     async def _transcode_remote(
         self,
@@ -1341,8 +1476,11 @@ class HandBrakeTranscoder:
             task_key = str(input_file)
             self._cancelled_keys.add(task_key)
             proc = self._active_processes.pop(task_key, None)
+            was_local_cpu = self._active_local_cpu_procs.pop(task_key, None) is not None
             if proc:
                 logger.warning("Canceling HandBrake process for %s...", task_key)
+                if was_local_cpu or "controller" in self._thermal_paused_nodes:
+                    self._signal_local_proc(proc, signal.SIGCONT)
                 try:
                     proc.terminate()
                     await asyncio.sleep(0.5)
@@ -1353,8 +1491,11 @@ class HandBrakeTranscoder:
         else:
             self._cancelled_keys.update(self._active_processes.keys())
             for key, p in list(self._active_processes.items()):
+                if key in self._active_local_cpu_procs or "controller" in self._thermal_paused_nodes:
+                    self._signal_local_proc(p, signal.SIGCONT)
                 try:
                     p.kill()
                 except Exception:
                     pass
             self._active_processes.clear()
+            self._active_local_cpu_procs.clear()

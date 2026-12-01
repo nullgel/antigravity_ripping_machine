@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import logging
 import re
 from pathlib import Path
@@ -183,8 +184,14 @@ async def update_settings(req: SettingsUpdateRequest):
         api.cluster_telemetry._cached_response = None
 
     if any(f in data for f in ("cluster_thermal_guard_enabled", "cluster_thermal_pause_c", "cluster_thermal_resume_c")):
+        thermal_enabled = bool(getattr(api.settings, "cluster_thermal_guard_enabled", False))
+        paused_nodes = api.transcoder.get_thermal_paused_nodes()
+        if not thermal_enabled and isinstance(paused_nodes, (set, list, tuple)) and paused_nodes:
+            res = api.transcoder.resume_all_thermal_paused_nodes()
+            if inspect.isawaitable(res):
+                await res
         api.transcoder.set_thermal_guard(
-            enabled=bool(getattr(api.settings, "cluster_thermal_guard_enabled", False)),
+            enabled=thermal_enabled,
             pause_c=int(getattr(api.settings, "cluster_thermal_pause_c", 85) or 85),
             resume_c=int(getattr(api.settings, "cluster_thermal_resume_c", 75) or 75),
         )

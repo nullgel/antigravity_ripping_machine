@@ -387,7 +387,9 @@ async def _cluster_thermal_monitor_loop():
     """Monitors cluster node temperatures when thermal auto-guard is enabled during active encodes."""
     while True:
         try:
-            await asyncio.sleep(15.0)
+            thermal_enabled = bool(getattr(settings, "cluster_thermal_guard_enabled", False))
+            has_activity = bool(transcoder.get_active_node_jobs()) or bool(transcoder.get_thermal_paused_nodes())
+            await asyncio.sleep(6.0 if (thermal_enabled and has_activity) else 10.0)
             if not getattr(settings, "cluster_thermal_guard_enabled", False):
                 continue
             has_activity = bool(transcoder.get_active_node_jobs()) or bool(transcoder.get_thermal_paused_nodes())
@@ -406,14 +408,14 @@ async def _cluster_thermal_monitor_loop():
                 info = nodes_by_id.get(node_id, {})
                 label = info.get("hostname") or info.get("name") or node_id
                 await emit_log(
-                    f"Thermal guard paused new tracks on '{label}' ({info.get('temp')}°C >= {transcoder.thermal_pause_c}°C).",
+                    f"Thermal guard suspended encode on '{label}' ({info.get('temp')}°C >= {transcoder.thermal_pause_c}°C).",
                     "warning",
                 )
             for node_id in sorted(prev_paused - curr_paused):
                 info = nodes_by_id.get(node_id, {})
                 label = info.get("hostname") or info.get("name") or node_id
                 await emit_log(
-                    f"Thermal guard resumed '{label}' ({info.get('temp')}°C <= {transcoder.thermal_resume_c}°C).",
+                    f"Thermal guard resumed encode on '{label}' ({info.get('temp')}°C <= {transcoder.thermal_resume_c}°C).",
                     "info",
                 )
         except asyncio.CancelledError:
@@ -435,6 +437,10 @@ async def lifespan(app: FastAPI):
     drive_manager.stop()
     poll_task.cancel()
     thermal_task.cancel()
+    try:
+        await transcoder.resume_all_thermal_paused_nodes()
+    except Exception:
+        pass
     await metadata_fetcher.close()
 
 

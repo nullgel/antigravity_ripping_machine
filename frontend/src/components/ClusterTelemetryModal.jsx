@@ -321,8 +321,9 @@ export default function ClusterTelemetryModal({ isOpen, onClose, cpuInfo, gpuInf
                         </span>
                       )}
                       {node.thermal_paused && (
-                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/35">
-                          Thermal Cooldown
+                        <span className="inline-flex items-center space-x-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/35">
+                          <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                          <span>Thermal Paused</span>
                         </span>
                       )}
                       {typeof node.cpu_limit === 'number' && node.cpu_limit > 0 && (

@@ -144,7 +144,7 @@ export default function ClusterTab({
               <span>Thermal Auto-Guard (Hysteresis Protection)</span>
             </span>
             <p className="text-[11px] text-slate-400">
-              In-flight tracks finish gracefully. If a processor reaches the pause threshold, new queued tracks are routed elsewhere until it cools below the resume threshold.
+              Actively suspends in-flight HandBrake encodes (SIGSTOP / docker pause) when a CPU hits the pause threshold, then resumes at the exact frame once cooled below the resume threshold — zero lost progress.
             </p>
           </div>
           <Switch
@@ -156,7 +156,7 @@ export default function ClusterTab({
         <div className={`grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 ${!thermalEnabled ? 'opacity-65' : ''}`}>
           <div className="space-y-1">
             <label className="block text-[11px] font-semibold text-rose-300 uppercase tracking-wider">
-              Pause New Tracks Above (°C)
+              Pause Encode Above (°C)
             </label>
             <input
               type="number"
@@ -177,7 +177,7 @@ export default function ClusterTab({
 
           <div className="space-y-1">
             <label className="block text-[11px] font-semibold text-emerald-300 uppercase tracking-wider">
-              Resume Below (°C)
+              Resume Encode Below (°C)
             </label>
             <input
               type="number"
@@ -200,7 +200,7 @@ export default function ClusterTab({
         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-slate-500">
           <span className="flex items-center space-x-1">
             <Flame className="w-3 h-3 text-amber-400" />
-            <span>Checked every 15s while encodes or cooldowns are active.</span>
+            <span>Checked every 6s while encodes or cooldowns are active.</span>
           </span>
           <div className="flex items-center space-x-1.5">
             {[

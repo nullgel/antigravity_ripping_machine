@@ -1299,6 +1299,86 @@ async def test_thermal_guard_hysteresis_pauses_and_resumes():
         tx._release_cpu_slot(resumed_slot)
 
 
+@pytest.mark.asyncio
+async def test_pause_and_resume_remote_node_encodes():
+    worker = {
+        "host": "192.0.2.20",
+        "user": "worker",
+        "name": "Worker 20",
+        "container": "agrm-handbrake-worker",
+        "slots": 1,
+        "enabled": True,
+    }
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(encoder_type="cpu", max_cpu_transcodes=1, remote_nodes=[worker])
+
+    recorded_cmds: list[str] = []
+
+    async def fake_subproc(*args, **kwargs):
+        recorded_cmds.append(" ".join(str(a) for a in args))
+        proc = AsyncMock()
+        proc.returncode = 0
+        proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_subproc):
+        ok_pause, _ = await tx.pause_node_encodes("192.0.2.20")
+        ok_resume, _ = await tx.resume_node_encodes("192.0.2.20")
+
+    assert ok_pause is True
+    assert ok_resume is True
+    assert "sudo docker pause agrm-handbrake-worker || sudo docker exec agrm-handbrake-worker pkill -STOP -x HandBrakeCLI" in recorded_cmds[0]
+    assert "sudo docker unpause agrm-handbrake-worker" in recorded_cmds[1]
+    assert "pkill -CONT -x HandBrakeCLI" in recorded_cmds[1]
+
+
+@pytest.mark.asyncio
+async def test_pause_and_resume_controller_cpu_only_and_resume_all():
+    import signal
+
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=1,
+            remote_nodes=[],
+            thermal_guard_enabled=True,
+            thermal_pause_c=85,
+            thermal_resume_c=75,
+        )
+
+    cpu_proc = AsyncMock()
+    cpu_proc.pid = 424242
+    cpu_proc.returncode = None
+    gpu_proc = AsyncMock()
+    gpu_proc.pid = 525252
+    gpu_proc.returncode = None
+
+    tx._active_processes["/raw/cpu_ep.mkv"] = cpu_proc
+    tx._active_local_cpu_procs["/raw/cpu_ep.mkv"] = cpu_proc
+    tx._active_processes["/raw/gpu_bd.mkv"] = gpu_proc
+
+    with patch("os.killpg") as mock_killpg:
+        ok_pause, _ = await tx.pause_node_encodes("controller")
+        assert ok_pause is True
+        mock_killpg.assert_called_once_with(424242, signal.SIGSTOP)
+
+    with patch("os.killpg") as mock_killpg:
+        ok_resume, _ = await tx.resume_node_encodes("controller")
+        assert ok_resume is True
+        mock_killpg.assert_called_once_with(424242, signal.SIGCONT)
+
+    assert gpu_proc.send_signal.call_count == 0
+
+    # resume_all_thermal_paused_nodes clears paused nodes and invokes resume
+    tx._thermal_paused_nodes.update({"controller", "192.0.2.20"})
+    with patch.object(tx, "sync_thermal_pauses", new=AsyncMock()) as mock_sync:
+        resumed = await tx.resume_all_thermal_paused_nodes()
+    assert resumed == ["192.0.2.20", "controller"]
+    assert tx.get_thermal_paused_nodes() == set()
+    mock_sync.assert_awaited_once_with([], ["192.0.2.20", "controller"])
+
+
+
 
 
 

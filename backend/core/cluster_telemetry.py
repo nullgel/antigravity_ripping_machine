@@ -620,7 +620,11 @@ class ClusterTelemetryCollector:
                 and getattr(transcoder, "thermal_guard_enabled", False) is True
                 and hasattr(transcoder, "update_node_temperatures")
             ):
-                transcoder.update_node_temperatures({n["id"]: n.get("temp") for n in nodes_out})
+                newly_paused, newly_resumed = transcoder.update_node_temperatures(
+                    {n["id"]: n.get("temp") for n in nodes_out}
+                )
+                if (newly_paused or newly_resumed) and hasattr(transcoder, "sync_thermal_pauses"):
+                    await transcoder.sync_thermal_pauses(newly_paused, newly_resumed)
                 refreshed_paused = (
                     transcoder.get_thermal_paused_nodes()
                     if hasattr(transcoder, "get_thermal_paused_nodes")
