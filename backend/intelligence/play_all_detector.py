@@ -83,15 +83,18 @@ def is_protected_episode(track: dict, catalog_entry: Optional[dict] = None) -> b
     Two-part episodes (e.g. Parks & Rec S06E01-E02, Star Trek 90m premieres) are NEVER Play-All compilations.
     """
     dur = track.get("duration_seconds") or 0
-    # Two-part episodes never exceed 100 minutes (6000s). Anything longer (>= 2h) is a marathon / Play-All compilation.
-    if dur > 6000:
+    entry = catalog_entry or track
+    reasoning = (entry.get("reasoning") or "").lower()
+    is_verified_boxset = "verified box set profile" in reasoning
+    # Two-part episodes typically never exceed 100 minutes (6000s); verified boxset entries allow up to 2h (7200s).
+    max_protected_dur = 7200 if is_verified_boxset else 6000
+    if dur > max_protected_dur:
         return False
 
     # 1. Multi-segment / two-part episode protection
     if track.get("is_multi_segment") or track.get("second_episode"):
         return True
 
-    entry = catalog_entry or track
     if entry.get("is_multi_segment") or entry.get("second_episode"):
         return True
 
@@ -100,11 +103,44 @@ def is_protected_episode(track: dict, catalog_entry: Optional[dict] = None) -> b
 
     # If mapped to a legitimate episode number (and not generic 'Play All'):
     if ep_num is not None and "play all" not in title:
-        # Single or double episode duration (<= 6000s / 100 min, e.g. 91m Star Trek pilots)
-        if dur <= 6000:
+        if dur <= max_protected_dur:
             return True
 
     return False
+
+
+def filter_protected_skip_indices(
+    skip_indices: set[int],
+    tracks: list[dict],
+    catalog_map: Optional[dict[str, dict]] = None,
+) -> set[int]:
+    """Removes any track_index that maps to a protected canonical or verified boxset episode."""
+    if not skip_indices:
+        return set()
+
+    catalog_map = catalog_map or {}
+    tracks_by_idx = {
+        t.get("track_index"): t
+        for t in tracks
+        if t.get("track_index") is not None
+    }
+    filtered: set[int] = set()
+    for idx in skip_indices:
+        td = tracks_by_idx.get(idx)
+        if td is not None:
+            track_id = td.get("id") or td.get("raw_filename") or f"t{idx + 1:02d}"
+            cand_catalog = catalog_map.get(track_id) or catalog_map.get(td.get("raw_filename")) or {}
+            if is_protected_episode(td, cand_catalog):
+                ep_title = cand_catalog.get("canonical_title") or td.get("raw_filename") or track_id
+                logger.info(
+                    "Rescued track t%02d ('%s', %ds) from AI skip: matches protected canonical/boxset episode.",
+                    idx,
+                    ep_title,
+                    td.get("duration_seconds") or 0,
+                )
+                continue
+        filtered.add(idx)
+    return filtered
 
 
 def detect_play_all_tracks(

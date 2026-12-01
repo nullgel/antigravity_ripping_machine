@@ -13,7 +13,7 @@ from backend.api.schemas import DriveInfo, TrackResponse
 from backend.core.drive_manager import DriveState
 from backend.core.ripper import PartialExtractionError
 from backend.core.tasks import spawn
-from backend.intelligence.play_all_detector import detect_play_all_tracks
+from backend.intelligence.play_all_detector import detect_play_all_tracks, filter_protected_skip_indices
 
 logger = logging.getLogger("agrm.pipeline")
 
@@ -1345,7 +1345,12 @@ async def process_ripped_tracks(
             play_all_indices = set()
             if getattr(api.settings, "skip_play_all_tracks", True):
                 play_all_indices = detect_play_all_tracks(track_durations, catalog_map, effective_disc_type)
-                play_all_indices.update(triage_plan.ai_play_all_indices)
+                protected_ai_play_all = filter_protected_skip_indices(
+                    triage_plan.ai_play_all_indices,
+                    track_durations,
+                    catalog_map,
+                )
+                play_all_indices.update(protected_ai_play_all)
                 if play_all_indices:
                     non_play_all_tracks = [
                         t for t in track_durations if t["track_index"] not in play_all_indices
@@ -1358,7 +1363,14 @@ async def process_ripped_tracks(
                         for rm in remapped:
                             catalog_map[rm["track_id"]] = rm
 
-        ai_skipped_extra_indices = set(triage_plan.skipped_extra_indices) - play_all_indices
+        ai_skipped_extra_indices = (
+            filter_protected_skip_indices(
+                set(triage_plan.skipped_extra_indices),
+                track_durations,
+                catalog_map,
+            )
+            - play_all_indices
+        )
 
         def _is_skipped_entry(td: dict) -> bool:
             if td["track_index"] in play_all_indices:

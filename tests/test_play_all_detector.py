@@ -1,5 +1,10 @@
 import pytest
-from backend.intelligence.play_all_detector import detect_play_all_tracks, is_protected_episode
+from backend.intelligence.boxset_registry import BoxSetRegistry
+from backend.intelligence.play_all_detector import (
+    detect_play_all_tracks,
+    filter_protected_skip_indices,
+    is_protected_episode,
+)
 
 
 def test_avatar_play_all_detected():
@@ -301,5 +306,69 @@ def test_tv_play_all_with_matching_resolution_and_raw_size_still_detected():
 
     play_all = detect_play_all_tracks(tracks, {}, disc_type="BD")
     assert play_all == {0}, f"Genuine 1080p TV Play-All must still be detected: {play_all}"
+
+
+def test_ds9_s4d1_way_of_the_warrior_protected_from_play_all_and_ai_skips():
+    """
+    Reproduces real DS9S4D1 disc layout:
+    - Track 0: 5587s ('The Way of the Warrior' feature-length premiere)
+    - Track 1: 2731s ('The Visitor')
+    - Track 2: 2730s ('Hippocratic Oath')
+    Track 0's duration is ~equal to Track 1 + Track 2 (5461s), so both heuristic Play-All
+    and AI triage must never skip it when mapped via BoxSetRegistry / catalog_map.
+    """
+    tracks = [
+        {"id": "ds9_t01", "track_index": 0, "duration_seconds": 5587, "raw_filename": "B1_t00.mkv"},
+        {"id": "ds9_t02", "track_index": 1, "duration_seconds": 2731, "raw_filename": "C1_t01.mkv"},
+        {"id": "ds9_t03", "track_index": 2, "duration_seconds": 2730, "raw_filename": "D1_t02.mkv"},
+    ]
+    registry = BoxSetRegistry()
+    mapped = registry.map_tracks("Star Trek: Deep Space Nine", "DS9S4D1", season=4, disc_number=1, tracks=tracks)
+    assert mapped is not None
+    catalog_map = {m["track_id"]: m for m in mapped}
+    assert catalog_map["ds9_t01"]["canonical_episode"] == 1
+    assert "Way of the Warrior" in catalog_map["ds9_t01"]["canonical_title"]
+
+    assert detect_play_all_tracks(tracks, catalog_map, disc_type="DVD") == set()
+    # Even if AI triage mistakenly flags Track 0 as play_all or extra, filter rescues it
+    assert filter_protected_skip_indices({0}, tracks, catalog_map) == set()
+    assert filter_protected_skip_indices({0, 99}, tracks, catalog_map) == {99}
+
+
+def test_filter_protected_skip_indices_preserves_legit_skips_and_boxset_duration_cap():
+    tracks = [
+        {"id": "t01", "track_index": 0, "duration_seconds": 6500, "raw_filename": "A1_t00.mkv"},
+        {"id": "t02", "track_index": 1, "duration_seconds": 7364, "raw_filename": "B1_t01.mkv"},
+        {"id": "t03", "track_index": 2, "duration_seconds": 5500, "raw_filename": "C1_t02.mkv"},
+        {"id": "t04", "track_index": 3, "duration_seconds": 900, "raw_filename": "D1_t03.mkv"},
+    ]
+    catalog_map = {
+        "t01": {
+            "canonical_episode": 1,
+            "canonical_title": "Two-Hour Boxset Finale",
+            "reasoning": "Verified Box Set Profile: Example S01 Disc 01 Track 0",
+        },
+        "t02": {
+            "canonical_episode": None,
+            "canonical_title": "Play All Compilation",
+            "reasoning": "Marathon track",
+        },
+        "t03": {
+            "canonical_episode": 2,
+            "canonical_title": "Play All Compilation",
+            "reasoning": "Fallback match",
+        },
+        "t04": {
+            "canonical_episode": None,
+            "canonical_title": "Behind the Scenes",
+            "reasoning": "Extra",
+        },
+    }
+
+    assert is_protected_episode(tracks[0], catalog_map["t01"]) is True
+    assert is_protected_episode(tracks[1], catalog_map["t02"]) is False
+    assert is_protected_episode(tracks[2], catalog_map["t03"]) is False
+    assert filter_protected_skip_indices({0, 1, 2, 3}, tracks, catalog_map) == {1, 2, 3}
+
 
 
