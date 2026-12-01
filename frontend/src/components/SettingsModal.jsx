@@ -271,7 +271,7 @@ export default function SettingsModal({ isOpen, onClose, onSave, currentSettings
 
   return (
     <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-5">
-      <div className="bg-surface-900 border border-slate-800 rounded-2xl w-full max-w-4xl h-[90vh] max-h-[780px] flex flex-col shadow-2xl overflow-hidden animate-in fade-in zoom-in-95">
+      <div className="bg-surface-900 border border-slate-800 rounded-2xl w-full max-w-5xl h-[92vh] max-h-[880px] flex flex-col shadow-2xl overflow-hidden animate-in fade-in zoom-in-95">
         {/* Modal Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 shrink-0 bg-surface-950/40">
           <div className="flex items-center space-x-3 text-white font-bold min-w-0">
