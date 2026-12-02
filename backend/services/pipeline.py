@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import json
 import logging
 import os
 import re
@@ -11,7 +12,7 @@ from typing import Any, Callable, Optional
 
 from backend.api.schemas import DriveInfo, TrackResponse
 from backend.core.drive_manager import DriveState
-from backend.core.ripper import PartialExtractionError
+from backend.core.ripper import MAKEMKV_META_FILENAME, PartialExtractionError
 from backend.core.tasks import spawn
 from backend.intelligence.play_all_detector import detect_play_all_tracks, filter_protected_skip_indices
 
@@ -933,6 +934,106 @@ def cleanup_track_staging_files(
                 _safe_unlink(match)
 
 
+async def _resolve_movie_duplicate_tracks(
+    api: Any,
+    job_id: str,
+    disc_label: str,
+    triage_plan: Any,
+    track_durations: list[dict],
+    raw_path_by_idx: dict[int, Path],
+    gemini_matcher: Any,
+    gemini_ready: bool,
+) -> tuple[set[int], dict[int, str]]:
+    """Resolves ambiguous localized movie clusters via title-card vision or deterministic priority."""
+    from backend.intelligence.disc_triage import pick_deterministic_movie_winner
+
+    dup_indices: set[int] = set(triage_plan.duplicate_movie_indices)
+    dup_reasons: dict[int, str] = dict(triage_plan.duplicate_movie_reasons)
+
+    if not triage_plan.is_movie_disc or not triage_plan.ambiguous_movie_clusters:
+        return dup_indices, dup_reasons
+
+    thumbs_dir = api.settings.staging_dir / "thumbnails"
+    media_analyzer = getattr(api, "media_analyzer", None)
+    can_visual = bool(
+        gemini_ready
+        and gemini_matcher is not None
+        and hasattr(gemini_matcher, "select_english_feature_track")
+        and media_analyzer is not None
+        and hasattr(media_analyzer, "extract_frame_at")
+    )
+
+    for cluster_indices in triage_plan.ambiguous_movie_clusters:
+        cluster_tracks = [t for t in track_durations if t["track_index"] in cluster_indices]
+        if len(cluster_tracks) < 2:
+            continue
+
+        winner: Optional[dict] = None
+        reason = ""
+        if can_visual:
+            temp_imgs: list[Path] = []
+            try:
+                candidates: list[dict] = []
+                for ct in cluster_tracks:
+                    tidx = ct["track_index"]
+                    ct_path = raw_path_by_idx.get(tidx)
+                    img_list: list[Path] = []
+                    if ct_path and ct_path.exists():
+                        first_ch_end = ct.get("first_chapter_end_sec")
+                        dur = int(ct.get("duration_seconds") or 0)
+                        ts = (
+                            max(5, int(first_ch_end) - 3)
+                            if isinstance(first_ch_end, int) and 15 <= first_ch_end <= 900
+                            else max(15, int(dur * 0.045))
+                        )
+                        branch_img = thumbs_dir / f"{job_id}_branch_t{tidx}.jpg"
+                        temp_imgs.append(branch_img)
+                        extracted = await media_analyzer.extract_frame_at(ct_path, branch_img, ts)
+                        if extracted and extracted.exists():
+                            img_list.append(extracted)
+                    candidates.append({
+                        "track_index": tidx,
+                        "raw_filename": ct.get("raw_filename"),
+                        "duration_seconds": ct.get("duration_seconds"),
+                        "source_file": ct.get("source_file"),
+                        "image_paths": img_list,
+                    })
+                vis_res = await gemini_matcher.select_english_feature_track(
+                    triage_plan.title_override or disc_label,
+                    candidates,
+                )
+                if vis_res is not None:
+                    winner_idx, _vconf, vreason = vis_res
+                    winner = next((ct for ct in cluster_tracks if ct["track_index"] == winner_idx), None)
+                    if winner is not None:
+                        reason = vreason or "Visual English title-card match"
+            except Exception as vis_err:
+                logger.debug("Visual movie branch selection skipped: %s", vis_err)
+            finally:
+                for p in temp_imgs:
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        if winner is None:
+            winner, reason = pick_deterministic_movie_winner(cluster_tracks)
+
+        w_idx = winner["track_index"]
+        w_name = winner.get("raw_filename") or f"track #{w_idx + 1}"
+        for other in cluster_tracks:
+            ot_idx = other["track_index"]
+            if ot_idx != w_idx:
+                dup_indices.add(ot_idx)
+                dup_reasons[ot_idx] = f"Localized alternate playlist of main feature ({w_name}; {reason})"
+
+    if len(dup_indices | set(triage_plan.skipped_extra_indices)) >= len(track_durations):
+        dup_indices.clear()
+        dup_reasons.clear()
+
+    return dup_indices, dup_reasons
+
+
 async def process_ripped_tracks(
     job_id: str,
     disc_label: str,
@@ -976,7 +1077,17 @@ async def process_ripped_tracks(
 
         await api.job_store.update_job(job_id, status="transcoding", progress=0.0)
 
-        # 1. Probe ripped tracks up front (durations, resolutions, raw sizes)
+        # 1. Probe ripped tracks up front (durations, resolutions, chapters, raw sizes, MakeMKV metadata)
+        makemkv_meta_by_file: dict[str, dict] = {}
+        mkv_meta_path = raw_output_dir / MAKEMKV_META_FILENAME
+        if mkv_meta_path.exists():
+            try:
+                loaded_meta = json.loads(mkv_meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_meta, dict):
+                    makemkv_meta_by_file = loaded_meta
+            except Exception as meta_read_err:
+                logger.debug("Could not read MakeMKV metadata sidecar %s: %s", mkv_meta_path, meta_read_err)
+
         track_durations = []
         raw_path_by_idx: dict[int, Path] = {}
         for idx, raw_file in enumerate(ripped_files):
@@ -988,7 +1099,10 @@ async def process_ripped_tracks(
             v_frames = 0
             v_width = 0
             v_height = 0
+            chapter_count: Optional[int] = None
+            first_chapter_end_sec: Optional[int] = None
             raw_size_bytes = 0
+            mkv_meta = makemkv_meta_by_file.get(raw_file.name) or {}
             try:
                 raw_size_bytes = int(raw_file.stat().st_size)
             except Exception:
@@ -1009,8 +1123,20 @@ async def process_ripped_tracks(
                                 v_bytes = int(tv or 0)
                             elif tk.startswith("NUMBER_OF_FRAMES"):
                                 v_frames = int(tv or 0)
+                    chapters_list = probe_info.get("chapters")
+                    if isinstance(chapters_list, list):
+                        chapter_count = len(chapters_list)
+                        if chapters_list and isinstance(chapters_list[0], dict):
+                            try:
+                                end_val = float(chapters_list[0].get("end_time") or 0)
+                                if end_val > 0:
+                                    first_chapter_end_sec = int(round(end_val))
+                            except (TypeError, ValueError):
+                                pass
             except Exception:
                 pass
+            if chapter_count is None and isinstance(mkv_meta.get("chapters"), int):
+                chapter_count = mkv_meta["chapters"]
             res_str = f"{v_width}x{v_height}" if (v_width > 0 and v_height > 0) else None
             track_durations.append({
                 "id": f"{job_id}_t{actual_track_idx+1:02d}",
@@ -1023,6 +1149,10 @@ async def process_ripped_tracks(
                 "video_height": v_height,
                 "resolution": res_str,
                 "raw_size_bytes": raw_size_bytes,
+                "chapter_count": chapter_count,
+                "first_chapter_end_sec": first_chapter_end_sec,
+                "source_file": mkv_meta.get("source_file"),
+                "segment_map": mkv_meta.get("segment_map"),
             })
 
         # Determine disc resolution tier across all probed tracks (fallback to _probe_video_size)
@@ -1139,6 +1269,27 @@ async def process_ripped_tracks(
                     f"{dev_tag}Pre-transcode AI disc triage skipped due to error ({triage_err}); using deterministic catalog matching.",
                     "warning",
                 )
+
+        movie_duplicate_indices, movie_duplicate_reasons = await _resolve_movie_duplicate_tracks(
+            api=api,
+            job_id=job_id,
+            disc_label=disc_label,
+            triage_plan=triage_plan,
+            track_durations=track_durations,
+            raw_path_by_idx=raw_path_by_idx,
+            gemini_matcher=gemini_matcher,
+            gemini_ready=gemini_ready,
+        )
+        if movie_duplicate_indices:
+            dup_names = ", ".join(
+                f"{t['raw_filename']} (#{t['track_index'] + 1})"
+                for t in track_durations
+                if t["track_index"] in movie_duplicate_indices
+            )
+            await api.emit_log(
+                f"{dev_tag}Auto-skipping {len(movie_duplicate_indices)} duplicate/partial movie track(s): {dup_names}.",
+                "ai",
+            )
 
         # 3. Disc Metadata Lookup & Quality Profile Resolution
         show_hint, season_hint, disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
@@ -1370,10 +1521,13 @@ async def process_ripped_tracks(
                 catalog_map,
             )
             - play_all_indices
+            - movie_duplicate_indices
         )
 
         def _is_skipped_entry(td: dict) -> bool:
             if td["track_index"] in play_all_indices:
+                return True
+            if td["track_index"] in movie_duplicate_indices:
                 return True
             if td["track_index"] in ai_skipped_extra_indices:
                 return True
@@ -1677,6 +1831,43 @@ async def process_ripped_tracks(
                     raw_file.unlink(missing_ok=True)
                 except Exception as unlink_err:
                     logger.warning("Could not unlink duplicate title cut %s: %s", raw_file, unlink_err)
+                return
+
+            # Auto-skip duplicate localized movie playlists & unchaptered partial feature segments
+            if actual_track_idx in movie_duplicate_indices:
+                dup_reason = movie_duplicate_reasons.get(
+                    actual_track_idx,
+                    "Duplicate/partial feature segment excluded in favor of English main feature",
+                )
+                dup_title = (
+                    "Partial Feature Segment (Skipped)"
+                    if "segment" in dup_reason.lower()
+                    else "Duplicate Feature Playlist (Skipped)"
+                )
+                await api.emit_log(
+                    f"{dev_tag}⏩ Track {actual_track_idx+1}/{total_tracks} ('{raw_file.name}', {dur//60}m): "
+                    f"{dup_reason}. Skipping transcode.",
+                    "ai",
+                )
+                await api.job_store.add_track(track_id, job_id, actual_track_idx, dur, raw_file.name, str(raw_file))
+                await api.job_store.update_track(
+                    track_id,
+                    status="ignored",
+                    media_type="movie",
+                    canonical_show=show_hint,
+                    canonical_season=None,
+                    canonical_episode=None,
+                    canonical_title=dup_title,
+                    year=show_year,
+                    confidence=max(triage_plan.confidence, 0.95),
+                    reasoning=dup_reason,
+                )
+                async with progress_lock:
+                    track_progresses[idx] = 100.0
+                try:
+                    raw_file.unlink(missing_ok=True)
+                except Exception as unlink_err:
+                    logger.warning("Could not unlink duplicate/partial movie track %s: %s", raw_file, unlink_err)
                 return
 
             # Auto-skip high-confidence bonus extras identified by pre-transcode AI disc triage

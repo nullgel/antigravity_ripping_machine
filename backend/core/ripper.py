@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import re
@@ -9,6 +10,8 @@ from pathlib import Path
 from typing import AsyncGenerator, Callable, Optional
 
 logger = logging.getLogger("agrm.ripper")
+
+MAKEMKV_META_FILENAME = ".agrm_makemkv_meta.json"
 
 
 class PartialExtractionError(RuntimeError):
@@ -123,6 +126,10 @@ class MakeMKVRipper:
                         titles[t_idx]["size"] = val
                     elif code == 8:  # Chapter count
                         titles[t_idx]["chapters"] = val
+                    elif code == 16:  # Source playlist / stream (e.g. 00800.mpls)
+                        titles[t_idx]["source_file"] = val
+                    elif code == 26:  # Segment map (e.g. 1,2,5)
+                        titles[t_idx]["segment_map"] = [s.strip() for s in val.split(",") if s.strip()]
                     elif code == 27:  # Output filename
                         titles[t_idx]["filename"] = val
 
@@ -186,6 +193,7 @@ class MakeMKVRipper:
         failed_title_count = 0
         total_qualifying_titles = 0
         makemkv_titles: dict[int, int] = {}
+        makemkv_title_meta: dict[int, dict] = {}
         rip_start_time: Optional[float] = None
         samples: list[tuple[float, float]] = []
         last_eta: Optional[int] = None
@@ -317,15 +325,36 @@ class MakeMKVRipper:
                             failed_title_count = max(failed_title_count, int(m_fail.group(1)))
 
                 if line.startswith("TINFO:"):
-                    m_dur = re.match(r'^TINFO:(\d+),9,0,"(\d+):(\d+)(?::(\d+))?"', line)
-                    if m_dur:
+                    parts = line[6:].split(",", 3)
+                    if len(parts) >= 4:
                         try:
-                            t_idx = int(m_dur.group(1))
-                            if m_dur.group(4) is not None:
-                                dur_s = int(m_dur.group(2)) * 3600 + int(m_dur.group(3)) * 60 + int(m_dur.group(4))
-                            else:
-                                dur_s = int(m_dur.group(2)) * 60 + int(m_dur.group(3))
-                            makemkv_titles[t_idx] = dur_s
+                            t_idx = int(parts[0])
+                            code = int(parts[1])
+                            val = parts[3].strip().strip('"')
+                            meta = makemkv_title_meta.setdefault(t_idx, {})
+                            if code == 8:
+                                if val.isdigit():
+                                    meta["chapters"] = int(val)
+                            elif code == 9:
+                                m_dur = re.match(r'^(\d+):(\d+)(?::(\d+))?$', val)
+                                if m_dur:
+                                    if m_dur.group(3) is not None:
+                                        dur_s = int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + int(m_dur.group(3))
+                                    else:
+                                        dur_s = int(m_dur.group(1)) * 60 + int(m_dur.group(2))
+                                    makemkv_titles[t_idx] = dur_s
+                                    meta["duration_seconds"] = dur_s
+                            elif code == 16 and val:
+                                meta["source_file"] = val
+                            elif code == 25:
+                                if val.isdigit():
+                                    meta["segment_count"] = int(val)
+                            elif code == 26 and val:
+                                segs = [s.strip() for s in val.split(",") if s.strip()]
+                                if segs:
+                                    meta["segment_map"] = segs
+                            elif code == 27 and val:
+                                meta["filename"] = Path(val).name
                         except Exception:
                             pass
 
@@ -524,6 +553,22 @@ class MakeMKVRipper:
         actual_files = sorted([f for f in output_dir.glob("*.mkv") if not f.name.startswith(".")], key=track_sort_key)
         logger.info("MakeMKV completed on %s (returncode=%d). Found %d files in %s",
                     device, rc, len(actual_files), output_dir)
+
+        if makemkv_title_meta:
+            try:
+                file_by_idx = {track_sort_key(f): f.name for f in actual_files}
+                meta_by_filename: dict[str, dict] = {}
+                for t_idx, meta in makemkv_title_meta.items():
+                    fname = meta.get("filename") or file_by_idx.get(t_idx)
+                    if fname:
+                        meta_by_filename[fname] = {"title_idx": t_idx, **meta}
+                if meta_by_filename:
+                    (output_dir / MAKEMKV_META_FILENAME).write_text(
+                        json.dumps(meta_by_filename, indent=2),
+                        encoding="utf-8",
+                    )
+            except Exception as meta_err:
+                logger.debug("Could not write MakeMKV metadata sidecar in %s: %s", output_dir, meta_err)
         # Check for failures or incomplete extractions
         has_missing = (total_qualifying_titles > 0 and len(actual_files) < total_qualifying_titles)
         has_failures = (failed_title_count > 0)

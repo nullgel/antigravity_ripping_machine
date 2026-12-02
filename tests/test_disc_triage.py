@@ -786,3 +786,251 @@ def test_parse_bluray_meta_xml():
     assert DriveManager._parse_bluray_meta_xml(placeholder_xml) is None
     assert DriveManager._parse_bluray_meta_xml("<broken") is None
 
+
+def test_movie_multi_angle_deduplication_brave_with_makemkv_meta():
+    track_durations = [
+        {"track_index": 2, "raw_filename": "Brave_t02.mkv", "duration_seconds": 411, "video_width": 1920, "video_height": 1080, "raw_size_bytes": 400_000_000},
+        {"track_index": 12, "raw_filename": "Brave_t12.mkv", "duration_seconds": 5617, "video_width": 1920, "video_height": 1080, "raw_size_bytes": 24_000_000_000, "chapter_count": 37, "source_file": "00800.mpls", "segment_map": ["101", "105", "109"]},
+        {"track_index": 14, "raw_filename": "Brave_t14.mkv", "duration_seconds": 5652, "video_width": 1920, "video_height": 1080, "raw_size_bytes": 24_100_000_000, "chapter_count": 37, "source_file": "00801.mpls", "segment_map": ["102", "105", "110"]},
+        {"track_index": 15, "raw_filename": "Brave_t15.mkv", "duration_seconds": 5652, "video_width": 1920, "video_height": 1080, "raw_size_bytes": 24_100_000_000, "chapter_count": 37, "source_file": "00802.mpls", "segment_map": ["103", "105", "111"]},
+        {"track_index": 19, "raw_filename": "Brave_t19.mkv", "duration_seconds": 4765, "video_width": 1920, "video_height": 1080, "raw_size_bytes": 19_000_000_000, "chapter_count": 0, "source_file": "00105.m2ts", "segment_map": ["105"]},
+    ]
+    triage = DiscTriageResult(
+        media_type="movie",
+        canonical_title="Brave",
+        year=2012,
+        is_animated=True,
+        animation_style="3d_cgi",
+        confidence=0.98,
+        tracks=[
+            TrackTriageDecision(track_index=2, role="extra", title="Bonus", confidence=0.95),
+            TrackTriageDecision(track_index=12, role="main_feature", title="Brave", confidence=0.99),
+            TrackTriageDecision(track_index=14, role="main_feature", title="Brave", confidence=0.99),
+            TrackTriageDecision(track_index=15, role="main_feature", title="Brave", confidence=0.99),
+            TrackTriageDecision(track_index=19, role="main_feature", title="Brave", confidence=0.95),
+        ],
+    )
+    plan = build_triage_plan(triage, track_durations, exclude_extras=True)
+    assert plan.skipped_extra_indices == {2}
+    assert plan.duplicate_movie_indices == {14, 15, 19}
+    assert 12 not in plan.duplicate_movie_indices
+    assert plan.ambiguous_movie_clusters == []
+
+
+def test_movie_multi_angle_deduplication_without_sidecar_and_extended_cut_guardrail():
+    from backend.intelligence.disc_triage import detect_movie_duplicate_tracks, pick_deterministic_movie_winner
+
+    # 1. No MakeMKV sidecar: chapter counts 37/37/37/0 and durations 5617/5652/5652/4765
+    no_sidecar_tracks = [
+        {"track_index": 12, "raw_filename": "Brave_t12.mkv", "duration_seconds": 5617, "video_width": 1920, "video_height": 1080, "chapter_count": 37},
+        {"track_index": 14, "raw_filename": "Brave_t14.mkv", "duration_seconds": 5652, "video_width": 1920, "video_height": 1080, "chapter_count": 37},
+        {"track_index": 15, "raw_filename": "Brave_t15.mkv", "duration_seconds": 5652, "video_width": 1920, "video_height": 1080, "chapter_count": 37},
+        {"track_index": 19, "raw_filename": "Brave_t19.mkv", "duration_seconds": 4765, "video_width": 1920, "video_height": 1080, "chapter_count": 0},
+    ]
+    dup, _reasons, amb = detect_movie_duplicate_tracks(no_sidecar_tracks, set())
+    assert dup == {19}
+    assert amb == [[12, 14, 15]]
+    winner, _ = pick_deterministic_movie_winner([t for t in no_sidecar_tracks if t["track_index"] in amb[0]])
+    assert winner["track_index"] == 12
+
+    # 2. Genuine Theatrical + Extended Cut (>15m / 4 chapters apart) are BOTH kept
+    theatrical_ext = [
+        {"track_index": 0, "raw_filename": "LOTR_t00.mkv", "duration_seconds": 6961, "video_width": 1920, "video_height": 1080, "chapter_count": 20},
+        {"track_index": 1, "raw_filename": "LOTR_t01.mkv", "duration_seconds": 7920, "video_width": 1920, "video_height": 1080, "chapter_count": 24},
+    ]
+    dup_ext, _, amb_ext = detect_movie_duplicate_tracks(theatrical_ext, set())
+    assert dup_ext == set()
+    assert amb_ext == []
+
+    # 3. Screen Pass obfuscated disc (>6 identical playlists without 00800.mpls) is NOT touched
+    screen_pass = [
+        {"track_index": i, "raw_filename": f"Lionsgate_t{i:02d}.mkv", "duration_seconds": 6120 + (i % 3), "video_width": 1920, "video_height": 1080, "chapter_count": 16}
+        for i in range(12)
+    ]
+    dup_sp, _, amb_sp = detect_movie_duplicate_tracks(screen_pass, set())
+    assert dup_sp == set()
+    assert amb_sp == []
+
+
+@pytest.mark.asyncio
+async def test_pipeline_movie_disc_skips_localized_duplicates_and_uses_visual_selector(tmp_path: Path):
+    from backend.core.ripper import MAKEMKV_META_FILENAME
+
+    store = JobStore(tmp_path / "movie_dedup.db")
+    await store.init_db()
+
+    # Part A: With MakeMKV sidecar (00800/00801/00802.mpls + 00105.m2ts) -> only t12 transcoded
+    job_a = "job_brave_meta"
+    staging_a = tmp_path / "staging_a"
+    raw_a = _make_raw_disc(
+        staging_a,
+        job_a,
+        "BRAVE",
+        [(12, 5617, 2400), (14, 5652, 2400), (15, 5652, 2400), (19, 4765, 2000)],
+    )
+    (raw_a / MAKEMKV_META_FILENAME).write_text(
+        json.dumps({
+            "BRAVE_t12.mkv": {"source_file": "00800.mpls", "chapters": 37, "segment_map": ["101", "105", "109"]},
+            "BRAVE_t14.mkv": {"source_file": "00801.mpls", "chapters": 37, "segment_map": ["102", "105", "110"]},
+            "BRAVE_t15.mkv": {"source_file": "00802.mpls", "chapters": 37, "segment_map": ["103", "105", "111"]},
+            "BRAVE_t19.mkv": {"source_file": "00105.m2ts", "chapters": 0, "segment_map": ["105"]},
+        }),
+        encoding="utf-8",
+    )
+    await store.create_job(job_a, "BRAVE", "BD", "/dev/sr6")
+
+    transcoded_a: list[str] = []
+
+    async def fake_transcode_a(input_file, output_file, preset="", progress_callback=None, on_start=None, **kwargs):
+        transcoded_a.append(Path(input_file).name)
+        if progress_callback:
+            progress_callback(100.0, 100.0, 0)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        output_file.write_bytes(b"encoded")
+        return output_file
+
+    fake_tx_a = MagicMock()
+    fake_tx_a.transcode_track = fake_transcode_a
+    fake_tx_a.cancel = AsyncMock()
+
+    dur_map_a = {"BRAVE_t12.mkv": 5617, "BRAVE_t14.mkv": 5652, "BRAVE_t15.mkv": 5652, "BRAVE_t19.mkv": 4765}
+    ch_map_a = {"BRAVE_t12.mkv": 37, "BRAVE_t14.mkv": 37, "BRAVE_t15.mkv": 37, "BRAVE_t19.mkv": 0}
+
+    fake_analyzer_a = MagicMock()
+    fake_analyzer_a.get_duration = AsyncMock(side_effect=lambda p: dur_map_a.get(Path(p).name, 5617))
+    fake_analyzer_a.probe = AsyncMock(
+        side_effect=lambda p: {
+            "streams": [{"codec_type": "video", "width": 1920, "height": 1080}],
+            "chapters": [{"end_time": "262.0"}] * ch_map_a[Path(p).name],
+        }
+    )
+    fake_analyzer_a.extract_triage_preview_frames = AsyncMock(return_value=[])
+    fake_analyzer_a.extract_subtitles_sample = AsyncMock(return_value="")
+    fake_analyzer_a.extract_thumbnail = AsyncMock(return_value=None)
+    fake_analyzer_a.extract_frame_at = AsyncMock(return_value=None)
+
+    fake_fetcher = MagicMock()
+    fake_fetcher.clean_disc_title.return_value = ("Brave", None, 1)
+    fake_fetcher.get_canonical_episodes = AsyncMock(return_value=[])
+    fake_fetcher.search_show = AsyncMock(return_value=None)
+    fake_fetcher.is_show_animated = AsyncMock(return_value=True)
+    fake_fetcher.map_disc_tracks_deterministically.return_value = []
+    fake_fetcher.boxset_registry = None
+
+    triage_a = DiscTriageResult(
+        media_type="movie",
+        canonical_title="Brave",
+        year=2012,
+        is_animated=True,
+        animation_style="3d_cgi",
+        confidence=0.98,
+        tracks=[
+            TrackTriageDecision(track_index=i, role="main_feature", title="Brave", confidence=0.99)
+            for i in (12, 14, 15, 19)
+        ],
+    )
+    fake_matcher_a = MagicMock()
+    fake_matcher_a.api_key = "test-key"
+    fake_matcher_a.client = MagicMock()
+    fake_matcher_a.triage_disc = AsyncMock(return_value=triage_a)
+    fake_matcher_a.select_english_feature_track = AsyncMock(return_value=None)
+
+    with (
+        patch.object(api_main, "job_store", store),
+        patch.object(api_main.settings, "staging_dir", staging_a),
+        patch.object(api_main.settings, "transcode_enabled", True),
+        patch.object(api_main.settings, "review_mode", True),
+        patch.object(api_main.settings, "quality_profile", "auto"),
+        patch.object(api_main.settings, "pre_transcode_ai_triage", True),
+        patch.object(api_main.settings, "gemini_api_key", "test-key"),
+        patch.object(api_main, "gemini_matcher", fake_matcher_a),
+        patch.object(api_main, "transcoder", fake_tx_a),
+        patch.object(api_main, "media_analyzer", fake_analyzer_a),
+        patch.object(api_main, "metadata_fetcher", fake_fetcher),
+        patch.object(api_main, "_probe_video_size", return_value=(1920, 1080)),
+        patch.object(api_main, "broadcast_ws", new=AsyncMock()),
+        patch.object(api_main, "emit_log", new=AsyncMock()),
+    ):
+        await process_ripped_tracks(job_a, "BRAVE", "BD", raw_a, "/dev/sr6")
+
+    assert transcoded_a == ["BRAVE_t12.mkv"]
+    tracks_a = {t["track_index"]: t for t in await store.get_tracks_for_job(job_a)}
+    assert tracks_a[12]["status"] == "staged"
+    assert all(tracks_a[i]["status"] == "ignored" for i in (14, 15, 19))
+
+    # Part B: Without MakeMKV sidecar -> visual selector chooses track 12 over localized clones 14/15
+    job_b = "job_brave_vis"
+    staging_b = tmp_path / "staging_b"
+    raw_b = _make_raw_disc(
+        staging_b,
+        job_b,
+        "BRAVE",
+        [(12, 5652, 2400), (14, 5652, 2400), (15, 5652, 2400)],
+    )
+    await store.create_job(job_b, "BRAVE", "BD", "/dev/sr6")
+
+    transcoded_b: list[str] = []
+
+    async def fake_transcode_b(input_file, output_file, preset="", progress_callback=None, on_start=None, **kwargs):
+        transcoded_b.append(Path(input_file).name)
+        if progress_callback:
+            progress_callback(100.0, 100.0, 0)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        output_file.write_bytes(b"encoded")
+        return output_file
+
+    fake_tx_b = MagicMock()
+    fake_tx_b.transcode_track = fake_transcode_b
+    fake_tx_b.cancel = AsyncMock()
+
+    async def fake_extract_frame_at(video_path: Path, output_path: Path, ts: int):
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"\xff\xd8\xff\xe0TITLE")
+        return output_path
+
+    fake_analyzer_b = MagicMock()
+    fake_analyzer_b.get_duration = AsyncMock(return_value=5652)
+    fake_analyzer_b.probe = AsyncMock(
+        return_value={
+            "streams": [{"codec_type": "video", "width": 1920, "height": 1080}],
+            "chapters": [{"end_time": "262.0"}] * 37,
+        }
+    )
+    fake_analyzer_b.extract_triage_preview_frames = AsyncMock(return_value=[])
+    fake_analyzer_b.extract_subtitles_sample = AsyncMock(return_value="")
+    fake_analyzer_b.extract_thumbnail = AsyncMock(return_value=None)
+    fake_analyzer_b.extract_frame_at = AsyncMock(side_effect=fake_extract_frame_at)
+
+    fake_matcher_b = MagicMock()
+    fake_matcher_b.api_key = "test-key"
+    fake_matcher_b.client = MagicMock()
+    fake_matcher_b.triage_disc = AsyncMock(return_value=triage_a)
+    fake_matcher_b.select_english_feature_track = AsyncMock(
+        return_value=(14, 0.97, "English title card 'BRAVE' visible on track 14")
+    )
+
+    with (
+        patch.object(api_main, "job_store", store),
+        patch.object(api_main.settings, "staging_dir", staging_b),
+        patch.object(api_main.settings, "transcode_enabled", True),
+        patch.object(api_main.settings, "review_mode", True),
+        patch.object(api_main.settings, "quality_profile", "auto"),
+        patch.object(api_main.settings, "pre_transcode_ai_triage", True),
+        patch.object(api_main.settings, "gemini_api_key", "test-key"),
+        patch.object(api_main, "gemini_matcher", fake_matcher_b),
+        patch.object(api_main, "transcoder", fake_tx_b),
+        patch.object(api_main, "media_analyzer", fake_analyzer_b),
+        patch.object(api_main, "metadata_fetcher", fake_fetcher),
+        patch.object(api_main, "_probe_video_size", return_value=(1920, 1080)),
+        patch.object(api_main, "broadcast_ws", new=AsyncMock()),
+        patch.object(api_main, "emit_log", new=AsyncMock()),
+    ):
+        await process_ripped_tracks(job_b, "BRAVE", "BD", raw_b, "/dev/sr6")
+
+    fake_matcher_b.select_english_feature_track.assert_awaited_once()
+    assert transcoded_b == ["BRAVE_t14.mkv"]
+    tracks_b = {t["track_index"]: t for t in await store.get_tracks_for_job(job_b)}
+    assert tracks_b[14]["status"] == "staged"
+    assert tracks_b[12]["status"] == "ignored"
+    assert tracks_b[15]["status"] == "ignored"
+

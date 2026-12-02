@@ -22,12 +22,13 @@ class MediaAnalyzer:
         return name
 
     async def probe(self, video_path: Path) -> dict:
-        """Runs ffprobe to inspect streams and format."""
+        """Runs ffprobe to inspect streams, format, and chapters."""
         cmd = [
             self.ffprobe_bin,
             "-v", "error",
             "-show_streams",
             "-show_format",
+            "-show_chapters",
             "-of", "json",
             str(video_path)
         ]
@@ -395,5 +396,37 @@ class MediaAnalyzer:
                 return "\n".join(dialogue_lines)
         except Exception as e:
             logger.debug("Bitmap subtitle OCR fallback failed or timed out: %s", e)
+
+    async def extract_frame_at(self, video_path: Path, output_path: Path, timestamp_sec: int) -> Optional[Path]:
+        """Extracts a single JPEG preview frame at timestamp_sec for visual title-card comparison."""
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        ts = max(0, int(timestamp_sec))
+        cmd = [
+            self.ffmpeg_bin,
+            "-y",
+            "-ss", str(ts),
+            "-i", str(video_path),
+            "-frames:v", "1",
+            "-vf", "scale=640:-1",
+            "-q:v", "4",
+            str(output_path),
+        ]
+        proc: Optional[asyncio.subprocess.Process] = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            await asyncio.wait_for(proc.communicate(), timeout=15.0)
+            if output_path.exists() and output_path.stat().st_size > 1000:
+                return output_path
+        except Exception as err:
+            logger.debug("Single-frame extraction failed at %ds for %s: %s", ts, video_path, err)
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+        return None
 
         return ""

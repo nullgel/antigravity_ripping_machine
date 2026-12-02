@@ -360,5 +360,67 @@ async def test_ripper_partial_extraction_error_preserves_saved_and_durations(tmp
     assert err.makemkv_titles == {0: 1350, 1: 1365, 2: 1340, 3: 5400}
 
 
+@pytest.mark.asyncio
+async def test_ripper_captures_makemkv_playlist_and_segment_sidecar(tmp_path):
+    import json
+    from backend.core.ripper import MAKEMKV_META_FILENAME
+
+    ripper = MakeMKVRipper()
+    lines = [
+        b'TCOUNT:4\n',
+        b'TINFO:12,8,0,"37"\n',
+        b'TINFO:12,9,0,"1:33:37"\n',
+        b'TINFO:12,16,0,"00800.mpls"\n',
+        b'TINFO:12,25,0,"11"\n',
+        b'TINFO:12,26,0,"101,105,109"\n',
+        b'TINFO:12,27,0,"Brave_t12.mkv"\n',
+        b'TINFO:14,8,0,"37"\n',
+        b'TINFO:14,9,0,"1:34:12"\n',
+        b'TINFO:14,16,0,"00801.mpls"\n',
+        b'TINFO:14,25,0,"11"\n',
+        b'TINFO:14,26,0,"102,105,110"\n',
+        b'TINFO:14,27,0,"Brave_t14.mkv"\n',
+        b'TINFO:15,8,0,"37"\n',
+        b'TINFO:15,9,0,"1:34:12"\n',
+        b'TINFO:15,16,0,"00802.mpls"\n',
+        b'TINFO:15,25,0,"11"\n',
+        b'TINFO:15,26,0,"103,105,111"\n',
+        b'TINFO:15,27,0,"Brave_t15.mkv"\n',
+        b'TINFO:19,8,0,"0"\n',
+        b'TINFO:19,9,0,"1:19:25"\n',
+        b'TINFO:19,16,0,"00105.m2ts"\n',
+        b'TINFO:19,25,0,"1"\n',
+        b'TINFO:19,26,0,"105"\n',
+        b'TINFO:19,27,0,"Brave_t19.mkv"\n',
+        b'PRGC:5028,0,"Saving to MKV file"\n',
+        b''
+    ]
+
+    mock_proc = AsyncMock()
+    mock_proc.stdout.readline.side_effect = lines
+    mock_proc.wait = AsyncMock(return_value=0)
+    mock_proc.returncode = 0
+
+    for fname in ("Brave_t12.mkv", "Brave_t14.mkv", "Brave_t15.mkv", "Brave_t19.mkv"):
+        (tmp_path / fname).write_bytes(b"mkv")
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_proc), \
+         patch("asyncio.sleep", AsyncMock()), \
+         patch("backend.core.ripper.MakeMKVRipper._resolve_binary", return_value="makemkvcon"):
+        saved = await ripper.rip_disc("/dev/sr6", tmp_path)
+
+    assert len(saved) == 4
+    sidecar_path = tmp_path / MAKEMKV_META_FILENAME
+    assert sidecar_path.exists()
+    meta = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    assert meta["Brave_t12.mkv"]["source_file"] == "00800.mpls"
+    assert meta["Brave_t12.mkv"]["chapters"] == 37
+    assert meta["Brave_t12.mkv"]["segment_map"] == ["101", "105", "109"]
+    assert meta["Brave_t14.mkv"]["source_file"] == "00801.mpls"
+    assert meta["Brave_t19.mkv"]["source_file"] == "00105.m2ts"
+    assert meta["Brave_t19.mkv"]["chapters"] == 0
+    assert meta["Brave_t19.mkv"]["segment_map"] == ["105"]
+
+
 
 

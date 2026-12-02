@@ -263,15 +263,19 @@ INSTRUCTIONS:
             raise
 
     @staticmethod
-    def _parse_disc_triage_result(response_text: str) -> DiscTriageResult:
-        """Strips optional markdown fences and defensively normalizes DiscTriageResult JSON."""
+    def _strip_markdown_json_fences(response_text: str) -> str:
+        """Strips optional outer markdown code fences from a JSON model response."""
         cleaned_json = response_text.strip()
         if cleaned_json.startswith("```"):
             cleaned_json = cleaned_json.split("\n", 1)[1]
             if cleaned_json.endswith("```"):
                 cleaned_json = cleaned_json.rsplit("```", 1)[0]
+        return cleaned_json.strip()
 
-        data = json.loads(cleaned_json)
+    @staticmethod
+    def _parse_disc_triage_result(response_text: str) -> DiscTriageResult:
+        """Strips optional markdown fences and defensively normalizes DiscTriageResult JSON."""
+        data = json.loads(GeminiMatcher._strip_markdown_json_fences(response_text))
         if isinstance(data, list):
             if not data:
                 raise ValueError("Empty list returned from Gemini")
@@ -396,8 +400,13 @@ INSTRUCTIONS:
             res_str = t.get("resolution") or "unknown"
             raw_bytes = int(t.get("raw_size_bytes") or 0)
             size_str = f"{raw_bytes / (1024 * 1024):.1f} MB" if raw_bytes > 0 else "unknown"
+            extra_meta = ""
+            if t.get("chapter_count") is not None:
+                extra_meta += f" | chapters={t.get('chapter_count')}"
+            if t.get("source_file"):
+                extra_meta += f" | source={t.get('source_file')}"
             track_lines.append(
-                f"- track_index={tidx} | file='{raw_fn}' | duration={mins}m {secs}s ({dur}s) | resolution={res_str} | size={size_str}"
+                f"- track_index={tidx} | file='{raw_fn}' | duration={mins}m {secs}s ({dur}s) | resolution={res_str} | size={size_str}{extra_meta}"
             )
         tracks_block = "\n".join(track_lines) if track_lines else "- (no tracks)"
 
@@ -539,16 +548,118 @@ INSTRUCTIONS:
             logger.error("Gemini disc triage failed: %s", str(e) or type(e).__name__)
             raise
 
+    async def select_english_feature_track(
+        self,
+        movie_title: str,
+        candidates: list[dict],
+    ) -> Optional[tuple[int, float, str]]:
+        """
+        Compares sample title-card / opening-credit frames from localized seamless-branching
+        movie playlists and returns (track_index, confidence, reasoning) for the English release.
+        """
+        if not self.api_key or (not self.client and not hasattr(self, "legacy_model")):
+            return None
+
+        valid_candidates = [c for c in candidates[:6] if isinstance(c, dict) and "track_index" in c]
+        if len(valid_candidates) < 2:
+            return None
+
+        candidate_media: list[tuple[dict, dict]] = []
+        valid_indices: set[int] = set()
+        for cand in valid_candidates:
+            tidx = int(cand["track_index"])
+            valid_indices.add(tidx)
+            img_paths = [Path(p) for p in (cand.get("image_paths") or []) if p]
+            parts = self._load_image_parts(img_paths, max_images=1)
+            if parts:
+                candidate_media.append((cand, parts[0]))
+
+        if not candidate_media:
+            return None
+
+        cand_lines = []
+        for idx, (cand, _) in enumerate(candidate_media, start=1):
+            tidx = int(cand["track_index"])
+            dur = int(cand.get("duration_seconds") or 0)
+            src = cand.get("source_file") or "unknown"
+            cand_lines.append(
+                f"- Image {idx}: track_index={tidx} | file='{cand.get('raw_filename') or tidx}' | "
+                f"duration={dur // 60}m {dur % 60}s ({dur}s) | source={src}"
+            )
+
+        prompt = f"""
+You are selecting the English theatrical main-feature track on a multi-angle Blu-ray disc for '{movie_title}'.
+Studios (especially Disney/Pixar) place parallel playlists on the same disc with localized title cards or credits (e.g., English "BRAVE" vs French "REBELLE" vs Spanish "VALIENTE").
+
+CANDIDATE TRACKS (each followed in order by its sample frame):
+{chr(10).join(cand_lines)}
+
+INSTRUCTIONS:
+1. Inspect the visible title text or on-screen text in each labeled frame image.
+2. Select the single `track_index` corresponding to the **English** theatrical version.
+3. If the text is unreadable or identical across all frames, set `"selected_track_index": null` and `confidence < 0.75`.
+4. Output ONLY valid JSON:
+{{
+  "selected_track_index": <int or null>,
+  "confidence": <float 0.0 to 1.0>,
+  "reasoning": "<brief explanation referencing the text observed in the winning frame>"
+}}
+"""
+        try:
+            if self.client:
+                from google.genai import types
+                contents: list[Any] = [prompt]
+                for cand, img in candidate_media:
+                    contents.append(f"Frame for track_index={int(cand['track_index'])} ({cand.get('raw_filename') or ''}):")
+                    contents.append(types.Part.from_bytes(data=img["data"], mime_type=img["mime_type"]))
+
+                res = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self.client.models.generate_content,
+                        model=self.model_name,
+                        contents=contents,
+                        config={
+                            "response_mime_type": "application/json",
+                            "thinking_config": {"thinking_budget": 1024},
+                        },
+                    ),
+                    timeout=25.0,
+                )
+            elif hasattr(self, "legacy_model"):
+                legacy_contents: list[Any] = [prompt]
+                for cand, img in candidate_media:
+                    legacy_contents.append(f"Frame for track_index={int(cand['track_index'])} ({cand.get('raw_filename') or ''}):")
+                    legacy_contents.append({"mime_type": img["mime_type"], "data": img["data"]})
+                res = await asyncio.wait_for(
+                    asyncio.to_thread(self.legacy_model.generate_content, legacy_contents),
+                    timeout=25.0,
+                )
+            else:
+                return None
+
+            response_text = (getattr(res, "text", None) or "").strip()
+            if not response_text:
+                return None
+            data = json.loads(self._strip_markdown_json_fences(response_text))
+            if isinstance(data, list):
+                data = data[0] if data else {}
+            sel_raw = data.get("selected_track_index")
+            if sel_raw is None:
+                return None
+            sel_idx = int(sel_raw)
+            conf = max(0.0, min(1.0, float(data.get("confidence", 0.0) or 0.0)))
+            reason = str(data.get("reasoning") or "Visual title-card inspection").strip()
+            if sel_idx not in valid_indices or conf < 0.75:
+                return None
+            return sel_idx, conf, reason
+        except Exception as err:
+            logger.debug("Visual English-feature selection skipped for '%s': %s", movie_title, err)
+            return None
+
     @staticmethod
     def _parse_identification_result(response_text: str) -> IdentificationResult:
         """Strips optional markdown code fences and parses Gemini JSON into IdentificationResult."""
-        cleaned_json = response_text.strip()
-        if cleaned_json.startswith("```"):
-            cleaned_json = cleaned_json.split("\n", 1)[1]
-            if cleaned_json.endswith("```"):
-                cleaned_json = cleaned_json.rsplit("```", 1)[0]
-
-        data = json.loads(cleaned_json)
+        data = json.loads(GeminiMatcher._strip_markdown_json_fences(response_text))
         if isinstance(data, list):
             if not data:
                 raise ValueError("Empty list returned from Gemini")

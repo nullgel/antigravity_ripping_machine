@@ -107,10 +107,6 @@ export default function StagingTrackCard({
           <div className="flex-1 min-w-0">
             <div className="flex items-center justify-between mb-1 gap-2">
               <div className="flex items-center space-x-2 flex-wrap gap-y-1">
-                <span className="text-[11px] font-mono text-slate-400 uppercase shrink-0">
-                  Track #{track.track_index + 1}
-                </span>
-
                 <div className="inline-flex items-center -space-x-px rounded-full shadow-sm shrink-0">
                   {isMovieTrack ? (
                     <span className={`inline-flex items-center space-x-1.5 px-2.5 py-0.5 text-[11px] font-mono font-semibold bg-slate-800/90 text-slate-300 border border-slate-700/80 shrink-0 ${(fileSizeBytes || !isTrackExporting) ? 'rounded-l-full' : 'rounded-full'}`}>
@@ -137,6 +133,13 @@ export default function StagingTrackCard({
                     </span>
                   ) : null}
                 </div>
+
+                <span
+                  className="text-[11px] font-mono text-slate-400 uppercase shrink-0 cursor-help border-b border-dotted border-slate-600/70 hover:text-slate-200 transition-colors"
+                  title={track.raw_filename ? `Source file: ${track.raw_filename}` : `Track #${track.track_index + 1}`}
+                >
+                  Track #{track.track_index + 1}
+                </span>
               </div>
               {getConfidenceBadge(track.confidence, isMulti)}
             </div>

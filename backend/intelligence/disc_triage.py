@@ -1,10 +1,15 @@
 """Deterministic safety guardrails around Pre-Transcode AI Disc Triage."""
 
 from dataclasses import dataclass, field
+import re
 import statistics
 from typing import Optional
 
 from backend.intelligence.gemini_matcher import DiscTriageResult, TrackTriageDecision
+
+_ENGLISH_MASTER_MPLS_RE = re.compile(r"^0*800\.mpls$", re.IGNORECASE)
+_MPLS_NUMBER_RE = re.compile(r"^0*(\d+)\.mpls$", re.IGNORECASE)
+_DISNEY_BRANCH_MPLS_RE = re.compile(r"^0*80\d\.mpls$", re.IGNORECASE)
 
 
 @dataclass
@@ -21,6 +26,226 @@ class TriagePlan:
     skipped_extra_indices: set[int] = field(default_factory=set)
     ai_play_all_indices: set[int] = field(default_factory=set)
     track_decisions: dict[int, TrackTriageDecision] = field(default_factory=dict)
+    duplicate_movie_indices: set[int] = field(default_factory=set)
+    duplicate_movie_reasons: dict[int, str] = field(default_factory=dict)
+    ambiguous_movie_clusters: list[list[int]] = field(default_factory=list)
+
+
+def _is_english_master_mpls(source_file: Optional[str]) -> bool:
+    return bool(source_file and _ENGLISH_MASTER_MPLS_RE.match(source_file.strip()))
+
+
+def _mpls_number(source_file: Optional[str]) -> Optional[int]:
+    if not source_file:
+        return None
+    m = _MPLS_NUMBER_RE.match(source_file.strip())
+    return int(m.group(1)) if m else None
+
+
+def _is_disney_branch_mpls(source_file: Optional[str]) -> bool:
+    return bool(source_file and _DISNEY_BRANCH_MPLS_RE.match(source_file.strip()))
+
+
+def _resolution_tier(track: dict) -> Optional[str]:
+    h = int(track.get("video_height") or 0)
+    w = int(track.get("video_width") or 0)
+    if h >= 720 or w >= 1280:
+        return "hd"
+    if h > 0 or w > 0:
+        return "sd"
+    return None
+
+
+def _tiers_compatible(tier_a: Optional[str], tier_b: Optional[str]) -> bool:
+    return tier_a is None or tier_b is None or tier_a == tier_b
+
+
+def pick_deterministic_movie_winner(cluster_tracks: list[dict]) -> tuple[dict, str]:
+    """Selects the most likely English theatrical main-feature track from a duplicate movie cluster."""
+    masters = [t for t in cluster_tracks if _is_english_master_mpls(t.get("source_file"))]
+    if masters:
+        winner = min(masters, key=lambda t: int(t.get("track_index") or 0))
+        return winner, f"English master playlist {winner.get('source_file')}"
+
+    durs = [int(t.get("duration_seconds") or 0) for t in cluster_tracks]
+    max_dur = max(durs, default=0)
+    longer_count = sum(1 for d in durs if abs(d - max_dur) <= 3)
+
+    def _is_unique_shorter_credits(t: dict) -> bool:
+        dur = int(t.get("duration_seconds") or 0)
+        return longer_count >= 2 and 5 <= (max_dur - dur) <= 120
+
+    def _sort_key(t: dict) -> tuple:
+        src = str(t.get("source_file") or "")
+        is_not_mpls = 0 if src.lower().endswith(".mpls") else 1
+        ch = t.get("chapter_count")
+        un_chaptered = 0 if (isinstance(ch, int) and not isinstance(ch, bool) and ch >= 5) else 1
+        mpls_num = _mpls_number(src)
+        mpls_rank = mpls_num if mpls_num is not None else 999999
+        shorter_rank = 0 if _is_unique_shorter_credits(t) else 1
+        return (is_not_mpls, un_chaptered, mpls_rank, shorter_rank, int(t.get("track_index") or 0))
+
+    winner = min(cluster_tracks, key=_sort_key)
+    src = str(winner.get("source_file") or "")
+    if _mpls_number(src) is not None:
+        return winner, f"Playlist order priority ({src})"
+    if _is_unique_shorter_credits(winner):
+        return winner, "Shortest theatrical-credit cut among localized duplicates"
+    return winner, "Lowest track index fallback"
+
+
+def detect_movie_duplicate_tracks(
+    track_durations: list[dict],
+    skipped_extra_indices: set[int],
+) -> tuple[set[int], dict[int, str], list[list[int]]]:
+    """
+    Detects redundant seamless-branching localized playlists and unchaptered partial segments on movie discs.
+    Returns (duplicate_indices, duplicate_reasons, ambiguous_clusters).
+    """
+    candidates = [t for t in track_durations if t["track_index"] not in skipped_extra_indices]
+    if len(candidates) < 2:
+        return set(), {}, []
+
+    def _ch_int(t: dict) -> Optional[int]:
+        ch = t.get("chapter_count")
+        if isinstance(ch, int) and not isinstance(ch, bool):
+            return ch
+        return None
+
+    chaptered_features = [
+        t for t in candidates
+        if (int(t.get("duration_seconds") or 0) >= 3600) and (_ch_int(t) is not None and _ch_int(t) >= 5)
+    ]
+
+    dup_indices: set[int] = set()
+    dup_reasons: dict[int, str] = {}
+
+    # Pass 1: Unchaptered / partial feature segments (e.g. shared .m2ts middle segment alongside full .mpls feature)
+    if chaptered_features:
+        chaptered_set = {t["track_index"] for t in chaptered_features}
+        for t in candidates:
+            tidx = t["track_index"]
+            if tidx in chaptered_set:
+                continue
+            dur = int(t.get("duration_seconds") or 0)
+            if dur < 1800:
+                continue
+            t_segs = {str(s) for s in (t.get("segment_map") or []) if s}
+            t_src = str(t.get("source_file") or "")
+            t_tier = _resolution_tier(t)
+            t_ch = _ch_int(t)
+
+            seg_match = False
+            if t_segs:
+                for m in chaptered_features:
+                    m_segs = {str(s) for s in (m.get("segment_map") or []) if s}
+                    if m_segs and t_segs < m_segs:
+                        seg_match = True
+                        break
+            if seg_match:
+                dup_indices.add(tidx)
+                dup_reasons[tidx] = "Partial feature segment (MakeMKV segments subset of main feature)"
+                continue
+
+            if t_src.lower().endswith(".m2ts") and any(
+                str(m.get("source_file") or "").lower().endswith(".mpls")
+                and 0.50 * int(m.get("duration_seconds") or 0) <= dur <= int(m.get("duration_seconds") or 0)
+                for m in chaptered_features
+            ):
+                dup_indices.add(tidx)
+                dup_reasons[tidx] = "Raw .m2ts feature segment duplicated by full .mpls playlist"
+                continue
+
+            if t_ch == 0 and any(
+                _tiers_compatible(t_tier, _resolution_tier(m))
+                and 0.55 * int(m.get("duration_seconds") or 0) <= dur <= 0.98 * int(m.get("duration_seconds") or 0)
+                for m in chaptered_features
+            ):
+                dup_indices.add(tidx)
+                dup_reasons[tidx] = "Unchaptered partial feature segment (0 chapters vs chaptered main feature)"
+
+    # Pass 2: Localized seamless-branching movie clusters
+    remaining = [
+        t for t in candidates
+        if t["track_index"] not in dup_indices and int(t.get("duration_seconds") or 0) >= 3600
+    ]
+    ambiguous_clusters: list[list[int]] = []
+
+    if len(remaining) >= 2:
+        n = len(remaining)
+        adj: list[set[int]] = [set() for _ in range(n)]
+        for i in range(n):
+            a = remaining[i]
+            a_dur = int(a.get("duration_seconds") or 0)
+            a_tier = _resolution_tier(a)
+            a_segs = {str(s) for s in (a.get("segment_map") or []) if s}
+            a_src = a.get("source_file")
+            a_ch = _ch_int(a)
+            for j in range(i + 1, n):
+                b = remaining[j]
+                if not _tiers_compatible(a_tier, _resolution_tier(b)):
+                    continue
+                b_dur = int(b.get("duration_seconds") or 0)
+                b_segs = {str(s) for s in (b.get("segment_map") or []) if s}
+                b_src = b.get("source_file")
+                b_ch = _ch_int(b)
+
+                linked = False
+                if a_segs and b_segs:
+                    min_len = min(len(a_segs), len(b_segs))
+                    if min_len > 0 and (len(a_segs & b_segs) / min_len) >= 0.50 and abs(a_dur - b_dur) <= 180:
+                        linked = True
+                if not linked and _is_disney_branch_mpls(a_src) and _is_disney_branch_mpls(b_src) and abs(a_dur - b_dur) <= 180:
+                    linked = True
+                if (
+                    not linked
+                    and a_ch is not None
+                    and b_ch is not None
+                    and a_ch >= 5
+                    and b_ch >= 5
+                    and abs(a_ch - b_ch) <= 1
+                    and abs(a_dur - b_dur) <= 120
+                ):
+                    linked = True
+
+                if linked:
+                    adj[i].add(j)
+                    adj[j].add(i)
+
+        visited: set[int] = set()
+        for start in range(n):
+            if start in visited:
+                continue
+            stack = [start]
+            comp_idxs: list[int] = []
+            visited.add(start)
+            while stack:
+                cur = stack.pop()
+                comp_idxs.append(cur)
+                for nxt in adj[cur]:
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        stack.append(nxt)
+            if len(comp_idxs) < 2:
+                continue
+
+            cluster = [remaining[k] for k in comp_idxs]
+            if any(_is_english_master_mpls(t.get("source_file")) for t in cluster):
+                winner, _reason = pick_deterministic_movie_winner(cluster)
+                w_name = winner.get("raw_filename") or f"track #{winner['track_index'] + 1}"
+                w_src = winner.get("source_file") or "00800.mpls"
+                for t in cluster:
+                    if t["track_index"] != winner["track_index"]:
+                        dup_indices.add(t["track_index"])
+                        dup_reasons[t["track_index"]] = f"Localized alternate playlist of main feature ({w_name} / {w_src})"
+            elif 2 <= len(cluster) <= 6:
+                ambiguous_clusters.append(sorted(int(t["track_index"]) for t in cluster))
+
+    if len(dup_indices) >= len(candidates):
+        dup_indices.clear()
+        dup_reasons.clear()
+
+    return dup_indices, dup_reasons, ambiguous_clusters
 
 
 def build_triage_plan(
@@ -28,6 +253,7 @@ def build_triage_plan(
     track_durations: list[dict],
     exclude_extras: bool = True,
     skip_play_all_tracks: bool = True,
+    dedupe_movie_branches: bool = True,
 ) -> TriagePlan:
     """Builds a safe pre-transcode execution plan from AI disc triage output."""
     if triage is None or not track_durations or triage.confidence < 0.80:
@@ -87,6 +313,15 @@ def build_triage_plan(
 
             if len(plan.skipped_extra_indices) >= len(track_durations):
                 plan.skipped_extra_indices.clear()
+
+        if dedupe_movie_branches:
+            dup_indices, dup_reasons, ambiguous = detect_movie_duplicate_tracks(
+                track_durations,
+                plan.skipped_extra_indices,
+            )
+            plan.duplicate_movie_indices = dup_indices
+            plan.duplicate_movie_reasons = dup_reasons
+            plan.ambiguous_movie_clusters = ambiguous
 
         return plan
 
