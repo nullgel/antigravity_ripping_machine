@@ -1427,6 +1427,144 @@ async def test_pause_and_resume_controller_cpu_only_and_resume_all():
     mock_sync.assert_awaited_once_with([], ["192.0.2.20", "controller"])
 
 
+@pytest.mark.asyncio
+async def test_sync_thermal_pauses_retries_failed_resume():
+    worker = {"host": "192.0.2.20", "user": "worker", "name": "Worker 20", "slots": 1, "enabled": True}
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=1,
+            remote_nodes=[worker],
+            thermal_guard_enabled=True,
+            thermal_pause_c=85,
+            thermal_resume_c=75,
+        )
+
+    tx._thermal_paused_nodes.add("192.0.2.20")
+    paused1, resumed1 = tx.update_node_temperatures({"192.0.2.20": 70}, cores_by_node={"192.0.2.20": 8})
+    assert paused1 == []
+    assert resumed1 == ["192.0.2.20"]
+    assert "192.0.2.20" not in tx.get_thermal_paused_nodes()
+
+    with patch.object(tx, "resume_node_encodes", new=AsyncMock(return_value=(False, "Timed out resuming worker encode on 192.0.2.20"))):
+        await tx.sync_thermal_pauses(paused1, resumed1)
+    assert "192.0.2.20" in tx.get_thermal_paused_nodes()
+
+    paused2, resumed2 = tx.update_node_temperatures({"192.0.2.20": 70}, cores_by_node={"192.0.2.20": 8})
+    assert paused2 == []
+    assert resumed2 == ["192.0.2.20"]
+
+    with patch.object(tx, "resume_node_encodes", new=AsyncMock(return_value=(True, "Resumed"))):
+        await tx.sync_thermal_pauses(paused2, resumed2)
+    assert "192.0.2.20" not in tx.get_thermal_paused_nodes()
+
+
+@pytest.mark.asyncio
+async def test_sync_thermal_pauses_reverts_cpu_cap_on_docker_update_failure():
+    worker = {"host": "192.0.2.20", "user": "worker", "name": "Worker 20", "slots": 1, "enabled": True}
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=1,
+            remote_nodes=[worker],
+            thermal_guard_enabled=True,
+            thermal_pause_c=85,
+            thermal_resume_c=75,
+        )
+
+    # Failed step-down rolls back from 7.0 to uncapped so the next tick retries 7.0 rather than skipping to 6.0
+    tx.update_node_temperatures(
+        {"192.0.2.20": 86},
+        cores_by_node={"192.0.2.20": 8},
+        active_encodes_by_node={"192.0.2.20": 1},
+    )
+    assert tx.get_thermal_cpu_caps()["192.0.2.20"] == 7.0
+    with patch.object(tx, "apply_remote_cpu_limit", new=AsyncMock(return_value=(False, "Timed out docker update"))):
+        await tx.sync_thermal_pauses([], [])
+    assert "192.0.2.20" not in tx.get_thermal_cpu_caps()
+
+    tx.update_node_temperatures(
+        {"192.0.2.20": 86},
+        cores_by_node={"192.0.2.20": 8},
+        active_encodes_by_node={"192.0.2.20": 1},
+    )
+    assert tx.get_thermal_cpu_caps()["192.0.2.20"] == 7.0
+
+    # Failed baseline restore keeps previous cap (7.5) so the next cool idle tick retries restoring baseline
+    tx._pending_thermal_cpu_updates.clear()
+    tx._pending_thermal_cpu_prev.clear()
+    tx._thermal_cpu_caps["192.0.2.20"] = 7.5
+    tx.update_node_temperatures(
+        {"192.0.2.20": 70},
+        cores_by_node={"192.0.2.20": 8},
+        active_encodes_by_node={"192.0.2.20": 0},
+    )
+    assert "192.0.2.20" not in tx.get_thermal_cpu_caps()
+    with patch.object(tx, "apply_remote_cpu_limit", new=AsyncMock(return_value=(False, "Timed out docker update"))):
+        await tx.sync_thermal_pauses([], [])
+    assert tx.get_thermal_cpu_caps()["192.0.2.20"] == 7.5
+
+    tx.update_node_temperatures(
+        {"192.0.2.20": 70},
+        cores_by_node={"192.0.2.20": 8},
+        active_encodes_by_node={"192.0.2.20": 0},
+    )
+    with patch.object(tx, "apply_remote_cpu_limit", new=AsyncMock(return_value=(True, "Updated to 0"))) as mock_apply:
+        await tx.sync_thermal_pauses([], [])
+    assert "192.0.2.20" not in tx.get_thermal_cpu_caps()
+    mock_apply.assert_awaited_once()
+    assert mock_apply.await_args.args[0]["cpu_limit"] is None
+
+
+@pytest.mark.asyncio
+async def test_remote_docker_ssh_serialized_per_host_and_uses_15s_timeout():
+    import inspect
+
+    worker = {"host": "192.0.2.20", "user": "worker", "name": "Worker 20", "slots": 1, "enabled": True}
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=1,
+            remote_nodes=[worker],
+            thermal_guard_enabled=True,
+        )
+
+    assert inspect.signature(tx._run_remote_node_ssh).parameters["timeout_sec"].default == 15.0
+
+    in_flight = 0
+    max_in_flight = 0
+    observed_cmds: list[str] = []
+
+    async def fake_subproc(*args, **kwargs):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        cmd_str = " ".join(str(a) for a in args)
+        observed_cmds.append(cmd_str)
+        await asyncio.sleep(0.02)
+        in_flight -= 1
+        proc = AsyncMock()
+        proc.returncode = 0
+        proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_subproc):
+        await asyncio.gather(
+            tx.apply_remote_cpu_limit({"host": "192.0.2.20", "user": "worker", "cpu_limit": 4.0}),
+            tx.pause_node_encodes("192.0.2.20"),
+        )
+        assert max_in_flight == 1
+
+        observed_cmds.clear()
+        tx._queue_thermal_cpu_update("192.0.2.20", 6.0, 6.0)
+        tx._thermal_paused_nodes.add("192.0.2.20")
+        await tx.sync_thermal_pauses(["192.0.2.20"], [])
+
+    assert len(observed_cmds) == 2
+    assert "docker pause" in observed_cmds[0]
+    assert "docker update --cpus 6" in observed_cmds[1]
+
+
 
 
 
