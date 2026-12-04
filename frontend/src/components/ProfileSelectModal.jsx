@@ -26,7 +26,7 @@ const STATIC_PROFILES = [
     icon: 'sparkles',
     codec: 'CPU x265 (CRF 20)',
     size: '~400 MB/hr',
-    description: 'EEDI2 edge-directed decomb with permissive detection & animation tune. Eliminates combing jaggies, flat-cel mosquito noise, and outline ringing.'
+    description: 'BWDIF motion-adaptive deinterlacing with permissive comb detection & animation tune. Eliminates combing jaggies, flat-cel mosquito noise, and outline ringing at high CPU utilization.'
   },
   {
     id: 'dvd_live_action',

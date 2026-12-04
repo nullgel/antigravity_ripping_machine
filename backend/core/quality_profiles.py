@@ -197,6 +197,7 @@ class QualityProfile:
     detelecine: bool = True  # Inverse telecine filter
     comb_detect: Union[bool, str] = True  # Comb detection filter
     decomb: Union[bool, str] = True  # Decomb deinterlacer
+    bwdif: Union[bool, str] = False  # FFmpeg bwdif motion-adaptive deinterlacer
     audio_mode: str = "copy_primary"  # "copy_primary" (drops commentary), "copy_all", "ac3_640k"
     estimated_size_per_hour_mb: int = 500
     icon: str = "film"  # "film", "sparkles", "cpu", "zap"
@@ -226,7 +227,7 @@ PROFILES: Dict[str, QualityProfile] = {
     "dvd_animation": QualityProfile(
         id="dvd_animation",
         name="DVD: Animation (CPU x265)",
-        description="EEDI2 edge-directed decomb with permissive detection & animation tune. Eliminates combing jaggies, flat-cel mosquito noise, and outline ringing.",
+        description="BWDIF motion-adaptive deinterlacing with permissive comb detection & animation tune. Eliminates combing jaggies, flat-cel mosquito noise, and outline ringing at high CPU utilization.",
         media_type="DVD",
         content_type="animation",
         encoder_type="cpu",
@@ -237,7 +238,8 @@ PROFILES: Dict[str, QualityProfile] = {
         encoder_tune="animation",
         detelecine=False,  # TV animation has broken 3:2 pulldown cadences that cause combing when forced into IVTC
         comb_detect="permissive",  # Lower thresholds to catch thin cel outlines & pans
-        decomb="eedi2",  # Edge-Directed Interpolation for razor-sharp animation outlines
+        decomb=False,
+        bwdif=True,  # Motion-adaptive FFmpeg bwdif (selective via comb-detect; ~3-5x faster than eedi2)
         audio_mode="copy_primary",
         estimated_size_per_hour_mb=400,
         icon="sparkles",
@@ -423,7 +425,7 @@ def resolve_quality_profile(
             resolved_id = "bluray_live_action"
     else:
         # DVDs: 3D CGI films are clean 24p transfers with fine shading/fur -> dvd_live_action;
-        # 2D cel / anime / TV cartoons benefit from EEDI2 decomb + animation tune -> dvd_animation.
+        # 2D cel / anime / TV cartoons benefit from BWDIF deinterlacing + animation tune -> dvd_animation.
         if style == "3d_cgi":
             resolved_id = "dvd_live_action"
         elif style == "2d" or (style is None and is_anim):

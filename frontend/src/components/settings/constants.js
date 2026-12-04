@@ -24,7 +24,7 @@ export const DEFAULT_QUALITY_PROFILES = [
   {
     id: 'dvd_animation',
     name: 'DVD: Animation',
-    description: 'IVTC detelecine with animation psychovisual tune. Eradicates combing jaggies, flat-cel mosquito noise, and edge ringing.',
+    description: 'BWDIF motion-adaptive deinterlacing with permissive comb detection & animation tune. Eliminates combing jaggies, flat-cel mosquito noise, and outline ringing.',
     badge: 'CPU • Tune Animation',
     icon: 'sparkles',
     codec: 'CPU x265',

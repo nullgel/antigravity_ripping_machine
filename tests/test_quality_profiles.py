@@ -81,7 +81,8 @@ def test_resolve_quality_profile_auto():
     assert p_dvd_anim.encoder == "x265"
     assert p_dvd_anim.detelecine is False
     assert p_dvd_anim.comb_detect == "permissive"
-    assert p_dvd_anim.decomb == "eedi2"
+    assert p_dvd_anim.decomb is False
+    assert p_dvd_anim.bwdif is True
     assert p_dvd_anim.encoder_tune == "animation"
 
     # Blu-ray Live Action
@@ -212,7 +213,9 @@ def test_build_command_with_quality_profile(tmp_path: Path):
     cmd_dvd_anim = tx.build_command(in_file, out_file, profile=prof_dvd_anim, include_commentary=False)
     assert "--detelecine" not in cmd_dvd_anim
     assert "--comb-detect=permissive" in cmd_dvd_anim
-    assert "--decomb=eedi2" in cmd_dvd_anim
+    assert "--bwdif" in cmd_dvd_anim
+    assert "--decomb" not in cmd_dvd_anim
+    assert "--decomb=eedi2" not in cmd_dvd_anim
     assert "--encoder-tune" in cmd_dvd_anim
     idx_tune = cmd_dvd_anim.index("--encoder-tune")
     assert cmd_dvd_anim[idx_tune + 1] == "animation"

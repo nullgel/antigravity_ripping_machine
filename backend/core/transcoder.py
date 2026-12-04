@@ -864,6 +864,7 @@ class HandBrakeTranscoder:
             do_detelecine = effective_profile.detelecine
             do_comb_detect = effective_profile.comb_detect
             do_decomb = effective_profile.decomb
+            do_bwdif = effective_profile.bwdif
             audio_mode = effective_profile.audio_mode
             enc_preset = effective_profile.encoder_preset
             encoder_name = effective_profile.encoder
@@ -881,12 +882,14 @@ class HandBrakeTranscoder:
             do_detelecine = True
             do_comb_detect = True
             do_decomb = True
+            do_bwdif = False
             if series_hint and is_series_animated(series_hint):
                 if not tune:
                     tune = "animation"
                 do_detelecine = False
                 do_comb_detect = "permissive"
-                do_decomb = "eedi2"
+                do_decomb = False
+                do_bwdif = True
             audio_mode = "copy_primary" if not include_commentary else "copy_all"
             enc_preset = "medium" if enc == "cpu" else "slow"
             encoder_name = "x265" if enc == "cpu" else ("nvenc_h265" if enc == "nvenc" else "qsv_h265")
@@ -908,7 +911,12 @@ class HandBrakeTranscoder:
                 cmd.append(f"--comb-detect={do_comb_detect}")
             else:
                 cmd.append("--comb-detect")
-        if do_decomb:
+        if do_bwdif:
+            if isinstance(do_bwdif, str):
+                cmd.append(f"--bwdif={do_bwdif}")
+            else:
+                cmd.append("--bwdif")
+        elif do_decomb:
             if isinstance(do_decomb, str):
                 cmd.append(f"--decomb={do_decomb}")
             else:

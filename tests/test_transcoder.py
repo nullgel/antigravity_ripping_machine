@@ -154,7 +154,8 @@ def test_detelecine_and_encoder_tune(tmp_path):
     assert cmd_anim[tune_idx + 1] == "animation"
     assert "--detelecine" not in cmd_anim
     assert "--comb-detect=permissive" in cmd_anim
-    assert "--decomb=eedi2" in cmd_anim
+    assert "--bwdif" in cmd_anim
+    assert "--decomb" not in cmd_anim
 
     # CPU encoder with live-action series hint (Parks and Recreation)
     cmd_live = tx.build_command(tmp_path / "in.mkv", tmp_path / "out.mkv", series_hint="Parks and Recreation")
@@ -599,7 +600,8 @@ async def test_salvage_failed_dvd_titles_applies_quality_profile(tmp_path):
         assert "--encoder" in cmd and cmd[cmd.index("--encoder") + 1] == "x265"
         assert "--encoder-tune" in cmd and cmd[cmd.index("--encoder-tune") + 1] == "animation"
         assert "--comb-detect=permissive" in cmd
-        assert "--decomb=eedi2" in cmd
+        assert "--bwdif" in cmd
+        assert "--decomb" not in cmd
         assert "--quality" in cmd and cmd[cmd.index("--quality") + 1] == str(dvd_anim.quality)
 
 
