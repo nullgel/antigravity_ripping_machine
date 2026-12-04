@@ -684,6 +684,68 @@ def test_detect_drive_capabilities():
     assert DriveManager.detect_drive_capabilities("Optical Drive", disc_type="4K") == ["DVD", "BD", "4K"]
 
 
+def test_get_disc_fingerprint_uses_live_blkgetsize64_and_ignores_stale_sysfs():
+    import errno
+    import os
+    import struct
+    from backend.core.drive_manager import BLKGETSIZE64, CDROM_DRIVE_STATUS, CDS_DISC_OK, CDS_NO_DISC
+
+    dm = DriveManager(default_device="/dev/sr4")
+    dm._completed_disc_fingerprints["AB_D4:15107712"] = {
+        "job_id": "d93e52f0",
+        "disc_label": "AB_D4",
+        "fingerprint": "AB_D4:15107712",
+    }
+
+    # 1. Valid loaded disc returns exact BLKGETSIZE64 sector count
+    opened_flags: list[int] = []
+
+    def fake_open_ok(path, flags, *args):
+        opened_flags.append(flags)
+        return 10 if (flags & os.O_NONBLOCK) else 11
+
+    def fake_ioctl_ok(fd, request, arg):
+        if request == CDROM_DRIVE_STATUS:
+            return CDS_DISC_OK
+        if request == BLKGETSIZE64:
+            return struct.pack("Q", 15107712 * 512)
+        raise AssertionError(f"Unexpected ioctl {request}")
+
+    with patch("backend.core.drive_manager.os.open", side_effect=fake_open_ok), \
+         patch("backend.core.drive_manager.os.close"), \
+         patch("backend.core.drive_manager.fcntl.ioctl", side_effect=fake_ioctl_ok):
+        assert dm.get_disc_fingerprint("/dev/sr4", "AB_D4") == "AB_D4:15107712"
+        assert opened_flags == [os.O_RDONLY | os.O_NONBLOCK, os.O_RDONLY]
+
+    # 2. Stale sysfs with ENOMEDIUM on blocking open must return None and NOT match previous AB_D4 disc
+    def fake_open_nomedium(path, flags, *args):
+        if flags & os.O_NONBLOCK:
+            return 10
+        raise OSError(errno.ENOMEDIUM, "No medium found")
+
+    with patch("backend.core.drive_manager.os.open", side_effect=fake_open_nomedium), \
+         patch("backend.core.drive_manager.os.close"), \
+         patch("backend.core.drive_manager.fcntl.ioctl", return_value=CDS_DISC_OK), \
+         patch.object(dm, "_load_completed_fingerprints"):
+        assert dm.get_disc_fingerprint("/dev/sr4", "DISC") is None
+        assert dm.get_completed_disc_match("/dev/sr4", "DISC") is None
+
+    # 3. Empty/open tray returns None immediately without calling blocking os.open
+    open_calls: list[int] = []
+
+    def fake_open_empty(path, flags, *args):
+        open_calls.append(flags)
+        if not (flags & os.O_NONBLOCK):
+            raise AssertionError("Blocking open should not run when drive status is CDS_NO_DISC")
+        return 10
+
+    with patch("backend.core.drive_manager.os.open", side_effect=fake_open_empty), \
+         patch("backend.core.drive_manager.os.close"), \
+         patch("backend.core.drive_manager.fcntl.ioctl", return_value=CDS_NO_DISC):
+        assert dm.get_disc_fingerprint("/dev/sr4", "DISC") is None
+        assert open_calls == [os.O_RDONLY | os.O_NONBLOCK]
+
+
 
 
 

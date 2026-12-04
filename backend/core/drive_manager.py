@@ -1,5 +1,6 @@
 import asyncio
 import csv
+import errno
 import fcntl
 import glob
 import io
@@ -21,10 +22,11 @@ from backend.api.schemas import DriveInfo
 
 logger = logging.getLogger("agrm.drive_manager")
 
-# Linux CDROM ioctl constants
+# Linux CDROM & block ioctl constants
 CDROM_DRIVE_STATUS = 0x5326
 CDROM_DISC_STATUS = 0x5327
 CDROM_LOCKDOOR = 0x5329
+BLKGETSIZE64 = 0x80081272
 
 CDS_NO_INFO = 0
 CDS_NO_DISC = 1
@@ -599,18 +601,51 @@ class DriveManager:
             drive.already_ripped = already_ripped
             drive.already_ripped_info = info
 
+    def _read_live_disc_sectors(self, device_path: str) -> Optional[int]:
+        """Queries live optical disc capacity in 512-byte sectors via BLKGETSIZE64."""
+        nb_fd: Optional[int] = None
+        try:
+            nb_fd = os.open(device_path, os.O_RDONLY | os.O_NONBLOCK)
+            status = fcntl.ioctl(nb_fd, CDROM_DRIVE_STATUS, 0)
+            if status != CDS_DISC_OK:
+                return None
+        except OSError as err:
+            logger.debug("[%s] Live drive status check failed: %s", device_path, err)
+            return None
+        finally:
+            if nb_fd is not None:
+                try:
+                    os.close(nb_fd)
+                except OSError:
+                    pass
+
+        fd: Optional[int] = None
+        try:
+            # Blocking open forces sr_mod media-change revalidation & fresh READ CAPACITY
+            fd = os.open(device_path, os.O_RDONLY)
+            buf = fcntl.ioctl(fd, BLKGETSIZE64, struct.pack("Q", 0))
+            dev_bytes = struct.unpack("Q", buf)[0]
+            if dev_bytes <= 0:
+                return None
+            return dev_bytes // 512
+        except OSError as err:
+            logger.debug("[%s] Live BLKGETSIZE64 query failed: %s", device_path, err)
+            return None
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
     def get_disc_fingerprint(self, device_path: str, disc_label: Optional[str] = None) -> Optional[str]:
         """
         Builds a hardware-level fingerprint for the currently loaded optical media
-        using its volume label and exact kernel block sector count (/sys/class/block/srX/size).
+        using its volume label and live device block capacity (BLKGETSIZE64).
         """
         try:
-            devname = os.path.basename(device_path)
-            size_path = Path(f"/sys/class/block/{devname}/size")
-            if not size_path.exists():
-                return None
-            sectors = int(size_path.read_text().strip() or "0")
-            if sectors <= 0:
+            sectors = self._read_live_disc_sectors(device_path)
+            if not sectors or sectors <= 0:
                 return None
             lbl = (disc_label or self._drives.get(device_path, DriveInfo(device_path=device_path)).disc_label or "DISC").strip().upper()
             return f"{lbl}:{sectors}"
@@ -896,7 +931,7 @@ class DriveManager:
                     # - Or volume label explicitly indicates 4K / UHD
                     if disc_type in ("BD", "DVD") and is_bd_drive:
                         try:
-                            buf = fcntl.ioctl(fd, 0x80081272, struct.pack("Q", 0))
+                            buf = fcntl.ioctl(fd, BLKGETSIZE64, struct.pack("Q", 0))
                             dev_bytes = struct.unpack("Q", buf)[0]
                             if dev_bytes > 52 * 1024 * 1024 * 1024:
                                 disc_type = "4K"
