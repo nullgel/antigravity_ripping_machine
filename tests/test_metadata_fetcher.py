@@ -731,3 +731,52 @@ async def test_search_show_rejects_mismatched_singlesearch(monkeypatch, caplog):
     await fetcher.close()
 
 
+@pytest.mark.asyncio
+async def test_is_show_animated_emits_short_ai_logs_only_on_gemini_fallback(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    fetcher = MetadataFetcher()
+    monkeypatch.setattr(fetcher, "search_show", AsyncMock(return_value=None))
+
+    emitted: list[tuple[str, str]] = []
+
+    async def capture_log(text: str, level: str = "info"):
+        emitted.append((text, level))
+
+    fetcher.set_log_callback(capture_log)
+
+    fake_client = MagicMock()
+    fake_client.models.generate_content.side_effect = [
+        SimpleNamespace(text=json.dumps({"is_animated": True, "canonical_title": "Megas XLR"})),
+        SimpleNamespace(text=json.dumps({"is_animated": False, "canonical_title": "Fringe"})),
+    ]
+    fake_cfg = SimpleNamespace(gemini_api_key="test-key", gemini_model="gemini-3.8-flash")
+
+    try:
+        # Local catalog hit must NOT call Gemini or emit AI logs
+        assert await fetcher.is_show_animated("Futurama") is True
+        assert emitted == []
+
+        with patch("backend.config.load_settings", return_value=fake_cfg), \
+             patch("google.genai.Client", return_value=fake_client):
+            # 1. Gemini Animation result + cache check
+            assert await fetcher.is_show_animated("Megas") is True
+            assert len(emitted) == 2
+            assert emitted[0] == ("AI animation check (gemini-3.8-flash): querying 'Megas'...", "ai")
+            assert emitted[1] == ("AI animation result (gemini-3.8-flash): 'Megas' -> Animation ('Megas XLR')", "ai")
+
+            # Cached repeat must NOT re-emit Gemini logs
+            assert await fetcher.is_show_animated("Megas") is True
+            assert len(emitted) == 2
+
+            # 2. Gemini Live Action result
+            assert await fetcher.is_show_animated("Fringe Drama Test") is False
+            assert len(emitted) == 4
+            assert emitted[2] == ("AI animation check (gemini-3.8-flash): querying 'Fringe Drama Test'...", "ai")
+            assert emitted[3] == ("AI animation result (gemini-3.8-flash): 'Fringe Drama Test' -> Live Action", "ai")
+    finally:
+        await fetcher.close()
+
+

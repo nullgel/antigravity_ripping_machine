@@ -1,8 +1,9 @@
 import asyncio
 import difflib
+import inspect
 import logging
 import re
-from typing import Optional
+from typing import Any, Callable, Optional
 import httpx
 
 logger = logging.getLogger("agrm.metadata_fetcher")
@@ -17,12 +18,28 @@ class MetadataFetcher:
         self.tmdb_api_key = tmdb_api_key
         self.client = httpx.AsyncClient(timeout=15.0)
         self._cache: dict[str, dict] = {}
+        self._log_callback: Optional[Callable[[str, str], Any]] = None
         try:
             from backend.intelligence.boxset_registry import BoxSetRegistry
             self.boxset_registry = BoxSetRegistry()
         except Exception as e:
             logger.warning("Could not initialize BoxSetRegistry: %s", e)
             self.boxset_registry = None
+
+    def set_log_callback(self, callback: Optional[Callable[[str, str], Any]]) -> None:
+        """Sets an optional callback(text, level) for UI activity logging during AI lookups."""
+        self._log_callback = callback
+
+    async def _emit_log(self, text: str, level: str = "ai") -> None:
+        cb = getattr(self, "_log_callback", None)
+        if not cb:
+            return
+        try:
+            res = cb(text, level)
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            pass
 
     async def close(self):
         await self.client.aclose()
@@ -411,20 +428,34 @@ class MetadataFetcher:
                 model = getattr(cfg, "gemini_model", "gemini-3.8-flash") or "gemini-3.8-flash"
                 if "gemini-2.5" in model:
                     model = "gemini-3.8-flash"
-                resp = await asyncio.to_thread(
-                    client.models.generate_content,
-                    model=model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(response_mime_type="application/json")
-                )
+                await self._emit_log(f"AI animation check ({model}): querying '{show_name}'...", "ai")
+                try:
+                    resp = await asyncio.to_thread(
+                        client.models.generate_content,
+                        model=model,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(response_mime_type="application/json")
+                    )
+                except Exception as inner_ge:
+                    await self._emit_log(f"AI animation check failed ({model}) for '{show_name}': {inner_ge}", "warning")
+                    raise
                 if resp and resp.text:
                     import json
                     parsed = json.loads(resp.text)
                     is_anim = bool(parsed.get("is_animated"))
                     self._cache[cache_anim_key] = {"is_animated": is_anim}
+                    canon = parsed.get("canonical_title")
                     if is_anim:
-                        canon = parsed.get("canonical_title")
                         logger.info("Gemini identified '%s' as animated series ('%s')", show_name, canon or show_name)
+                        await self._emit_log(
+                            f"AI animation result ({model}): '{show_name}' -> Animation ('{canon or show_name}')",
+                            "ai",
+                        )
+                    else:
+                        await self._emit_log(
+                            f"AI animation result ({model}): '{show_name}' -> Live Action",
+                            "ai",
+                        )
                     return is_anim
         except Exception as ge:
             logger.debug("Gemini fallback animation check failed for '%s': %s", show_name, ge)

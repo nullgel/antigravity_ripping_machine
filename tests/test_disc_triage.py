@@ -1003,11 +1003,13 @@ async def test_pipeline_movie_disc_skips_localized_duplicates_and_uses_visual_se
 
     fake_matcher_b = MagicMock()
     fake_matcher_b.api_key = "test-key"
+    fake_matcher_b.model_name = "gemini-3.8-flash"
     fake_matcher_b.client = MagicMock()
     fake_matcher_b.triage_disc = AsyncMock(return_value=triage_a)
     fake_matcher_b.select_english_feature_track = AsyncMock(
         return_value=(14, 0.97, "English title card 'BRAVE' visible on track 14")
     )
+    emit_log_b = AsyncMock()
 
     with (
         patch.object(api_main, "job_store", store),
@@ -1023,7 +1025,7 @@ async def test_pipeline_movie_disc_skips_localized_duplicates_and_uses_visual_se
         patch.object(api_main, "metadata_fetcher", fake_fetcher),
         patch.object(api_main, "_probe_video_size", return_value=(1920, 1080)),
         patch.object(api_main, "broadcast_ws", new=AsyncMock()),
-        patch.object(api_main, "emit_log", new=AsyncMock()),
+        patch.object(api_main, "emit_log", new=emit_log_b),
     ):
         await process_ripped_tracks(job_b, "BRAVE", "BD", raw_b, "/dev/sr6")
 
@@ -1033,4 +1035,8 @@ async def test_pipeline_movie_disc_skips_localized_duplicates_and_uses_visual_se
     assert tracks_b[14]["status"] == "staged"
     assert tracks_b[12]["status"] == "ignored"
     assert tracks_b[15]["status"] == "ignored"
+    ai_logs_b = [(c.args[0], c.args[1]) for c in emit_log_b.await_args_list if len(c.args) >= 2]
+    assert any("AI disc triage (gemini-3.8-flash): analyzing 'BRAVE'" in msg and lvl == "ai" for msg, lvl in ai_logs_b)
+    assert any("AI branch check (gemini-3.8-flash): comparing 3 title-card frame(s)" in msg and lvl == "ai" for msg, lvl in ai_logs_b)
+    assert any("AI branch result: kept Track #15 ('BRAVE_t14.mkv', conf 97%)" in msg and lvl == "ai" for msg, lvl in ai_logs_b)
 

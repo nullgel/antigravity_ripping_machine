@@ -455,8 +455,6 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
         raw_output_dir = api.settings.staging_dir / "raw" / f"{job_id}_{disc_label}"
         raw_output_dir.mkdir(parents=True, exist_ok=True)
 
-        await api.emit_log(f"[{dev}] Starting MakeMKV extraction for '{disc_label}'...", "info")
-
         last_db_time = 0.0
         last_ws_time = 0.0
         rip_start_time = time.time()
@@ -630,7 +628,8 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
                     api.drive_manager.ensure_dvd_region(dev, 1)
 
                 try:
-                    await api.emit_log(f"[{dev}] Starting MakeMKV extraction for '{disc_label}'...", "info")
+                    if rip_attempt == 1:
+                        await api.emit_log(f"[{dev}] Starting MakeMKV extraction for '{disc_label}'...", "info")
                     ripped_files = await api.ripper.rip_disc(
                         device=dev,
                         output_dir=raw_output_dir,
@@ -943,6 +942,7 @@ async def _resolve_movie_duplicate_tracks(
     raw_path_by_idx: dict[int, Path],
     gemini_matcher: Any,
     gemini_ready: bool,
+    dev_tag: str = "",
 ) -> tuple[set[int], dict[int, str]]:
     """Resolves ambiguous localized movie clusters via title-card vision or deterministic priority."""
     from backend.intelligence.disc_triage import pick_deterministic_movie_winner
@@ -972,6 +972,8 @@ async def _resolve_movie_duplicate_tracks(
         reason = ""
         if can_visual:
             temp_imgs: list[Path] = []
+            movie_name = triage_plan.title_override or disc_label
+            model_name = getattr(gemini_matcher, "model_name", None) or getattr(api.settings, "gemini_model", "gemini")
             try:
                 candidates: list[dict] = []
                 for ct in cluster_tracks:
@@ -998,17 +1000,35 @@ async def _resolve_movie_duplicate_tracks(
                         "source_file": ct.get("source_file"),
                         "image_paths": img_list,
                     })
+                await api.emit_log(
+                    f"{dev_tag}AI branch check ({model_name}): comparing {len(candidates)} title-card frame(s) for '{movie_name}'...",
+                    "ai",
+                )
                 vis_res = await gemini_matcher.select_english_feature_track(
-                    triage_plan.title_override or disc_label,
+                    movie_name,
                     candidates,
                 )
                 if vis_res is not None:
-                    winner_idx, _vconf, vreason = vis_res
+                    winner_idx, vconf, vreason = vis_res
                     winner = next((ct for ct in cluster_tracks if ct["track_index"] == winner_idx), None)
                     if winner is not None:
                         reason = vreason or "Visual English title-card match"
+                        await api.emit_log(
+                            f"{dev_tag}AI branch result: kept Track #{winner['track_index'] + 1} "
+                            f"('{winner['raw_filename']}', conf {vconf * 100:.0f}%) — {reason}",
+                            "ai",
+                        )
+                if winner is None:
+                    await api.emit_log(
+                        f"{dev_tag}AI branch result: inconclusive for '{movie_name}'; using playlist priority.",
+                        "ai",
+                    )
             except Exception as vis_err:
                 logger.debug("Visual movie branch selection skipped: %s", vis_err)
+                await api.emit_log(
+                    f"{dev_tag}AI branch check failed for '{movie_name}': {vis_err}",
+                    "warning",
+                )
             finally:
                 for p in temp_imgs:
                     try:
@@ -1230,8 +1250,9 @@ async def process_ripped_tracks(
             and (getattr(gemini_matcher, "client", None) is not None or hasattr(gemini_matcher, "legacy_model"))
         )
         if gemini_ready:
+            triage_model = getattr(gemini_matcher, "model_name", None) or getattr(api.settings, "gemini_model", "gemini")
             await api.emit_log(
-                f"{dev_tag}Running pre-transcode AI disc triage for '{disc_label}' ({len(track_durations)} track(s), {len(triage_frames)} frame(s))...",
+                f"{dev_tag}AI disc triage ({triage_model}): analyzing '{disc_label}' ({len(track_durations)} track(s), {len(triage_frames)} frame(s))...",
                 "ai",
             )
             try:
@@ -1279,6 +1300,7 @@ async def process_ripped_tracks(
             raw_path_by_idx=raw_path_by_idx,
             gemini_matcher=gemini_matcher,
             gemini_ready=gemini_ready,
+            dev_tag=dev_tag,
         )
         if movie_duplicate_indices:
             dup_names = ", ".join(

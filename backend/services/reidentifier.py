@@ -589,6 +589,11 @@ async def reidentify_single_track(track_id: str, use_ai: bool = False) -> dict:
                     )
                     if sibling_show:
                         eff_show_hint = sibling_show
+                model_name = getattr(api.gemini_matcher, "model_name", None) or getattr(api.settings, "gemini_model", "gemini")
+                await api.emit_log(
+                    f"AI match ({model_name}): analyzing Track #{track['track_index']+1} ('{raw_fn}', {len(frames)} frame(s))...",
+                    "ai",
+                )
                 match = await api.gemini_matcher.match_track(
                     show_hint=eff_show_hint,
                     season_hint=season_hint,
@@ -815,6 +820,11 @@ async def reidentify_disc_tracks(disc_label: Optional[str] = None, job_id: Optio
                 )
                 if initial_claimed:
                     match_kwargs["initial_claimed_episodes"] = initial_claimed
+                model_name = getattr(api.gemini_matcher, "model_name", None) or getattr(api.settings, "gemini_model", "gemini")
+                await api.emit_log(
+                    f"AI batch match ({model_name}): analyzing {len(batch_inputs)} track(s) for '{disc_label}'...",
+                    "ai",
+                )
                 ai_results = await api.gemini_matcher.match_tracks_batch(**match_kwargs)
                 await _apply_validated_ai_results(
                     ai_eval_tracks,
@@ -1066,6 +1076,11 @@ async def reidentify_all_staged_tracks(use_ai: bool = False) -> dict:
                         )
                         if initial_claimed:
                             match_kwargs["initial_claimed_episodes"] = initial_claimed
+                        model_name = getattr(api.gemini_matcher, "model_name", None) or getattr(api.settings, "gemini_model", "gemini")
+                        await api.emit_log(
+                            f"AI batch match ({model_name}): analyzing {len(batch_inputs)} track(s) for '{disc_label}'...",
+                            "ai",
+                        )
                         ai_results = await api.gemini_matcher.match_tracks_batch(**match_kwargs)
                         await _apply_validated_ai_results(
                             ai_eval_tracks,

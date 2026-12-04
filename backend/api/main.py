@@ -319,6 +319,9 @@ async def emit_log(text: str, level: str = "info"):
     await broadcast_ws("system_log", entry)
 
 
+metadata_fetcher.set_log_callback(emit_log)
+
+
 active_pipeline_drives: set[str] = set()
 active_job_progress_cache: dict[str, dict] = {}
 active_transcode_controllers: dict[str, dict] = {}
