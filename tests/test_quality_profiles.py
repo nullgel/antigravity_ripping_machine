@@ -33,6 +33,37 @@ def test_is_series_animated():
     assert is_series_animated("Vol") is False
 
 
+def test_is_series_animated_rejects_short_and_partial_false_positives():
+    for non_match in (
+        "Ab",
+        "AB_D1",
+        "AB_S3_D2",
+        "ER",
+        "ER_S1_D1",
+        "LA",
+        "V",
+        "Gravity",
+        "Batman",
+        "The Mike Douglas Show",
+        "Critical Condition",
+        "Home",
+        "Space",
+    ):
+        assert is_series_animated(non_match) is False, f"Unexpected animation match for {non_match!r}"
+
+    for valid_match in (
+        "Angry Beavers",
+        "The Angry Beavers",
+        "RENSTIMPY_S1D1",
+        "DRKATZ_S1D1",
+        "Avatar Airbender",
+        "AVATAR_B1_V4",
+        "Zim Vol 02 Disc 03",
+        "Batman: The Animated Series",
+    ):
+        assert is_series_animated(valid_match) is True, f"Expected animation match for {valid_match!r}"
+
+
 def test_resolve_quality_profile_auto():
     # DVD Live action
     p_dvd_live = resolve_quality_profile("auto", disc_type="DVD", series_name="Parks and Recreation")

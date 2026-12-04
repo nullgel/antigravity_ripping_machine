@@ -345,11 +345,13 @@ def is_series_animated(series_name: Optional[str]) -> bool:
     if not series_name:
         return False
     norm = series_name.lower().strip()
-    norm_clean = re.sub(r'[^a-z0-9\s]', ' ', norm)
+    norm_clean = " ".join(re.sub(r"[^a-z0-9\s]", " ", norm).split())
+    if not norm_clean:
+        return False
     norm_words = set(norm_clean.split())
 
-    # Direct animated keywords in the title (e.g. "Animation", "Anime", "Cartoon")
-    if any(k in norm_clean.split() or k in norm for k in ("animation", "animated", "anime", "cartoon")):
+    # Direct animated keywords in the title as whole words (e.g. "Animation", "Anime", "Cartoon")
+    if norm_words & {"animation", "animated", "anime", "cartoon", "cartoons"}:
         return True
 
     stop_words = {"the", "and", "of", "a", "an", "in", "on", "at", "to", "for"}
@@ -357,18 +359,19 @@ def is_series_animated(series_name: Optional[str]) -> bool:
     norm_compact = "".join(w for w in norm_clean.split() if w not in stop_words)
 
     for anim in ANIMATED_SERIES:
-        anim_clean = re.sub(r'[^a-z0-9\s]', ' ', anim.lower())
-        # Substring match in either direction
-        if anim_clean in norm_clean or norm_clean in anim_clean:
+        anim_clean = " ".join(re.sub(r"[^a-z0-9\s]", " ", anim.lower()).split())
+        if norm_clean == anim_clean:
             return True
-        # Token set match (handles rearranged or partial words, e.g. "Avatar Airbender")
+        if re.search(rf"\b{re.escape(anim_clean)}\b", norm_clean):
+            return True
         anim_words = set(anim_clean.split())
         anim_sig = anim_words - stop_words
-        if anim_sig and norm_sig and (anim_sig.issubset(norm_sig) or norm_sig.issubset(anim_sig)):
+        if anim_sig and norm_sig and anim_sig.issubset(norm_sig):
             return True
-        # Compact stop-word-free match (handles fused labels like "Renstimpy" vs "ren and stimpy")
+        if anim_sig and len(norm_sig) >= 2 and norm_sig.issubset(anim_sig):
+            return True
         anim_compact = "".join(w for w in anim_clean.split() if w not in stop_words)
-        if len(anim_compact) >= 5 and len(norm_compact) >= 5 and (anim_compact in norm_compact or norm_compact in anim_compact):
+        if len(anim_sig) >= 2 and len(anim_compact) >= 6 and anim_compact in norm_compact:
             return True
 
     return False
