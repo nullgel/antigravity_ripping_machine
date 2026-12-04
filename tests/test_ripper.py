@@ -422,5 +422,103 @@ async def test_ripper_captures_makemkv_playlist_and_segment_sidecar(tmp_path):
     assert meta["Brave_t19.mkv"]["segment_map"] == ["105"]
 
 
+@pytest.mark.asyncio
+async def test_ripper_aborts_startup_spinlock_with_zero_read_bytes_and_allows_real_disc_reads(tmp_path):
+    import asyncio
+    import builtins
+    import io
+
+    ripper = MakeMKVRipper()
+    orig_exists = Path.exists
+    orig_open = builtins.open
+
+    def make_io_patches(pid_val: int, io_text: str):
+        target_io = f"/proc/{pid_val}/io"
+
+        def patched_exists(p):
+            if str(p) == target_io:
+                return True
+            return orig_exists(p)
+
+        def patched_open(file, *args, **kwargs):
+            if str(file) == target_io:
+                return io.StringIO(io_text)
+            return orig_open(file, *args, **kwargs)
+
+        return patched_exists, patched_open
+
+    # 1. Startup spin-lock (rchar ~6.7 MB from libraries, read_bytes == 0) aborts immediately
+    spin_dir = tmp_path / "spin"
+    spin_proc = AsyncMock()
+    spin_proc.pid = 99998
+    spin_proc.returncode = None
+
+    def _kill_spin():
+        spin_proc.returncode = -9
+
+    spin_proc.kill = MagicMock(side_effect=_kill_spin)
+    spin_proc.wait = AsyncMock(return_value=-9)
+    spin_proc.stdout.readline = AsyncMock(side_effect=asyncio.TimeoutError())
+
+    spin_ops: list[str] = []
+
+    def spin_cb(pct, op, eta, speed_mb=None, speed_mult=None):
+        spin_ops.append(op)
+
+    spin_exists, spin_open = make_io_patches(99998, "rchar: 6776742\nwchar: 980\nread_bytes: 0\n")
+    with patch("asyncio.create_subprocess_exec", return_value=spin_proc), \
+         patch("asyncio.sleep", AsyncMock()), \
+         patch("backend.core.ripper.MakeMKVRipper._resolve_binary", return_value="makemkvcon"), \
+         patch("backend.core.ripper.MakeMKVRipper.check_scrambled_errors", return_value=False), \
+         patch.object(Path, "exists", autospec=True, side_effect=spin_exists), \
+         patch("builtins.open", side_effect=spin_open):
+        with pytest.raises(RuntimeError, match="MakeMKV stalled"):
+            await ripper.rip_disc("/dev/sr5", spin_dir, progress_callback=spin_cb)
+
+    spin_proc.kill.assert_called_once()
+    assert not any("Scanning disc structure" in op for op in spin_ops)
+
+    # 2. Genuine disc scan (read_bytes grew > 1 MB) continues cleanly
+    scan_dir = tmp_path / "scan"
+    scan_dir.mkdir(parents=True, exist_ok=True)
+    (scan_dir / "title_00.mkv").write_bytes(b"ok")
+
+    scan_proc = AsyncMock()
+    scan_proc.pid = 99997
+    scan_proc.returncode = None
+    scan_proc.kill = MagicMock()
+
+    async def scan_wait():
+        scan_proc.returncode = 0
+        return 0
+
+    scan_proc.wait = scan_wait
+    scan_proc.stdout.readline = AsyncMock(
+        side_effect=[
+            asyncio.TimeoutError(),
+            b'PRGC:5028,0,"Saving to MKV file"\n',
+            b'Saving to title_00.mkv\n',
+            b'',
+        ]
+    )
+
+    scan_ops: list[str] = []
+
+    def scan_cb(pct, op, eta, speed_mb=None, speed_mult=None):
+        scan_ops.append(op)
+
+    scan_exists, scan_open = make_io_patches(99997, "rchar: 12600000\nwchar: 1024\nread_bytes: 12582912\n")
+    with patch("asyncio.create_subprocess_exec", return_value=scan_proc), \
+         patch("asyncio.sleep", AsyncMock()), \
+         patch("backend.core.ripper.MakeMKVRipper._resolve_binary", return_value="makemkvcon"), \
+         patch.object(Path, "exists", autospec=True, side_effect=scan_exists), \
+         patch("builtins.open", side_effect=scan_open):
+        saved = await ripper.rip_disc("/dev/sr2", scan_dir, progress_callback=scan_cb)
+
+    assert [p.name for p in saved] == ["title_00.mkv"]
+    scan_proc.kill.assert_not_called()
+    assert any("Scanning disc structure (12 MB read)" in op for op in scan_ops)
+
+
 
 

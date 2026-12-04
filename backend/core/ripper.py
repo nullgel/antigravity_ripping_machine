@@ -198,7 +198,7 @@ class MakeMKVRipper:
         samples: list[tuple[float, float]] = []
         last_eta: Optional[int] = None
         last_file_bytes = 0
-        last_rchar = 0
+        last_read_bytes = 0
         last_growth_time = time.monotonic()
         last_progress_tick = time.monotonic()
         title_discovered = False
@@ -238,7 +238,7 @@ class MakeMKVRipper:
         # Notify initial opening state so UI immediately reflects active work
         _notify_progress(0.0, "Opening disc & reading TOC...", None)
 
-        DISC_OPEN_TIMEOUT = 360.0  # Max seconds without output while opening disc / analyzing DVD VM
+        DISC_OPEN_TIMEOUT = 120.0  # Max seconds without output while opening disc / analyzing DVD VM
         ACTIVE_RIP_TIMEOUT = 360.0 # Max seconds without output while actively writing MKVs
 
         try:
@@ -253,23 +253,23 @@ class MakeMKVRipper:
                         curr_file_bytes = sum(f.stat().st_size for f in output_dir.glob("*.mkv") if f.is_file() and not f.name.startswith("."))
                         now_mono = time.monotonic()
 
-                        # Check if process is actively reading sectors from the optical drive
-                        curr_rchar = 0
+                        # Check actual block I/O read_bytes (not rchar, which counts startup binary/library reads)
+                        curr_read_bytes = 0
                         try:
                             io_path = Path(f"/proc/{proc.pid}/io")
                             if io_path.exists():
                                 with open(io_path) as io_f:
                                     for l in io_f:
-                                        if l.startswith("rchar:"):
-                                            curr_rchar = int(l.split()[1])
+                                        if l.startswith("read_bytes:"):
+                                            curr_read_bytes = int(l.split()[1])
                                             break
                         except Exception:
                             pass
 
-                        if curr_rchar > last_rchar:
-                            last_rchar = curr_rchar
+                        if curr_read_bytes >= last_read_bytes + (1024 * 1024):
+                            last_read_bytes = curr_read_bytes
                             last_growth_time = now_mono
-                            mb_read = curr_rchar // (1024 * 1024)
+                            mb_read = curr_read_bytes // (1024 * 1024)
                             logger.info("MakeMKV stdout quiet on %s but actively reading disc sectors (%d MB read). Continuing rip...",
                                         device, mb_read)
                             _notify_progress(0.0, f"Scanning disc structure ({mb_read} MB read)...", None)
@@ -280,8 +280,8 @@ class MakeMKVRipper:
                             logger.info("MakeMKV stdout quiet on %s but files actively growing (%d MB written). Continuing rip...",
                                         device, curr_file_bytes // (1024 * 1024))
                             continue
-                        elif (curr_file_bytes > 0 or curr_rchar > 0) and (now_mono - last_growth_time) < 180.0:
-                            # Files exist or sectors read recently
+                        elif (curr_file_bytes > 0 or last_read_bytes > 0) and (now_mono - last_growth_time) < 180.0:
+                            # Files exist or real disc sectors were read recently
                             continue
 
                         is_scrambled = has_scrambled_error or self.check_scrambled_errors(device, dmesg_baseline)
