@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Sparkles, Check, Edit2, HelpCircle, ListOrdered, Trash2, Clapperboard, Tv, Folder, Save, X, AlertTriangle
 } from 'lucide-react';
+import FilmCutIcon from '../icons/FilmCutIcon';
 import ThumbnailScrubber from '../ThumbnailScrubber';
 import { formatFileSize } from '../../utils/formatters';
 import { formatDestinationPreview } from '../../utils/stagingHelpers';
@@ -62,6 +63,7 @@ export default function StagingTrackCard({
   onTriggerReidentify,
   onDiscard,
   onRequestApprove,
+  onOpenSplitModal,
 }) {
   const isMovieTrack = (track.media_type || '').toLowerCase() === 'movie';
   const matchesTrackReidentify = Boolean(
@@ -438,6 +440,17 @@ export default function StagingTrackCard({
         </div>
 
         <div className="flex items-center space-x-2">
+          {onOpenSplitModal && !isEditing && (
+            <button
+              type="button"
+              disabled={!fileSizeBytes || isQueueBusy || isTrackExporting}
+              onClick={onOpenSplitModal}
+              className="p-1.5 text-slate-400 hover:text-cyan-400 rounded hover:bg-slate-800 transition disabled:opacity-40 disabled:cursor-not-allowed"
+              title={!fileSizeBytes ? "Source file is missing from staging disk" : "Split this track by chapter markers"}
+            >
+              <FilmCutIcon className="w-4 h-4" />
+            </button>
+          )}
           {!isEditing ? (
             <button
               disabled={isQueueBusy || isTrackExporting}

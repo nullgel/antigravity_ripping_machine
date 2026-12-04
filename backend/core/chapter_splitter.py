@@ -266,22 +266,41 @@ def generate_preliminary_splits(
     else:
         num_episodes = 1
 
-    # Distribute total_chapters evenly into num_episodes parts
+    # Distribute chapters into episode ranges. For half-hour (~10-30 min) 2-part blocks,
+    # pick the chapter boundary closest to the runtime midpoint so intro+Part1 and Part2+credits balance.
+    if num_episodes == 2 and 600.0 <= total_duration < 1800.0 and total_chapters >= 2:
+        midpoint = total_duration / 2.0
+        split_end_ch = min(
+            range(1, total_chapters),
+            key=lambda c: abs(chapters[c - 1]["end_seconds"] - midpoint),
+        )
+        chapter_ranges = [(1, split_end_ch), (split_end_ch + 1, total_chapters)]
+    else:
+        chapter_ranges = []
+        chunk_size = total_chapters // num_episodes
+        remainder = total_chapters % num_episodes
+        cur_start_idx = 1
+        for ep_idx in range(num_episodes):
+            extra = 1 if ep_idx < remainder else 0
+            seg_len = chunk_size + extra
+            cur_end_idx = min(total_chapters, cur_start_idx + seg_len - 1)
+            chapter_ranges.append((cur_start_idx, cur_end_idx))
+            cur_start_idx = cur_end_idx + 1
+
     preliminary = []
-    chunk_size = total_chapters // num_episodes
-    remainder = total_chapters % num_episodes
-
-    cur_start_idx = 1
-    for ep_idx in range(num_episodes):
-        extra = 1 if ep_idx < remainder else 0
-        seg_len = chunk_size + extra
-        cur_end_idx = min(total_chapters, cur_start_idx + seg_len - 1)
-
+    for ep_idx, (cur_start_idx, cur_end_idx) in enumerate(chapter_ranges):
         start_sec = chapters[cur_start_idx - 1]["start_seconds"]
         end_sec = chapters[cur_end_idx - 1]["end_seconds"]
         dur = round(end_sec - start_sec, 3)
-        ep_num = base_episode + ep_idx
-        ep_title = base_title if ep_idx == 0 else f"Episode {ep_num}"
+        if ep_idx == 0:
+            ep_num = base_episode
+            ep_title = base_title
+        elif num_episodes == 2 and ep_idx == 1:
+            ep_num = int(track.get("second_episode") or (base_episode + 1))
+            ep_title = track.get("second_title") or f"Episode {ep_num}"
+        else:
+            ep_num = base_episode + ep_idx
+            ep_title = f"Episode {ep_num}"
 
         preliminary.append({
             "start_chapter": cur_start_idx,
@@ -296,7 +315,6 @@ def generate_preliminary_splits(
             "second_episode": None,
             "second_title": None,
         })
-        cur_start_idx = cur_end_idx + 1
 
     return preliminary, False
 

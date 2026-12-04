@@ -588,3 +588,53 @@ async def test_execute_split_avoids_inplace_collision_and_strips_chapters(tmp_pa
     assert list(out_dir.glob("*.ffmeta")) == []
 
 
+def test_generate_preliminary_splits_two_part_cartoon_midpoint_and_second_episode():
+    raw_bounds = [
+        (0.0, 49.1),
+        (49.1, 711.1),
+        (711.1, 1371.8),
+        (1371.8, 1417.3),
+        (1417.3, 1418.3),
+    ]
+    chapters = [
+        {
+            "index": i,
+            "title": f"Chapter {i}",
+            "start_seconds": a,
+            "end_seconds": b,
+            "start_time": seconds_to_timestamp(a),
+            "end_time": seconds_to_timestamp(b),
+            "duration_seconds": round(b - a, 3),
+            "duration_display": format_duration_display(b - a),
+        }
+        for i, (a, b) in enumerate(raw_bounds, start=1)
+    ]
+    track = {
+        "id": "ab_t00",
+        "job_id": "9aac8332",
+        "disc_label": "AB_D1",
+        "canonical_show": "The Angry Beavers",
+        "canonical_season": 1,
+        "canonical_episode": 1,
+        "canonical_title": "Born to Be Beavers",
+        "second_episode": 2,
+        "second_title": "Up All Night",
+        "duration_seconds": 1418,
+    }
+
+    splits, is_boxset = generate_preliminary_splits(track=track, chapters=chapters)
+
+    assert is_boxset is False
+    assert len(splits) == 2
+    assert splits[0]["start_chapter"] == 1
+    assert splits[0]["end_chapter"] == 2
+    assert splits[0]["canonical_episode"] == 1
+    assert splits[0]["canonical_title"] == "Born to Be Beavers"
+
+    assert splits[1]["start_chapter"] == 3
+    assert splits[1]["end_chapter"] == 5
+    assert splits[1]["canonical_episode"] == 2
+    assert splits[1]["canonical_title"] == "Up All Night"
+
+
+

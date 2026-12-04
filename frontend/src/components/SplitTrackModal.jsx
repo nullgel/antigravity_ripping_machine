@@ -8,6 +8,11 @@ import FilmCutIcon from './icons/FilmCutIcon';
 
 export default function SplitTrackModal({ track: initialTrack, discTracks = [], onClose, onSplitSuccess }) {
   const [activeTrack, setActiveTrack] = useState(initialTrack);
+  useEffect(() => {
+    if (initialTrack) {
+      setActiveTrack(initialTrack);
+    }
+  }, [initialTrack?.id]);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
   const [trackMeta, setTrackMeta] = useState(null);

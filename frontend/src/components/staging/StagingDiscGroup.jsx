@@ -470,6 +470,7 @@ export default function StagingDiscGroup({
               onTriggerReidentify={onTriggerReidentify}
               onDiscard={onDiscard}
               onRequestApprove={onRequestApprove}
+              onOpenSplitModal={onOpenSplitModal ? () => onOpenSplitModal(track, discTracks) : undefined}
             />
           );
         })}
