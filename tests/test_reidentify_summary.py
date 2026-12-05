@@ -790,3 +790,186 @@ async def test_reidentify_all_ai_only_unmatched_vs_everything(tmp_path: Path):
             await db.commit()
 
 
+@pytest.mark.asyncio
+async def test_reidentify_prefers_existing_canonical_show_and_snaps_episode_numbers(tmp_path: Path):
+    from backend.services.reidentifier import reidentify_disc_tracks
+
+    await job_store.init_db()
+    job_id = "job_snap_ab_d1"
+    t1_id = "job_snap_ab_d1_t00"
+    t2_id = "job_snap_ab_d1_t01"
+    f1 = tmp_path / "t00.mkv"
+    f2 = tmp_path / "t01.mkv"
+    f1.write_text("v1")
+    f2.write_text("v2")
+
+    catalog = [
+        {"season": 1, "episode": 3, "title": "A Dam Too Far", "runtime": 12},
+        {"season": 3, "episode": 9, "title": "I Dare You", "runtime": 12},
+    ]
+
+    try:
+        await job_store.create_job(job_id, "AB_D1", "DVD", "/dev/sr0")
+        for tid, tidx, fp in ((t1_id, 0, f1), (t2_id, 1, f2)):
+            await job_store.add_track(
+                track_id=tid,
+                job_id=job_id,
+                track_index=tidx,
+                duration_sec=700,
+                raw_filename=fp.name,
+                raw_path=str(fp),
+            )
+        await job_store.update_track(
+            t1_id,
+            canonical_show="The Angry Beavers",
+            canonical_season=1,
+            canonical_episode=3,
+            canonical_title="A Dam Too Far",
+            status="staged",
+        )
+        await job_store.update_track(
+            t2_id,
+            canonical_show="Ab",
+            canonical_season=1,
+            canonical_episode=4,
+            canonical_title="Episode 4",
+            status="staged",
+        )
+
+        seen_catalog_queries = []
+        seen_batch_calls = []
+
+        async def _fake_get_canon(show_name, season):
+            seen_catalog_queries.append(show_name)
+            return catalog if show_name == "The Angry Beavers" else []
+
+        async def _fake_batch(*, show_hint, season_hint, tracks, canonical_episodes, progress_callback=None, initial_claimed_episodes=None, catalog_resolver=None):
+            seen_batch_calls.append({"show_hint": show_hint, "canonical_episodes": canonical_episodes})
+            # Gemini identifies exact title 'I Dare You' but hallucinates S01E03 (which collides with t1!)
+            return [
+                IdentificationResult(
+                    track_id=t1_id,
+                    show_title="The Angry Beavers",
+                    season=1,
+                    episode=3,
+                    episode_title="A Dam Too Far",
+                    confidence=0.98,
+                    media_type="tv",
+                    reasoning="Matched track 1",
+                ),
+                IdentificationResult(
+                    track_id=t2_id,
+                    show_title="The Angry Beavers",
+                    season=1,
+                    episode=3,
+                    episode_title="I Dare You",
+                    confidence=0.97,
+                    media_type="tv",
+                    reasoning="Title card I Dare You",
+                ),
+            ]
+
+        with patch("backend.api.main.broadcast_ws", new=AsyncMock()), \
+             patch("backend.api.main.emit_log", new=AsyncMock()), \
+             patch("backend.api.main.settings.gemini_api_key", "mock-key"), \
+             patch("backend.api.main.metadata_fetcher.boxset_registry", None), \
+             patch("backend.api.main.metadata_fetcher.get_canonical_episodes", side_effect=_fake_get_canon), \
+             patch("backend.api.main.media_analyzer.extract_thumbnail", new=AsyncMock()), \
+             patch("backend.api.main.media_analyzer.extract_title_card_frames", new=AsyncMock(return_value=[])), \
+             patch("backend.api.main.media_analyzer.extract_subtitles_sample", new=AsyncMock(return_value="")), \
+             patch("backend.api.main.gemini_matcher.match_tracks_batch", side_effect=_fake_batch):
+
+            res = await reidentify_disc_tracks(job_id=job_id, use_ai=True, only_unmatched=False)
+            assert res["status"] == "completed"
+            assert seen_catalog_queries == ["Ab", "The Angry Beavers"]
+            assert seen_batch_calls[0]["show_hint"] == "The Angry Beavers"
+            assert seen_batch_calls[0]["canonical_episodes"] == catalog
+
+            saved_t1 = await job_store.get_track(t1_id)
+            saved_t2 = await job_store.get_track(t2_id)
+            assert (saved_t1["canonical_season"], saved_t1["canonical_episode"]) == (1, 3)
+            # t2 snapped cleanly to S03E09 instead of colliding with S01E03
+            assert (saved_t2["canonical_season"], saved_t2["canonical_episode"]) == (3, 9)
+            assert saved_t2["canonical_title"] == "I Dare You"
+            assert "[Snapped to canonical S03E09]" in (saved_t2["reasoning"] or "")
+    finally:
+        async with job_store.get_connection() as db:
+            await db.execute("DELETE FROM tracks WHERE job_id = ?", (job_id,))
+            await db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_reidentify_dynamic_catalog_fetch_snaps_first_track(tmp_path: Path):
+    from backend.api.main import gemini_matcher
+    from backend.services.reidentifier import reidentify_disc_tracks
+
+    await job_store.init_db()
+    job_id = "job_dyn_ab_d2"
+    t1_id = "job_dyn_ab_d2_t00"
+    f1 = tmp_path / "t00.mkv"
+    f1.write_text("v1")
+
+    catalog = [
+        {"season": 3, "episode": 4, "title": "Bummer of Love", "runtime": 12},
+    ]
+
+    try:
+        await job_store.create_job(job_id, "AB_D2", "DVD", "/dev/sr0")
+        await job_store.add_track(
+            track_id=t1_id,
+            job_id=job_id,
+            track_index=0,
+            duration_sec=700,
+            raw_filename=f1.name,
+            raw_path=str(f1),
+        )
+        await job_store.update_track(
+            t1_id,
+            canonical_show="Ab",
+            canonical_season=1,
+            canonical_episode=1,
+            canonical_title="Episode 1",
+            status="staged",
+        )
+
+        async def _fake_get_canon(show_name, season):
+            return catalog if show_name == "The Angry Beavers" else []
+
+        async def _fake_match_track(**kwargs):
+            return IdentificationResult(
+                media_type="tv",
+                show_title="The Angry Beavers",
+                season=1,
+                episode=5,
+                episode_title="Bummer of Love",
+                confidence=0.96,
+                reasoning="Matched track 1",
+            )
+
+        with patch("backend.api.main.broadcast_ws", new=AsyncMock()), \
+             patch("backend.api.main.emit_log", new=AsyncMock()), \
+             patch("backend.api.main.settings.gemini_api_key", "mock-key"), \
+             patch("backend.api.main.metadata_fetcher.boxset_registry", None), \
+             patch("backend.api.main.metadata_fetcher.get_canonical_episodes", side_effect=_fake_get_canon), \
+             patch("backend.api.main.media_analyzer.extract_thumbnail", new=AsyncMock()), \
+             patch("backend.api.main.media_analyzer.extract_title_card_frames", new=AsyncMock(return_value=[])), \
+             patch("backend.api.main.media_analyzer.extract_subtitles_sample", new=AsyncMock(return_value="")), \
+             patch.object(gemini_matcher, "api_key", "mock-key"), \
+             patch.object(gemini_matcher, "client", object()), \
+             patch.object(gemini_matcher, "match_track", side_effect=_fake_match_track):
+
+            res = await reidentify_disc_tracks(job_id=job_id, use_ai=True, only_unmatched=False)
+            assert res["status"] == "completed"
+            saved_t1 = await job_store.get_track(t1_id)
+            assert (saved_t1["canonical_season"], saved_t1["canonical_episode"]) == (3, 4)
+            assert saved_t1["canonical_title"] == "Bummer of Love"
+            assert "[Snapped to canonical S03E04]" in (saved_t1["reasoning"] or "")
+    finally:
+        async with job_store.get_connection() as db:
+            await db.execute("DELETE FROM tracks WHERE job_id = ?", (job_id,))
+            await db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+            await db.commit()
+
+
+

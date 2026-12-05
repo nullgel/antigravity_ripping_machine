@@ -1,3 +1,5 @@
+from collections import Counter
+import inspect
 import logging
 import re
 from datetime import datetime, timezone
@@ -19,6 +21,161 @@ _INACTIVE_TRACK_STATUSES = ("archived", "split", "superseded", "exported", "reje
 _SPLIT_TRACK_ID_RE = re.compile(r"_s\d+e\d+", re.IGNORECASE)
 _SPLIT_FILENAME_RE = re.compile(r"_t\d+_s\d+e\d+(?:e\d+)?\.mkv$", re.IGNORECASE)
 _PLACEHOLDER_TITLE_RE = re.compile(r"^Episode\s+\d+$", re.IGNORECASE)
+_GENERIC_SHOW_NAMES = {"unknown", "unknown show", "disc", "dvd", "blu-ray", "bluray"}
+
+
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Returns True if callable (or its mock side_effect) accepts keyword arg `kwarg`."""
+    side_effect = getattr(fn, "side_effect", None)
+    target = side_effect if callable(side_effect) else fn
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+async def _resolve_canonical_episodes_for_disc(
+    show_hint: str,
+    tracks: list[dict],
+) -> tuple[str, list[dict]]:
+    """
+    Fetches canonical episodes for `show_hint`, falling back to a known non-generic
+    `canonical_show` already assigned on the disc's tracks when `show_hint` yields no catalog.
+    """
+    api = _api()
+    canonical_eps = await api.metadata_fetcher.get_canonical_episodes(show_hint, None)
+    if canonical_eps:
+        return show_hint, canonical_eps
+
+    hint_lower = (show_hint or "").strip().lower()
+
+    def _valid_candidates(subset: list[dict]) -> list[str]:
+        out = []
+        for t in subset:
+            s = str(t.get("canonical_show") or "").strip()
+            if not s or s.lower() == hint_lower or s.lower() in _GENERIC_SHOW_NAMES:
+                continue
+            if len(re.sub(r'[^a-zA-Z0-9]', '', s)) < 3:
+                continue
+            out.append(s)
+        return out
+
+    non_placeholder = [t for t in tracks if not _is_unidentified_placeholder_track(t)]
+    candidates = _valid_candidates(non_placeholder) or _valid_candidates(tracks)
+    if not candidates:
+        return show_hint, []
+
+    for fallback_show, _cnt in Counter(candidates).most_common():
+        fallback_eps = await api.metadata_fetcher.get_canonical_episodes(fallback_show, None)
+        if fallback_eps:
+            return fallback_show, fallback_eps
+
+    if len(re.sub(r'[^a-zA-Z0-9]', '', show_hint or "")) <= 2:
+        return Counter(candidates).most_common(1)[0][0], []
+
+    return show_hint, []
+
+
+def _norm_ep_title(title: str) -> str:
+    """Normalizes an episode title for deterministic canonical lookup."""
+    s = (title or "").lower().replace("&", " and ")
+    s = re.sub(r'[^a-z0-9\s]', ' ', s)
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+def _strip_leading_article(norm_title: str) -> str:
+    """Strips a leading English article ('the', 'a', 'an') from an already-normalized title."""
+    return re.sub(r'^(?:the|a|an)\s+', '', norm_title).strip()
+
+
+def _find_canonical_by_title(
+    title: str,
+    canonical_episodes: list[dict],
+    preferred_season: Optional[int],
+    preferred_episode: Optional[int],
+    season_hint: Optional[int],
+) -> Optional[dict]:
+    """Finds an unambiguous canonical episode matching `title`."""
+    target_norm = _norm_ep_title(title)
+    if not target_norm:
+        return None
+
+    exact = [ep for ep in canonical_episodes if _norm_ep_title(ep.get("title") or "") == target_norm]
+    matches = exact
+    if not matches:
+        target_stripped = _strip_leading_article(target_norm)
+        if len(target_stripped) >= 4:
+            matches = [
+                ep for ep in canonical_episodes
+                if _strip_leading_article(_norm_ep_title(ep.get("title") or "")) == target_stripped
+            ]
+
+    if not matches:
+        return None
+    if len(matches) == 1:
+        return matches[0]
+
+    for ep in matches:
+        if ep.get("season") == preferred_season and ep.get("episode") == preferred_episode:
+            return ep
+
+    pref_s = preferred_season if preferred_season is not None else season_hint
+    if pref_s is not None:
+        in_season = [ep for ep in matches if ep.get("season") == pref_s]
+        if len(in_season) == 1:
+            return in_season[0]
+
+    return None
+
+
+def _snap_candidate_to_canonical(
+    candidate: dict,
+    canonical_episodes: Optional[list[dict]],
+    season_hint: Optional[int],
+) -> dict:
+    """Snaps an AI-matched TV track's season/episode/title to the authoritative canonical catalog."""
+    if not canonical_episodes or candidate.get("media_type") == "movie" or candidate.get("episode") is None:
+        return candidate
+
+    ep_match = _find_canonical_by_title(
+        candidate.get("title") or "",
+        canonical_episodes,
+        candidate.get("season"),
+        candidate.get("episode"),
+        season_hint,
+    )
+    if ep_match:
+        new_s = ep_match.get("season") or candidate.get("season") or season_hint or 1
+        new_e = ep_match.get("episode")
+        if new_e is not None:
+            changed_num = (candidate.get("season"), candidate.get("episode")) != (new_s, new_e)
+            candidate["season"] = new_s
+            candidate["episode"] = new_e
+            if ep_match.get("title"):
+                candidate["title"] = ep_match["title"]
+            if changed_num:
+                reason = str(candidate.get("reasoning") or "").strip()
+                note = f"[Snapped to canonical S{new_s:02d}E{new_e:02d}]"
+                candidate["reasoning"] = f"{reason} {note}".strip() if reason else note
+
+    sec_ep = candidate.get("second_episode")
+    sec_title = candidate.get("second_title")
+    if sec_ep is not None and sec_title:
+        sec_season = candidate.get("season") or season_hint
+        sec_match = _find_canonical_by_title(
+            sec_title,
+            canonical_episodes,
+            sec_season,
+            sec_ep,
+            season_hint,
+        )
+        if sec_match and (sec_match.get("season") or sec_season) == sec_season and sec_match.get("episode") is not None:
+            candidate["second_episode"] = sec_match["episode"]
+            if sec_match.get("title"):
+                candidate["second_title"] = sec_match["title"]
+
+    return candidate
 
 
 def compute_track_changes(old_data: dict, new_data: dict) -> list[str]:
@@ -400,12 +557,30 @@ async def _apply_catalog_match(
     return new_data
 
 
+def _make_dynamic_catalog_resolver(canonical_eps: list[dict]):
+    """Builds a callback that dynamically populates `canonical_eps` once Gemini identifies the show."""
+    api = _api()
+
+    async def _resolve_dynamic_catalog(discovered_show: str) -> list[dict]:
+        eps = await api.metadata_fetcher.get_canonical_episodes(discovered_show, None)
+        if eps:
+            canonical_eps.extend(eps)
+            await api.emit_log(
+                f"Loaded {len(eps)} canonical episode(s) for '{discovered_show}' from TVMaze.",
+                "ai",
+            )
+        return eps
+
+    return _resolve_dynamic_catalog
+
+
 async def _apply_validated_ai_results(
     ai_eval_tracks: list[dict],
     ai_results: list[Any],
     season_hint: Optional[int],
     changes: list[dict],
     *,
+    canonical_episodes: Optional[list[dict]] = None,
     fallback_first_track: bool = False,
     disc_label_override: Optional[str] = None,
     log_verb: str = "Gemini matched Track",
@@ -420,7 +595,7 @@ async def _apply_validated_ai_results(
                 continue
 
         classified = api._resolve_ai_match_classification(res, season_hint, api.settings.exclude_extras)
-        candidates.append({
+        cand = {
             "track_id": tid,
             "show": res.show_title,
             "season": classified["season"],
@@ -433,7 +608,9 @@ async def _apply_validated_ai_results(
             "confidence": res.confidence,
             "reasoning": res.reasoning,
             "status": classified["status"],
-        })
+        }
+        _snap_candidate_to_canonical(cand, canonical_episodes, season_hint)
+        candidates.append(cand)
 
     validated_candidates = deduplicate_and_validate_disc_tracks(
         ai_eval_tracks, candidates, api.settings.exclude_extras
@@ -600,23 +777,22 @@ async def reidentify_single_track(track_id: str, use_ai: bool = False) -> dict:
 
     disc_label = track.get("disc_label") or "Unknown"
     show_hint, season_hint, disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
-    canonical_eps = await api.metadata_fetcher.get_canonical_episodes(show_hint, None)
+    sibling_tracks = _exclude_split_parent_tracks(await api.job_store.get_tracks_for_job(track["job_id"]))
+    show_hint, canonical_eps = await _resolve_canonical_episodes_for_disc(show_hint, sibling_tracks or [track])
 
     changes: list[dict] = []
 
     # Check declarative Box Set Profile first (100% verified physical DVD ground truth)
     boxset_match = None
     if getattr(api.metadata_fetcher, "boxset_registry", None):
-        sibling_tracks = _prepare_boxset_reidentify_tracks(
-            await api.job_store.get_tracks_for_job(track["job_id"])
-        )
+        boxset_siblings = _prepare_boxset_reidentify_tracks(sibling_tracks)
         saved_fp = api.drive_manager.get_fingerprint_for_job(track["job_id"])
         b_matches = api.metadata_fetcher.boxset_registry.map_tracks(
             show_hint=show_hint,
             raw_label=disc_label,
             season=season_hint,
             disc_number=disc_num,
-            tracks=sibling_tracks,
+            tracks=boxset_siblings,
             disc_fingerprint=saved_fp,
         )
         if b_matches:
@@ -678,6 +854,8 @@ async def reidentify_single_track(track_id: str, use_ai: bool = False) -> dict:
                     already_claimed_episodes=already_claimed or None,
                 )
                 classified = api._resolve_ai_match_classification(match, season_hint, api.settings.exclude_extras)
+                if not canonical_eps and match.media_type == "tv" and match.show_title and len(match.show_title.strip()) >= 3:
+                    canonical_eps = await api.metadata_fetcher.get_canonical_episodes(match.show_title.strip(), None)
                 old_data = _snapshot_track(track, include_media=False)
                 new_data = {
                     "show": match.show_title,
@@ -692,6 +870,7 @@ async def reidentify_single_track(track_id: str, use_ai: bool = False) -> dict:
                     "confidence": match.confidence,
                     "reasoning": match.reasoning,
                 }
+                _snap_candidate_to_canonical(new_data, canonical_eps, season_hint)
                 changed_fields = compute_track_changes(old_data, new_data)
                 if changed_fields:
                     changes.append(_build_change_entry(track, track_id, disc_label, old_data, new_data, changed_fields))
@@ -714,14 +893,14 @@ async def reidentify_single_track(track_id: str, use_ai: bool = False) -> dict:
                 )
                 ep_str = _format_ep_log_tag(
                     is_movie=classified["is_movie"],
-                    season=classified["season"],
-                    episode=match.episode,
-                    second_episode=match.second_episode,
+                    season=new_data["season"],
+                    episode=new_data["episode"],
+                    second_episode=new_data["second_episode"],
                     year=classified["year"],
                     is_play_all=classified["is_play_all"],
                 )
                 await api.emit_log(
-                    f"Gemini re-matched Track {track['track_index']+1}: {match.show_title} {ep_str} - '{match.episode_title}' ({match.confidence * 100:.0f}%)",
+                    f"Gemini re-matched Track {track['track_index']+1}: {new_data['show']} {ep_str} - '{new_data['title']}' ({match.confidence * 100:.0f}%)",
                     "ai",
                 )
             except Exception as e:
@@ -814,7 +993,7 @@ async def reidentify_disc_tracks(
         )
 
     show_hint, season_hint, disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
-    canonical_eps = await api.metadata_fetcher.get_canonical_episodes(show_hint, None)
+    show_hint, canonical_eps = await _resolve_canonical_episodes_for_disc(show_hint, tracks)
     eff_job_id = job_id or (tracks[0].get("job_id") if tracks else None)
 
     changes: list[dict] = []
@@ -908,6 +1087,8 @@ async def reidentify_disc_tracks(
                     )
                     if initial_claimed:
                         match_kwargs["initial_claimed_episodes"] = initial_claimed
+                    if not canonical_eps and _callable_accepts_kwarg(api.gemini_matcher.match_tracks_batch, "catalog_resolver"):
+                        match_kwargs["catalog_resolver"] = _make_dynamic_catalog_resolver(canonical_eps)
                     model_name = getattr(api.gemini_matcher, "model_name", None) or getattr(api.settings, "gemini_model", "gemini")
                     await api.emit_log(
                         f"AI batch match ({model_name}): analyzing {len(batch_inputs)} track(s) for '{disc_label}'...",
@@ -919,6 +1100,7 @@ async def reidentify_disc_tracks(
                         ai_results,
                         season_hint,
                         changes,
+                        canonical_episodes=canonical_eps,
                         fallback_first_track=True,
                         disc_label_override=disc_label,
                         log_verb="Gemini batch matched Track",
@@ -1127,7 +1309,7 @@ async def reidentify_all_staged_tracks(
                     for _disc_idx, (jid, job_tracks) in enumerate(remaining_by_job.items()):
                         disc_label = job_tracks[0].get("disc_label") or "Unknown"
                         show_hint, season_hint, _disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
-                        canonical_eps = await api.metadata_fetcher.get_canonical_episodes(show_hint, None)
+                        show_hint, canonical_eps = await _resolve_canonical_episodes_for_disc(show_hint, job_tracks)
                         all_disc_candidates = [t for t in job_tracks if not _is_skipped_playall_or_unlinked_dup(t)]
                         ai_eval_tracks, initial_claimed, eff_show_hint = _select_disc_ai_eval_tracks(
                             all_disc_candidates,
@@ -1185,6 +1367,8 @@ async def reidentify_all_staged_tracks(
                             )
                             if initial_claimed:
                                 match_kwargs["initial_claimed_episodes"] = initial_claimed
+                            if not canonical_eps and _callable_accepts_kwarg(api.gemini_matcher.match_tracks_batch, "catalog_resolver"):
+                                match_kwargs["catalog_resolver"] = _make_dynamic_catalog_resolver(canonical_eps)
                             model_name = getattr(api.gemini_matcher, "model_name", None) or getattr(api.settings, "gemini_model", "gemini")
                             await api.emit_log(
                                 f"AI batch match ({model_name}): analyzing {len(batch_inputs)} track(s) for '{disc_label}'...",
@@ -1196,6 +1380,7 @@ async def reidentify_all_staged_tracks(
                                 ai_results,
                                 season_hint,
                                 changes,
+                                canonical_episodes=canonical_eps,
                                 fallback_first_track=False,
                                 disc_label_override=None,
                                 log_verb="Gemini matched Track",
@@ -1228,7 +1413,7 @@ async def reidentify_all_staged_tracks(
             for _jid, job_tracks in remaining_by_job.items():
                 disc_label = job_tracks[0].get("disc_label") or "Unknown"
                 show_hint, season_hint, disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
-                canonical_eps = await api.metadata_fetcher.get_canonical_episodes(show_hint, None)
+                show_hint, canonical_eps = await _resolve_canonical_episodes_for_disc(show_hint, job_tracks)
 
                 non_playall_job_tracks = [
                     t for t in job_tracks

@@ -83,6 +83,27 @@ class GeminiMatcher:
                     parts.append({"mime_type": mime, "data": f.read()})
         return parts
 
+    @staticmethod
+    def _format_canonical_episodes(canonical_episodes: list[dict], season_hint: Optional[int]) -> str:
+        """Formats canonical episode catalog without dropping late seasons on >120 episode series."""
+        if not canonical_episodes:
+            return "No official episode list available. Use your internal knowledge of this series or movie."
+
+        capped = canonical_episodes[:1000]
+        use_compact = len(capped) > 120
+        lines = []
+        for ep in capped:
+            s_num = ep.get("season") or 0
+            e_num = ep.get("episode") or 0
+            title = ep.get("title") or ""
+            runtime = ep.get("runtime") or 0
+            if not use_compact or (season_hint is not None and ep.get("season") == season_hint):
+                summary = (ep.get("summary") or "")[:100]
+                lines.append(f"S{s_num:02d}E{e_num:02d}: '{title}' (Runtime: {runtime}m) - Summary: {summary}")
+            else:
+                lines.append(f"S{s_num:02d}E{e_num:02d}: '{title}' ({runtime}m)")
+        return "\n".join(lines)
+
     async def match_track(
         self,
         show_hint: str,
@@ -103,14 +124,7 @@ class GeminiMatcher:
             raise ValueError("Gemini API key is not configured.")
 
         # Prepare episode options list
-        if canonical_episodes:
-            canon_summary = [
-                f"S{(ep.get('season') or 0):02d}E{(ep.get('episode') or 0):02d}: '{ep.get('title') or ''}' (Runtime: {ep.get('runtime') or 0}m) - Summary: {(ep.get('summary') or '')[:100]}"
-                for ep in canonical_episodes[:120]
-            ]
-            canon_text = "\n".join(canon_summary)
-        else:
-            canon_text = "No official episode list available. Use your internal knowledge of this series or movie."
+        canon_text = self._format_canonical_episodes(canonical_episodes, season_hint)
 
         claimed_block = ""
         if already_claimed_episodes:
@@ -680,6 +694,7 @@ INSTRUCTIONS:
         canonical_episodes: list[dict],
         progress_callback: Optional[Callable[[int, int, Optional[IdentificationResult]], Any]] = None,
         initial_claimed_episodes: Optional[list[str]] = None,
+        catalog_resolver: Optional[Callable[[str], Any]] = None,
     ) -> list[IdentificationResult]:
         """
         Identifies each track individually with Gemini (attaching all title-card/scene frames and
@@ -694,6 +709,9 @@ INSTRUCTIONS:
 
         results: list[IdentificationResult] = []
         already_claimed: list[str] = list(initial_claimed_episodes or [])
+        active_episodes: list[dict] = list(canonical_episodes or [])
+        active_show_hint: str = show_hint
+        catalog_resolved_once = False
         total_tracks = len(tracks)
         last_err: Optional[Exception] = None
 
@@ -713,18 +731,42 @@ INSTRUCTIONS:
             res: Optional[IdentificationResult] = None
             try:
                 res = await self.match_track(
-                    show_hint=show_hint,
+                    show_hint=active_show_hint,
                     season_hint=season_hint,
                     track_index=tidx,
                     duration_seconds=dur,
                     subtitles_sample=subtitles,
                     title_card_images=norm_images,
-                    canonical_episodes=canonical_episodes,
+                    canonical_episodes=active_episodes,
                     raw_filename=raw_fn,
                     already_claimed_episodes=already_claimed,
                 )
                 res.track_id = tid
                 results.append(res)
+
+                if (
+                    not active_episodes
+                    and not catalog_resolved_once
+                    and catalog_resolver is not None
+                    and res.media_type == "tv"
+                    and res.show_title
+                    and len(res.show_title.strip()) >= 3
+                ):
+                    catalog_resolved_once = True
+                    discovered_show = res.show_title.strip()
+                    try:
+                        resolved = catalog_resolver(discovered_show)
+                        if inspect.isawaitable(resolved):
+                            resolved = await resolved
+                        if resolved:
+                            active_episodes = list(resolved)
+                            active_show_hint = discovered_show
+                            logger.info(
+                                "Dynamically loaded %d canonical episode(s) for '%s' after Track #%d.",
+                                len(active_episodes), active_show_hint, tidx + 1,
+                            )
+                    except Exception as cat_err:
+                        logger.debug("Dynamic catalog lookup failed for '%s': %s", discovered_show, cat_err)
 
                 if res.episode is not None:
                     s_num = res.season or season_hint or 1

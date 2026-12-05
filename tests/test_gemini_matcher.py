@@ -290,5 +290,76 @@ async def test_extract_title_card_frames_duration_tiers(tmp_path):
             assert seen_ss == [60, 180, 300, 600, 900]
 
 
+def test_format_canonical_episodes_keeps_all_episodes_over_120():
+    # Build 125 episodes across 4 seasons (S01..S03: 33 each = 99, S04: 26 eps -> total 125)
+    episodes = []
+    for s in (1, 2, 3):
+        for e in range(1, 34):
+            episodes.append({"season": s, "episode": e, "title": f"S{s} Ep {e}", "runtime": 12, "summary": f"Plot S{s}E{e}"})
+    for e in range(1, 27):
+        episodes.append({"season": 4, "episode": e, "title": f"S4 Ep {e}", "runtime": 12, "summary": f"Plot S4E{e}"})
+
+    formatted = GeminiMatcher._format_canonical_episodes(episodes, season_hint=4)
+    lines = formatted.splitlines()
+    assert len(lines) == 125
+    assert "S04E24: 'S4 Ep 24' (Runtime: 12m) - Summary: Plot S4E24" in formatted
+    assert "S04E26: 'S4 Ep 26' (Runtime: 12m) - Summary: Plot S4E26" in formatted
+    # Non-hinted seasons stay compact to fit full catalog cleanly
+    assert "S01E01: 'S1 Ep 1' (12m)" in formatted
+    assert "Plot S1E1" not in formatted
+
+
+@pytest.mark.asyncio
+async def test_match_tracks_batch_dynamic_catalog_resolver():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    matcher = GeminiMatcher(api_key="")
+    matcher.api_key = "test-key"
+    matcher.model_name = "gemini-3.8-flash"
+    matcher.client = MagicMock()
+
+    seen_calls = []
+
+    async def _fake_match_track(**kwargs):
+        seen_calls.append(kwargs)
+        idx = kwargs["track_index"]
+        return IdentificationResult(
+            media_type="tv",
+            show_title="The Angry Beavers",
+            season=1,
+            episode=idx + 1,
+            episode_title=f"Ep {idx + 1}",
+            confidence=0.95,
+            reasoning="Matched",
+        )
+
+    matcher.match_track = _fake_match_track
+    resolved_catalog = [
+        {"season": 1, "episode": 1, "title": "Born to Be Beavers", "runtime": 12},
+        {"season": 3, "episode": 9, "title": "I Dare You", "runtime": 12},
+    ]
+    resolver = AsyncMock(return_value=resolved_catalog)
+
+    results = await matcher.match_tracks_batch(
+        show_hint="Ab",
+        season_hint=1,
+        tracks=[
+            {"track_id": "t1", "track_index": 0, "duration_seconds": 700},
+            {"track_id": "t2", "track_index": 1, "duration_seconds": 700},
+        ],
+        canonical_episodes=[],
+        catalog_resolver=resolver,
+    )
+
+    assert len(results) == 2
+    resolver.assert_awaited_once_with("The Angry Beavers")
+    assert seen_calls[0]["show_hint"] == "Ab"
+    assert seen_calls[0]["canonical_episodes"] == []
+    assert seen_calls[1]["show_hint"] == "The Angry Beavers"
+    assert seen_calls[1]["canonical_episodes"] == resolved_catalog
+
+
+
 
 

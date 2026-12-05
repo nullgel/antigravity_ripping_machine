@@ -780,3 +780,50 @@ async def test_is_show_animated_emits_short_ai_logs_only_on_gemini_fallback(monk
         await fetcher.close()
 
 
+def test_clean_disc_title_part_and_disc_combined():
+    fetcher = MetadataFetcher()
+    assert fetcher.clean_disc_title("Angry Beavers S3 Part2 Disc1") == ("The Angry Beavers", 3, 1)
+    assert fetcher.clean_disc_title("Angry Beavers S3 Part2 Disc2") == ("The Angry Beavers", 3, 2)
+    assert fetcher.clean_disc_title("My Show S2 Part1 Disc2") == ("My Show", 2, 2)
+
+
+@pytest.mark.asyncio
+async def test_search_show_skips_short_two_letter_queries(monkeypatch):
+    fetcher = MetadataFetcher()
+    called_urls = []
+
+    class FakeResponse:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    async def fake_get(url, *args, **kwargs):
+        called_urls.append(url)
+        if "Angry%20Beavers" in url:
+            return FakeResponse(200, {
+                "id": 1919,
+                "name": "The Angry Beavers",
+                "premiered": "1997-04-19",
+                "type": "Animation",
+                "genres": ["Comedy"],
+                "_embedded": {"episodes": []},
+            })
+        return FakeResponse(404, {})
+
+    monkeypatch.setattr(fetcher.client, "get", fake_get)
+    try:
+        assert await fetcher.search_show("Ab") is None
+        assert called_urls == []
+
+        found = await fetcher.search_show("The Angry Beavers")
+        assert found is not None
+        assert found["title"] == "The Angry Beavers"
+        assert len(called_urls) == 1
+    finally:
+        await fetcher.close()
+
+
+

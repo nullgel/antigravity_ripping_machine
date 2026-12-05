@@ -82,6 +82,7 @@ class MetadataFetcher:
         "HEYARNOLD": "Hey Arnold!",
         "RENANDSTIMPY": "The Ren & Stimpy Show",
         "RENSTIMPY": "The Ren & Stimpy Show",
+        "ANGRYBEAVERS": "The Angry Beavers",
         "ARM": "Aaahh!!! Real Monsters",
         "AAAHHREALMONSTERS": "Aaahh!!! Real Monsters",
         "REALMONSTERS": "Aaahh!!! Real Monsters",
@@ -153,15 +154,18 @@ class MetadataFetcher:
                 season = int(m_season.group(1))
                 cleaned = cleaned[:m_season.start()] + ' ' + cleaned[m_season.end():]
 
-            # 2. Disc/Volume extraction: D1, D01, DISC 1, DISC_02, VOL 2, V4
-            m_disc = re.search(
-                r'(?:\b|(?<=[A-Za-z]))(?:DISC|D|VOL(?:UME)?|V|PT|PART)[\s_]?(\d+)\b',
+            # 2. Disc/Volume extraction: D1, D01, DISC 1, DISC_02, VOL 2, V4, PT 2, PART 2
+            disc_matches = list(re.finditer(
+                r'(?:\b|(?<=[A-Za-z]))(DISC|D|VOL(?:UME)?|V|PT|PART)[\s_]?(\d+)\b',
                 cleaned,
                 re.IGNORECASE
-            )
-            if m_disc:
-                disc_number = int(m_disc.group(1))
-                cleaned = cleaned[:m_disc.start()] + ' ' + cleaned[m_disc.end():]
+            ))
+            if disc_matches:
+                # Prefer explicit DISC/D token when combined with Part/Vol (e.g. "S3 Part2 Disc1" -> disc 1)
+                preferred = [m for m in disc_matches if m.group(1).upper() in ("DISC", "D")]
+                disc_number = int((preferred[-1] if preferred else disc_matches[-1]).group(2))
+                for m_disc in reversed(disc_matches):
+                    cleaned = cleaned[:m_disc.start()] + ' ' + cleaned[m_disc.end():]
             else:
                 # Trailing digits: e.g. STNG1, NEXTGEN2, or SHOW_TITLE 1
                 m_full_token = re.search(r'^([A-Za-z]+)(\d+)$', cleaned)
@@ -307,7 +311,7 @@ class MetadataFetcher:
         """Returns True when a TVMaze candidate title closely matches the query title."""
         q_norm = re.sub(r'[^a-zA-Z0-9]', '', query_text).lower()
         m_norm = re.sub(r'[^a-zA-Z0-9]', '', candidate_text).lower()
-        if q_norm == m_norm or q_norm in m_norm or m_norm in q_norm:
+        if q_norm == m_norm or (len(q_norm) >= 3 and q_norm in m_norm) or (len(m_norm) >= 3 and m_norm in q_norm):
             return True
         q_core = cls._norm_title_core(query_text)
         m_core = cls._norm_title_core(candidate_text)
@@ -315,13 +319,17 @@ class MetadataFetcher:
             len(q_core) >= 5 and len(m_core) >= 5 and (q_core in m_core or m_core in q_core)
         )
 
-    async def search_show(self, query: str) -> Optional[dict]:
+    async def search_show(self, query: str, *, allow_short: bool = False) -> Optional[dict]:
         """Searches TVMaze for show details and canonical episodes."""
         cache_key = query.lower().strip()
         if cache_key in self._cache:
             return self._cache[cache_key]
 
         clean_q = query.strip()
+        q_norm_len = len(re.sub(r'[^a-zA-Z0-9]', '', clean_q))
+        if not allow_short and q_norm_len <= 2:
+            logger.info("Skipping TVMaze lookup for short ambiguous query '%s'", clean_q)
+            return None
 
         # 1. Try singlesearch first
         try:
