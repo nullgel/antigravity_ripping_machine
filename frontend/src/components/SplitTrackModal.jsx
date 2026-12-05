@@ -371,7 +371,7 @@ export default function SplitTrackModal({ track: initialTrack, discTracks = [], 
                     >
                       {/* Segment Header */}
                       <div className="flex items-center justify-between flex-wrap gap-2 pb-2.5 border-b border-slate-800/60">
-                        <div className="flex items-center space-x-2">
+                        <div className="flex items-center flex-wrap gap-2">
                           <span className="text-xs font-bold text-white px-2 py-0.5 bg-slate-800 rounded font-mono">
                             Part #{idx + 1}
                           </span>
@@ -379,10 +379,10 @@ export default function SplitTrackModal({ track: initialTrack, discTracks = [], 
                             <span>Ch {seg.start_chapter} – {seg.end_chapter}</span>
                           </span>
                           <span className="pill-slate text-[11px] font-mono">
-                            <Clock className="w-3 h-3 text-slate-400" />
+                            <Clock className="w-3 h-3 text-slate-400 shrink-0" />
                             <span>{seg.duration_display || '24m 22s'}</span>
                           </span>
-                          <span className="text-[11px] text-slate-500 font-mono hidden sm:inline">
+                          <span className="text-[11px] text-slate-500 font-mono hidden sm:inline whitespace-nowrap">
                             [{seg.start_time} → {seg.end_time}]
                           </span>
                         </div>

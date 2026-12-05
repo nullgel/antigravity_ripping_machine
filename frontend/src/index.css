@@ -95,7 +95,7 @@ body {
 
 /* Canonical Pill Design System */
 .pill-base {
-  @apply inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold shrink-0 border shadow-sm transition-colors;
+  @apply inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold shrink-0 whitespace-nowrap border shadow-sm transition-colors;
 }
 .pill-neutral {
   @apply pill-base bg-slate-800/90 text-slate-300 border-slate-700/80;
@@ -120,4 +120,10 @@ body {
 }
 .pill-sky {
   @apply pill-base bg-sky-500/15 text-sky-300 border-sky-500/30;
+}
+.pill-cyan {
+  @apply pill-base bg-cyan-500/15 text-cyan-300 border-cyan-500/30;
+}
+.pill-slate {
+  @apply pill-base bg-slate-800/90 text-slate-300 border-slate-700/80;
 }
