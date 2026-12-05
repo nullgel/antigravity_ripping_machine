@@ -51,6 +51,27 @@ def deduplicate_and_validate_disc_tracks(
             r["reasoning"] = f"Track duration ({dur}s) is too short for a full broadcast episode; classified as Special Feature clip."
 
     # Pass 2: Thumbnail MD5 Hash Collision Check
+    def _midbody_scrub_frames_differ(
+        primary_tid: Optional[str],
+        primary_thumb_path: Optional[str],
+        curr_tid: Optional[str],
+        curr_thumb_path: Optional[str],
+    ) -> bool:
+        if not primary_tid or not curr_tid or not primary_thumb_path or not curr_thumb_path:
+            return False
+        p_dir = Path(primary_thumb_path).parent
+        c_dir = Path(curr_thumb_path).parent
+        for idx in (5, 10, 15):
+            p_scrub = p_dir / f"{primary_tid}_{idx}.jpg"
+            c_scrub = c_dir / f"{curr_tid}_{idx}.jpg"
+            if p_scrub.exists() and c_scrub.exists():
+                try:
+                    if hashlib.md5(p_scrub.read_bytes()).hexdigest() != hashlib.md5(c_scrub.read_bytes()).hexdigest():
+                        return True
+                except Exception:
+                    continue
+        return False
+
     thumb_md5_map = {}
     for r in results:
         if r.get("status") != "staged":
@@ -80,7 +101,13 @@ def deduplicate_and_validate_disc_tracks(
             continue
 
         if h in thumb_md5_map:
-            primary_r, primary_idx = thumb_md5_map[h]
+            primary_r, primary_idx, primary_thumb = thumb_md5_map[h]
+            if _midbody_scrub_frames_differ(primary_r.get("track_id"), primary_thumb, tid, str(tp)):
+                logger.info(
+                    "Primary thumbnail matched between Track #%d (%s) and Track #%d (%s), but mid-body scrub frames differ; keeping both staged.",
+                    primary_idx, primary_r.get("track_id"), t_idx, tid,
+                )
+                continue
             logger.warning(
                 "Thumbnail collision detected between Track #%d (%s) and Track #%d (%s). Demoting duplicate cut.",
                 primary_idx, primary_r.get("track_id"), t_idx, tid
@@ -92,7 +119,7 @@ def deduplicate_and_validate_disc_tracks(
             r["title"] = "Duplicate / Alternate Cut"
             r["reasoning"] = f"Excluded duplicate cut: identical thumbnail image to Track #{primary_idx}." if exclude_extras else f"Alternate cut sharing thumbnail image with Track #{primary_idx}."
         else:
-            thumb_md5_map[h] = (r, t_idx)
+            thumb_md5_map[h] = (r, t_idx, str(tp))
 
     # Pass 3: Multi-Episode Compilation Deduplication
     # If Track A is staged as double episode E1-E2, but the disc ALSO has separate staged tracks for E1 and E2

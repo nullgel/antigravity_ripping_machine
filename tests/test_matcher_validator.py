@@ -158,3 +158,27 @@ def test_same_length_duplicate_episodes_kept_staged_for_user_review():
     assert validated[1]["title"] == "Up All Night"
     assert "Duplicate episode match" in validated[1]["reasoning"]
 
+
+def test_thumbnail_collision_ignored_when_midbody_scrub_frames_differ(tmp_path):
+    intro1 = tmp_path / "t01.jpg"
+    intro2 = tmp_path / "t02.jpg"
+    intro1.write_bytes(b"SAME_INTRO_FRAME")
+    intro2.write_bytes(b"SAME_INTRO_FRAME")
+    (tmp_path / "t01_10.jpg").write_bytes(b"EPISODE_4_MID_FRAME")
+    (tmp_path / "t02_10.jpg").write_bytes(b"EPISODE_6_MID_FRAME")
+
+    tracks = [
+        {"id": "t01", "track_index": 0, "duration_seconds": 714, "thumbnail_path": str(intro1)},
+        {"id": "t02", "track_index": 1, "duration_seconds": 714, "thumbnail_path": str(intro2)},
+    ]
+    results = [
+        {"track_id": "t01", "status": "staged", "season": 4, "episode": 4, "title": "Yak in the Sack", "media_type": "tv"},
+        {"track_id": "t02", "status": "staged", "season": 4, "episode": 6, "title": "Driving Misses Daggett", "media_type": "tv"},
+    ]
+    validated = deduplicate_and_validate_disc_tracks(tracks, results)
+    assert validated[0]["status"] == "staged"
+    assert validated[0]["episode"] == 4
+    assert validated[1]["status"] == "staged"
+    assert validated[1]["episode"] == 6
+    assert validated[1]["title"] == "Driving Misses Daggett"
+

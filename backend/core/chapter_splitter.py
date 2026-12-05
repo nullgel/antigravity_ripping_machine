@@ -478,8 +478,8 @@ async def execute_split(
             if meta_path is not None and meta_path.exists():
                 meta_path.unlink()
 
-        # Primary thumbnail (1 min in, or 10% through if short)
-        thumb_offset = min(60.0, max(1.0, dur * 0.1))
+        # Primary thumbnail (~35% into segment, capped at 3 min, to avoid shared opening themes/title cards)
+        thumb_offset = min(180.0, max(1.0, dur * 0.35))
         t_cmd = [
             ffmpeg_bin, "-y",
             "-ss", str(thumb_offset),
