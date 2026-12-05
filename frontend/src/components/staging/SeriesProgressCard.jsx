@@ -91,7 +91,7 @@ export default function SeriesProgressCard({ seriesList }) {
             className="bg-surface-950/80 border border-slate-800/90 rounded-xl overflow-hidden shadow-md"
           >
             {/* Header */}
-            <div className="bg-gradient-to-r from-slate-900/95 via-slate-900/90 to-indigo-950/35 border-b border-slate-800/80 px-5 py-3">
+            <div className="bg-slate-900/90 border-b border-slate-800 px-5 py-3">
               <div className="flex items-center justify-between gap-3 flex-wrap">
                 <div className="flex items-center space-x-3 min-w-0">
                   <div className="p-2 bg-purple-500/15 border border-purple-500/30 rounded-lg text-purple-300 shrink-0">
