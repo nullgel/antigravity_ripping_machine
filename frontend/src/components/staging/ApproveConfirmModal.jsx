@@ -20,6 +20,14 @@ export default function ApproveConfirmModal({ modal, onClose, onConfirm }) {
       }));
 
   const placeholderCount = previewItems.filter(item => isPlaceholderTitle(item.title)).length;
+  const destCounts = previewItems.reduce((acc, item) => {
+    if (item.dest) {
+      acc[item.dest] = (acc[item.dest] || 0) + 1;
+    }
+    return acc;
+  }, {});
+  const duplicateDestCount = previewItems.filter(item => item.dest && destCounts[item.dest] > 1).length;
+  const hasWarnings = placeholderCount > 0 || duplicateDestCount > 0;
 
   const heading = modalType === 'all'
     ? 'Confirm Approve All'
@@ -45,7 +53,7 @@ export default function ApproveConfirmModal({ modal, onClose, onConfirm }) {
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 bg-surface-950/70 flex-shrink-0">
           <div className="flex items-center space-x-3">
             <div className={`p-2.5 rounded-xl border shrink-0 ${
-              placeholderCount > 0
+              hasWarnings
                 ? 'bg-amber-500/10 border-amber-500/30 text-amber-400'
                 : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
             }`}>
@@ -67,6 +75,20 @@ export default function ApproveConfirmModal({ modal, onClose, onConfirm }) {
         </div>
 
         <div className="p-5 space-y-4 overflow-y-auto">
+          {duplicateDestCount > 0 && (
+            <div className="flex items-start space-x-3 p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200">
+              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="text-xs space-y-1">
+                <p className="font-semibold text-amber-300">
+                  {duplicateDestCount} tracks resolve to duplicate destination paths
+                </p>
+                <p className="text-amber-200/80">
+                  Exporting multiple tracks to the same destination path will overwrite the earlier file in Plex. Use &quot;Keep This&quot; or Discard the unwanted copy first.
+                </p>
+              </div>
+            </div>
+          )}
+
           {placeholderCount > 0 && (
             <div className="flex items-start space-x-3 p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200">
               <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
@@ -90,11 +112,18 @@ export default function ApproveConfirmModal({ modal, onClose, onConfirm }) {
               {previewItems.map((item, idx) => (
                 <div key={item.id || idx} className="px-3 py-2 text-[11px] font-mono text-slate-300 flex items-center justify-between gap-2">
                   <span className="truncate" title={item.dest}>{item.dest}</span>
-                  {isPlaceholderTitle(item.title) && (
-                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] shrink-0">
-                      Placeholder
-                    </span>
-                  )}
+                  <div className="flex items-center space-x-1.5 shrink-0">
+                    {item.dest && destCounts[item.dest] > 1 && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px]">
+                        Duplicate
+                      </span>
+                    )}
+                    {isPlaceholderTitle(item.title) && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px]">
+                        Placeholder
+                      </span>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>

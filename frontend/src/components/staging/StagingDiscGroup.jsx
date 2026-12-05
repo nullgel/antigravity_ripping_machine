@@ -1,5 +1,5 @@
 import React from 'react';
-import { Sparkles, Check, ListOrdered, Clapperboard, Tv, X } from 'lucide-react';
+import { Sparkles, Check, ListOrdered, Clapperboard, Tv, X, Copy } from 'lucide-react';
 import OpticalDiscIcon from '../icons/OpticalDiscIcon';
 import FilmCutIcon from '../icons/FilmCutIcon';
 import { DvdLogoIcon, BluRayLogoIcon, UltraHdLogoIcon } from '../icons/MediaFormatLogos';
@@ -44,6 +44,8 @@ export default function StagingDiscGroup({
   onOpenSplitModal,
   onRequestApprove,
   onDiscard,
+  duplicateMap,
+  onKeepOnlyTrack,
 }) {
   const firstTrack = discTracks[0];
   const isMovieDisc = discTracks.some(t => (t.media_type || '').toLowerCase() === 'movie');
@@ -51,6 +53,7 @@ export default function StagingDiscGroup({
   const show = firstTrack.canonical_show || rawLabel;
   const season = firstTrack.canonical_season || 1;
   const year = firstTrack.year;
+  const discDupCount = discTracks.filter(t => Boolean(duplicateMap?.[t.id])).length;
 
   const fmt = getDiscMediaFormat(firstTrack);
   const is4K = fmt === '4K';
@@ -158,6 +161,12 @@ export default function StagingDiscGroup({
                     </span>
                   )}
                 </div>
+                {discDupCount > 0 && (
+                  <span className="pill-amber" title={`${discDupCount} tracks on this disc match a duplicate episode`}>
+                    <Copy className="w-3 h-3 shrink-0" />
+                    <span>{discDupCount} {discDupCount === 1 ? 'Duplicate' : 'Duplicates'}</span>
+                  </span>
+                )}
               </div>
               <p className={`text-xs font-medium ${
                 is4K ? 'text-sky-400' : isBd ? 'text-blue-400' : isDvd ? 'text-purple-400' : 'text-orange-400'
@@ -471,6 +480,8 @@ export default function StagingDiscGroup({
               onDiscard={onDiscard}
               onRequestApprove={onRequestApprove}
               onOpenSplitModal={onOpenSplitModal ? () => onOpenSplitModal(track, discTracks) : undefined}
+              duplicateInfo={duplicateMap?.[track.id] || null}
+              onKeepOnlyTrack={onKeepOnlyTrack}
             />
           );
         })}

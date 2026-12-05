@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Sparkles, CheckCheck, ListOrdered } from 'lucide-react';
+import { Sparkles, CheckCheck, ListOrdered, Copy } from 'lucide-react';
 import MovieTicketIcon from './icons/MovieTicketIcon';
 import SplitTrackModal from './SplitTrackModal';
 import ApproveConfirmModal from './staging/ApproveConfirmModal';
@@ -11,6 +11,7 @@ import {
   formatDestinationPreview,
   getDiscMediaFormat,
   groupAndDeduplicateTracks,
+  computeDuplicateTracksMap,
 } from '../utils/stagingHelpers';
 
 export { sanitizeFilename, combineEpisodeTitles, formatDestinationPreview };
@@ -47,6 +48,7 @@ export default function StagingQueue({
   const [bulkApproveScope, setBulkApproveScope] = useState(null);
   const [splittingDisc, setSplittingDisc] = useState(null);
   const [confirmApproveModal, setConfirmApproveModal] = useState(null);
+  const [showDuplicatesOnly, setShowDuplicatesOnly] = useState(false);
   const frozenTracksRef = React.useRef({});
 
   const triggerReidentify = async ({ scope, useAi, groupKey = null, discLabel = null, jobId = null, trackId = null }) => {
@@ -90,6 +92,7 @@ export default function StagingQueue({
   const { discs, jobsByLabel } = groupAndDeduplicateTracks(tracks);
   const allUniqueTracks = Object.values(discs).flatMap(list => list);
   const totalUniqueTracks = allUniqueTracks.length;
+  const { duplicateMap, duplicateTrackCount, duplicateEpisodeCount } = computeDuplicateTracksMap(allUniqueTracks);
   const isAnyExporting = Boolean(isBulkApproving || (exportProgress && !exportProgress.is_complete));
   const isQueueBusy = Boolean(isReidentifying || isAnyExporting);
   const isGlobalExporting = Boolean(
@@ -272,6 +275,25 @@ export default function StagingQueue({
     }
   };
 
+  const handleKeepOnlyTrack = async (keepTrack, peerTracks) => {
+    if (!onDiscard || !keepTrack) return;
+    const targets = (peerTracks || []).filter(p => p?.id && p.id !== keepTrack.id);
+    if (targets.length === 0) return;
+
+    const keepDesc = `Track #${(keepTrack.track_index || 0) + 1} (${keepTrack.canonical_title || keepTrack.raw_filename || keepTrack.id})`;
+    const peerDesc = targets
+      .map(p => `Track #${(p.track_index || 0) + 1}${p.disc_label && p.disc_label !== keepTrack.disc_label ? ` on ${p.disc_label}` : ''}`)
+      .join(', ');
+
+    if (!window.confirm(`Keep ${keepDesc} and discard ${targets.length} duplicate ${targets.length === 1 ? 'track' : 'tracks'} (${peerDesc}) from staging?`)) {
+      return;
+    }
+
+    for (const peer of targets) {
+      await onDiscard(peer.id);
+    }
+  };
+
   return (
     <section className="bg-surface-900/90 border border-slate-800/90 rounded-2xl p-5 shadow-xl backdrop-blur-sm space-y-4">
       {/* Global Queue Header */}
@@ -281,7 +303,7 @@ export default function StagingQueue({
             <MovieTicketIcon className="w-5 h-5 text-brown-400" />
           </div>
           <div>
-            <div className="flex items-center space-x-2">
+            <div className="flex items-center space-x-2 flex-wrap gap-y-1">
               <h2 className="text-base font-bold text-white tracking-wide">Review & Staging Queue</h2>
               <span className="pill-neutral">
                 {totalUniqueTracks} {totalUniqueTracks === 1 ? 'track' : 'tracks'}{(() => {
@@ -290,6 +312,23 @@ export default function StagingQueue({
                   return formatted ? ` • ${formatted}` : '';
                 })()}
               </span>
+              {duplicateTrackCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowDuplicatesOnly(prev => !prev)}
+                  className={showDuplicatesOnly
+                    ? 'pill-amber bg-amber-500/30 border-amber-400/70 text-amber-200 cursor-pointer'
+                    : 'pill-amber hover:bg-amber-500/25 cursor-pointer'
+                  }
+                  title="Toggle filtering to show only duplicate episode/movie matches"
+                >
+                  <Copy className="w-3 h-3 shrink-0" />
+                  <span>
+                    {duplicateTrackCount} Duplicate {duplicateTrackCount === 1 ? 'Track' : 'Tracks'} ({duplicateEpisodeCount} {duplicateEpisodeCount === 1 ? 'ep' : 'eps'})
+                    {showDuplicatesOnly ? ' • Showing Only' : ''}
+                  </span>
+                </button>
+              )}
             </div>
             <p className="text-xs text-slate-400">
               {Object.keys(discs).length} {Object.keys(discs).length === 1 ? 'disc' : 'discs'} ready for Plex library export
@@ -468,14 +507,20 @@ export default function StagingQueue({
       {/* Discs Groups Enclosed Inside the Queue Container */}
       <div className="space-y-4 pt-1">
         {Object.entries(discs).map(([groupKey, discTracks]) => {
-          const rawLabel = discTracks[0]?.disc_label || 'Unlabeled Disc';
+          const visibleTracks = showDuplicatesOnly && duplicateTrackCount > 0
+            ? discTracks.filter(t => Boolean(duplicateMap[t.id]))
+            : discTracks;
+          if (visibleTracks.length === 0) return null;
+          const rawLabel = visibleTracks[0]?.disc_label || 'Unlabeled Disc';
           const isMultiJob = (jobsByLabel[rawLabel]?.size || 0) > 1;
           return (
             <StagingDiscGroup
               key={groupKey}
               groupKey={groupKey}
-              discTracks={discTracks}
+              discTracks={visibleTracks}
               isMultiJob={isMultiJob}
+              duplicateMap={duplicateMap}
+              onKeepOnlyTrack={onDiscard ? handleKeepOnlyTrack : undefined}
               startEpVal={discStartEps[groupKey]}
               onStartEpChange={(k, val) => setDiscStartEps(prev => ({ ...prev, [k]: val }))}
               movieFormState={discMovieForms[groupKey]}

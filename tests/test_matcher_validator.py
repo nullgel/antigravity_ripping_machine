@@ -137,3 +137,24 @@ def test_full_paired_episode_beats_single_segment_cut():
     assert validated[3]["status"] == "staged"
     assert validated[3]["episode"] == 3
 
+
+def test_same_length_duplicate_episodes_kept_staged_for_user_review():
+    tracks = [
+        {"id": "t01", "track_index": 0, "duration_seconds": 710, "thumbnail_path": None},
+        {"id": "t02", "track_index": 1, "duration_seconds": 708, "thumbnail_path": None},
+    ]
+    results = [
+        {"track_id": "t01", "status": "staged", "season": 1, "episode": 2, "title": "Up All Night", "media_type": "tv"},
+        {"track_id": "t02", "status": "staged", "season": 1, "episode": 2, "title": "Up All Night", "media_type": "tv"},
+    ]
+    validated = deduplicate_and_validate_disc_tracks(tracks, results)
+    assert validated[0]["status"] == "staged"
+    assert validated[0]["episode"] == 2
+    assert validated[0]["title"] == "Up All Night"
+    assert "Duplicate episode match" in validated[0]["reasoning"]
+
+    assert validated[1]["status"] == "staged"
+    assert validated[1]["episode"] == 2
+    assert validated[1]["title"] == "Up All Night"
+    assert "Duplicate episode match" in validated[1]["reasoning"]
+

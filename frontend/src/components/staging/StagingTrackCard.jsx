@@ -1,11 +1,11 @@
 import React from 'react';
 import {
-  Sparkles, Check, Edit2, HelpCircle, ListOrdered, Trash2, Clapperboard, Tv, Folder, Save, X, AlertTriangle
+  Sparkles, Check, Edit2, HelpCircle, ListOrdered, Trash2, Clapperboard, Tv, Folder, Save, X, AlertTriangle, Copy
 } from 'lucide-react';
 import FilmCutIcon from '../icons/FilmCutIcon';
 import ThumbnailScrubber from '../ThumbnailScrubber';
 import { formatFileSize } from '../../utils/formatters';
-import { formatDestinationPreview } from '../../utils/stagingHelpers';
+import { formatDestinationPreview, formatTrackDuration } from '../../utils/stagingHelpers';
 
 function getConfidenceBadge(confidence, isMulti = false) {
   if (isMulti) {
@@ -64,6 +64,8 @@ export default function StagingTrackCard({
   onDiscard,
   onRequestApprove,
   onOpenSplitModal,
+  duplicateInfo,
+  onKeepOnlyTrack,
 }) {
   const isMovieTrack = (track.media_type || '').toLowerCase() === 'movie';
   const matchesTrackReidentify = Boolean(
@@ -93,12 +95,15 @@ export default function StagingTrackCard({
   };
 
   const isMulti = !!track.second_episode || track.reasoning?.includes('Double-length') || track.canonical_title?.includes('Farpoint');
+  const trackDurStr = formatTrackDuration(track.duration_seconds);
 
   return (
     <div
       className={`border transition rounded-xl p-4 flex flex-col justify-between ${
         isTrackExporting
           ? 'bg-slate-950/40 border-slate-800/50 opacity-50 grayscale pointer-events-none select-none'
+          : duplicateInfo
+          ? 'bg-amber-950/15 border-amber-500/50 hover:border-amber-400/70'
           : 'bg-slate-950/60 border-slate-800/90 hover:border-slate-700'
       }`}
     >
@@ -142,6 +147,22 @@ export default function StagingTrackCard({
                 >
                   Track #{track.track_index + 1}
                 </span>
+                {duplicateInfo && (
+                  <>
+                    {trackDurStr && (
+                      <span className="text-[11px] font-mono text-slate-400 shrink-0">
+                        {trackDurStr}
+                      </span>
+                    )}
+                    <span
+                      className="pill-amber"
+                      title={`Duplicates ${duplicateInfo.collisionLabels.join(', ')} with ${duplicateInfo.peers.map(p => `Track #${(p.track_index || 0) + 1}`).join(', ')}`}
+                    >
+                      <Copy className="w-3 h-3 shrink-0" />
+                      <span>Duplicate ({duplicateInfo.peers.length + 1}×)</span>
+                    </span>
+                  </>
+                )}
               </div>
               {getConfidenceBadge(track.confidence, isMulti)}
             </div>
@@ -394,6 +415,33 @@ export default function StagingTrackCard({
             )}
           </div>
         </div>
+
+        {duplicateInfo && !isEditing && (
+          <div className="mt-2.5 flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px]">
+            <div className="min-w-0 text-amber-200/90 leading-snug">
+              <span className="font-semibold text-amber-300">{duplicateInfo.collisionLabels.join(', ')}</span>
+              <span className="text-amber-200/80"> also on </span>
+              <span className="font-mono text-amber-100">
+                {duplicateInfo.peers.map(p => {
+                  const pDur = formatTrackDuration(p.duration_seconds);
+                  const crossDisc = p.disc_label && p.disc_label !== track.disc_label ? ` (${p.disc_label})` : '';
+                  return `Track #${(p.track_index || 0) + 1}${crossDisc}${pDur ? ` ${pDur}` : ''}`;
+                }).join(', ')}
+              </span>
+            </div>
+            {canDiscard && onKeepOnlyTrack && (
+              <button
+                type="button"
+                disabled={isQueueBusy || isTrackExporting}
+                onClick={() => onKeepOnlyTrack(track, duplicateInfo.peers)}
+                className="shrink-0 px-2 py-1 text-[11px] font-semibold rounded bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 border border-amber-500/40 transition disabled:opacity-40 disabled:cursor-not-allowed"
+                title="Keep this track and discard its duplicate copy from staging"
+              >
+                Keep This
+              </button>
+            )}
+          </div>
+        )}
 
         {track.reasoning && (
           <div className="mt-2.5">

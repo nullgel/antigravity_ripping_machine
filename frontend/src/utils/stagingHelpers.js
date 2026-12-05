@@ -109,7 +109,7 @@ export function groupAndDeduplicateTracks(tracks) {
   }
 
   for (const groupKey in discs) {
-    const seen = new Map();
+    const seenIds = new Set();
     const sorted = [...discs[groupKey]].sort((a, b) => {
       const timeDiff = (b.created_at || '').localeCompare(a.created_at || '');
       if (timeDiff !== 0) return timeDiff;
@@ -118,29 +118,137 @@ export function groupAndDeduplicateTracks(tracks) {
 
     const uniqueTracks = [];
     for (const t of sorted) {
-      const key = t.canonical_episode !== null && t.canonical_episode !== undefined
-        ? `ep_${t.canonical_season || 1}_${t.canonical_episode}`
-        : `track_${t.track_index}_${t.raw_filename}`;
-
-      if (!seen.has(key)) {
-        seen.set(key, true);
-        uniqueTracks.push(t);
-      }
+      if (t.id && seenIds.has(t.id)) continue;
+      if (t.id) seenIds.add(t.id);
+      uniqueTracks.push(t);
     }
 
     uniqueTracks.sort((a, b) => {
-      if (a.canonical_episode && b.canonical_episode) {
+      const hasEpA = a.canonical_episode !== null && a.canonical_episode !== undefined;
+      const hasEpB = b.canonical_episode !== null && b.canonical_episode !== undefined;
+      if (hasEpA && hasEpB) {
         const seasonDiff = (a.canonical_season || 1) - (b.canonical_season || 1);
         if (seasonDiff !== 0) return seasonDiff;
         if (a.canonical_episode !== b.canonical_episode) {
           return a.canonical_episode - b.canonical_episode;
         }
       }
-      return a.track_index - b.track_index;
+      const idxDiff = (a.track_index || 0) - (b.track_index || 0);
+      if (idxDiff !== 0) return idxDiff;
+      return (a.id || '').localeCompare(b.id || '');
     });
 
     discs[groupKey] = uniqueTracks;
   }
 
   return { discs, jobsByLabel };
+}
+
+export function formatTrackDuration(seconds) {
+  const sec = Number(seconds);
+  if (!Number.isFinite(sec) || sec <= 0) return '';
+  const mins = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  if (mins >= 60) {
+    return `${Math.floor(mins / 60)}h ${mins % 60}m`;
+  }
+  return `${mins}:${String(rem).padStart(2, '0')}`;
+}
+
+export function computeDuplicateTracksMap(tracks) {
+  const keyToEntries = new Map();
+  const normShow = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  for (const track of (tracks || [])) {
+    if (!track?.id) continue;
+    const showKey = normShow(track.canonical_show);
+    if (!showKey) continue;
+
+    const mediaType = (track.media_type || 'tv').toLowerCase();
+    const keys = [];
+
+    if (mediaType === 'movie') {
+      const isExtra = Boolean(
+        track.canonical_title &&
+        track.canonical_title !== track.canonical_show &&
+        track.canonical_title.toLowerCase() !== 'movie'
+      );
+      if (!isExtra) {
+        const yearStr = track.year ? ` (${track.year})` : '';
+        keys.push({
+          key: `movie:${showKey}:${track.year || ''}`,
+          label: `${track.canonical_show || ''}${yearStr}`,
+        });
+      }
+    } else {
+      const season = track.canonical_season || 1;
+      const sStr = String(season).padStart(2, '0');
+      if (track.canonical_episode !== null && track.canonical_episode !== undefined) {
+        keys.push({
+          key: `tv:${showKey}:S${season}:E${track.canonical_episode}`,
+          label: `S${sStr}E${String(track.canonical_episode).padStart(2, '0')}`,
+        });
+      }
+      if (track.second_episode !== null && track.second_episode !== undefined) {
+        keys.push({
+          key: `tv:${showKey}:S${season}:E${track.second_episode}`,
+          label: `S${sStr}E${String(track.second_episode).padStart(2, '0')}`,
+        });
+      }
+    }
+
+    for (const { key, label } of keys) {
+      if (!keyToEntries.has(key)) {
+        keyToEntries.set(key, { label, tracksById: new Map() });
+      }
+      keyToEntries.get(key).tracksById.set(track.id, track);
+    }
+  }
+
+  const duplicateMap = {};
+  let duplicateEpisodeCount = 0;
+
+  for (const { label, tracksById } of keyToEntries.values()) {
+    if (tracksById.size < 2) continue;
+    duplicateEpisodeCount += 1;
+    const collidingList = Array.from(tracksById.values());
+
+    for (const track of collidingList) {
+      if (!duplicateMap[track.id]) {
+        duplicateMap[track.id] = {
+          collisionLabels: [],
+          peersById: new Map(),
+        };
+      }
+      const entry = duplicateMap[track.id];
+      if (!entry.collisionLabels.includes(label)) {
+        entry.collisionLabels.push(label);
+      }
+      for (const peer of collidingList) {
+        if (peer.id !== track.id && !entry.peersById.has(peer.id)) {
+          entry.peersById.set(peer.id, peer);
+        }
+      }
+    }
+  }
+
+  for (const id of Object.keys(duplicateMap)) {
+    const entry = duplicateMap[id];
+    const selfTrack = (tracks || []).find(t => t.id === id);
+    const peers = Array.from(entry.peersById.values());
+    const sameDiscPeers = peers.filter(p => p.job_id === selfTrack?.job_id);
+    const crossDiscPeers = peers.filter(p => p.job_id !== selfTrack?.job_id);
+    duplicateMap[id] = {
+      collisionLabels: entry.collisionLabels,
+      peers,
+      sameDiscPeers,
+      crossDiscPeers,
+    };
+  }
+
+  return {
+    duplicateMap,
+    duplicateTrackCount: Object.keys(duplicateMap).length,
+    duplicateEpisodeCount,
+  };
 }

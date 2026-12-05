@@ -208,10 +208,20 @@ def deduplicate_and_validate_disc_tracks(
                 ep_map[key] = (r, t_idx, dur)
             else:
                 logger.warning(
-                    "Duplicate episode collision for S%02dE%02d between Track #%d and Track #%d. Demoting Track #%d.",
-                    s, e, primary_idx, t_idx, t_idx,
+                    "Duplicate episode collision for S%02dE%02d between Track #%d and Track #%d. Keeping both staged for user review.",
+                    s, e, primary_idx, t_idx,
                 )
-                _demote_collision(r, primary_idx, s, e, dur, "dup")
+                note_r = (
+                    f"Duplicate episode match for S{s:02d}E{e:02d} "
+                    f"(also matched by Track #{primary_idx + 1}) — review both copies in Staging and discard the unwanted one."
+                )
+                r["reasoning"] = f"{r['reasoning']} | {note_r}" if r.get("reasoning") else note_r
+                note_p = (
+                    f"Duplicate episode match for S{s:02d}E{e:02d} "
+                    f"(also matched by Track #{t_idx + 1}) — review both copies in Staging and discard the unwanted one."
+                )
+                if note_p not in (primary_r.get("reasoning") or ""):
+                    primary_r["reasoning"] = f"{primary_r['reasoning']} | {note_p}" if primary_r.get("reasoning") else note_p
         else:
             ep_map[key] = (r, t_idx, dur)
 

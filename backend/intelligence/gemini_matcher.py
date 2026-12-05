@@ -115,7 +115,13 @@ class GeminiMatcher:
         claimed_block = ""
         if already_claimed_episodes:
             claimed_lines = "\n".join(f"- {item}" for item in already_claimed_episodes)
-            claimed_block = f"\nEPISODES ALREADY CLAIMED BY EARLIER TRACKS ON THIS DISC (avoid assigning the same episode unless this track is a duplicate cut):\n{claimed_lines}\n"
+            claimed_block = (
+                "\nEPISODES ALREADY CLAIMED BY EARLIER TRACKS ON THIS DISC "
+                "(prefer an unclaimed episode ONLY if the video frames/dialogue match it; "
+                "if this track genuinely shows the exact same episode as an earlier track — e.g., a split segment and a standalone DVD cut — "
+                "assign that exact same season, episode, and title so Staging flags it as a duplicate for user review):\n"
+                f"{claimed_lines}\n"
+            )
 
         prompt = f"""
 You are an expert media library identifier for Plex. Your job is to identify the EXACT title, media type, and episode/movie corresponding to a ripped video track.
