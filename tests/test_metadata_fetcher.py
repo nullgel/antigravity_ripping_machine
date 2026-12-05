@@ -826,4 +826,80 @@ async def test_search_show_skips_short_two_letter_queries(monkeypatch):
         await fetcher.close()
 
 
+@pytest.mark.asyncio
+async def test_metadata_fetcher_strips_html_and_enriches_blank_summaries_from_tmdb(monkeypatch):
+    fetcher = MetadataFetcher(tmdb_api_key="test-tmdb-key")
+
+    class FakeResponse:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    async def fake_get(url, *args, **kwargs):
+        if "api.tvmaze.com/singlesearch/shows" in url:
+            return FakeResponse(200, {
+                "id": 1919,
+                "name": "The Angry Beavers",
+                "premiered": "1997-04-19",
+                "summary": "<p>Beaver brothers.</p>",
+                "type": "Animation",
+                "genres": ["Comedy"],
+                "_embedded": {
+                    "episodes": [
+                        {"season": 3, "number": 42, "name": "Home Loners", "summary": None, "runtime": 12},
+                        {"season": 3, "number": 43, "name": "Ugly Roomers", "summary": "<p>Separate bedrooms.</p>", "runtime": 12},
+                    ]
+                },
+            })
+        if "api.themoviedb.org/3/search/tv" in url:
+            return FakeResponse(200, {
+                "results": [{"id": 9901, "name": "The Angry Beavers", "first_air_date": "1997-04-19"}]
+            })
+        if "api.themoviedb.org/3/tv/9901/season/3" in url:
+            return FakeResponse(200, {
+                "episodes": [
+                    {"episode_number": 42, "overview": "Dag and Norb think the other left the dam."},
+                    {"episode_number": 43, "overview": "Alternate TMDB overview."},
+                ]
+            })
+        return FakeResponse(404, {})
+
+    monkeypatch.setattr(fetcher.client, "get", fake_get)
+    try:
+        info = await fetcher.search_show("The Angry Beavers")
+        assert info is not None
+        assert info["summary"] == "Beaver brothers."
+        # S03E01/E02 normalized inside season 3 as 1,2 because mock TVMaze only had 2 episodes;
+        # verify _build_show_info cleaned HTML and blank ep got TMDB overview
+        clean_only = fetcher._build_show_info({
+            "id": 1919,
+            "name": "Test Show",
+            "premiered": "1997-04-19",
+            "summary": "<p>Top</p>",
+            "_embedded": {"episodes": [
+                {"season": 3, "number": 1, "name": "Home Loners", "summary": "", "runtime": 12},
+                {"season": 3, "number": 2, "name": "Ugly Roomers", "summary": "<p>Separate bedrooms.</p>", "runtime": 12},
+            ]},
+        })
+        assert clean_only["episodes"][1]["summary"] == "Separate bedrooms."
+        # Make season episode match TMDB episode_number directly
+        show_info = {
+            "title": "The Angry Beavers",
+            "year": 1997,
+            "episodes": [
+                {"season": 3, "episode": 42, "title": "Home Loners", "summary": ""},
+                {"season": 3, "episode": 43, "title": "Ugly Roomers", "summary": "Separate bedrooms."},
+            ],
+        }
+        await fetcher._enrich_missing_summaries_from_tmdb(show_info)
+        assert show_info["episodes"][0]["summary"] == "Dag and Norb think the other left the dam."
+        assert show_info["episodes"][1]["summary"] == "Separate bedrooms."
+    finally:
+        await fetcher.close()
+
+
+
 

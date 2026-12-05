@@ -277,7 +277,12 @@ async def test_extract_title_card_frames_duration_tiers(tmp_path):
         with patch.object(ma, "get_duration", new=AsyncMock(return_value=388)):
             seen_ss.clear()
             await ma.extract_title_card_frames(vid, tmp_path / "out1")
-            assert seen_ss == [18, 45, 90, 180, 270]
+            assert seen_ss == [8, 20, 42, 60, 150, 320]
+
+        with patch.object(ma, "get_duration", new=AsyncMock(return_value=715)):
+            seen_ss.clear()
+            await ma.extract_title_card_frames(vid, tmp_path / "out_short")
+            assert seen_ss == [8, 20, 42, 60, 150, 320]
 
         with patch.object(ma, "get_duration", new=AsyncMock(return_value=1320)):
             seen_ss.clear()
@@ -358,6 +363,60 @@ async def test_match_tracks_batch_dynamic_catalog_resolver():
     assert seen_calls[0]["canonical_episodes"] == []
     assert seen_calls[1]["show_hint"] == "The Angry Beavers"
     assert seen_calls[1]["canonical_episodes"] == resolved_catalog
+
+
+@pytest.mark.asyncio
+async def test_match_track_masks_split_placeholder_filenames_and_includes_plot_in_claimed():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    assert GeminiMatcher._sanitize_raw_filename_for_prompt("9aac8332_t02_s01e06.mkv") == (
+        "Split segment (pre-match placeholder filename omitted)"
+    )
+    assert GeminiMatcher._sanitize_raw_filename_for_prompt("B1_t00.mkv") == "B1_t00.mkv"
+
+    matcher = GeminiMatcher(api_key="")
+    matcher.api_key = "test-key"
+    matcher.model_name = "gemini-4-hydrogen"
+    matcher.client = MagicMock()
+    matcher.client.models.generate_content.side_effect = [
+        SimpleNamespace(
+            text='{"media_type": "tv", "show_title": "The Angry Beavers", "season": 3, "episode": 42, '
+                 '"episode_title": "Home Loners", "confidence": 0.98, "is_multi_segment": false, '
+                 '"reasoning": "Both think the other left the dam."}'
+        ),
+        SimpleNamespace(
+            text='{"media_type": "tv", "show_title": "The Angry Beavers", "season": 3, "episode": 43, '
+                 '"episode_title": "Ugly Roomers", "confidence": 0.98, "is_multi_segment": false, '
+                 '"reasoning": "They build separate bedrooms."}'
+        ),
+    ]
+
+    catalog = [
+        {"season": 3, "episode": 42, "title": "Home Loners", "runtime": 12, "summary": ""},
+        {"season": 3, "episode": 43, "title": "Ugly Roomers", "runtime": 12, "summary": "<p>Beavers build separate rooms.</p>"},
+    ]
+
+    results = await matcher.match_tracks_batch(
+        show_hint="The Angry Beavers",
+        season_hint=3,
+        tracks=[
+            {"track_id": "t1", "track_index": 0, "duration_seconds": 708, "raw_filename": "5b898175_t01_s03e10.mkv"},
+            {"track_id": "t2", "track_index": 1, "duration_seconds": 716, "raw_filename": "C1_t06.mkv"},
+        ],
+        canonical_episodes=catalog,
+    )
+
+    assert [r.episode for r in results] == [42, 43]
+    prompt_1 = matcher.client.models.generate_content.call_args_list[0].kwargs["contents"][0]
+    prompt_2 = matcher.client.models.generate_content.call_args_list[1].kwargs["contents"][0]
+    assert "s03e10" not in prompt_1
+    assert "IMPORTANT FILENAME GUARD" in prompt_1
+    assert "Home Loners' (Runtime: 12m)\n" in prompt_1
+    assert "- Summary: Beavers build separate rooms." in prompt_1
+    assert "Both think the other left the dam." in prompt_2
+    assert "DO NOT reuse the claimed episode" in prompt_2
+
 
 
 

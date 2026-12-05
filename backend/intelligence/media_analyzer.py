@@ -75,17 +75,20 @@ class MediaAnalyzer:
         """
         Extracts candidate frames around typical title card & main-body timestamps.
         - For 45-60 min dramas (>= 2200s): samples at [60, 180, 300, 600, 900]
-        - For 20-30 min episodes (700-2199s): skips 0-35s opening recap territory and samples at [45, 75, 120, 240, 420]
-        - For 6-11 min shorts/cartoons (< 700s): captures the early title card plus main-body frames at [18, 45, 90, 180, 270]
+        - For 16-36 min episodes (960-2199s): skips 0-35s opening recap territory and samples at [45, 75, 120, 240, 420]
+        - For 6-15 min shorts/cartoons (< 960s): captures both Part-2 immediate title cards (8s/20s)
+          and Part-1 post-theme title cards (42s/60s) plus main-body scenes at [8, 20, 42, 60, 150, 320]
         """
         output_dir.mkdir(parents=True, exist_ok=True)
         dur = await self.get_duration(video_path)
         if dur >= 2200:
             timestamps = [60, 180, 300, 600, 900]
-        elif dur >= 700:
+        elif dur >= 960:
             timestamps = [45, 75, 120, 240, 420]
         else:
-            timestamps = [18, 45, 90, 180, 270]
+            timestamps = [8, 20, 42, 60, 150, 320]
+        if dur > 0:
+            timestamps = [ts for ts in timestamps if ts < dur - 2] or [max(1, dur // 3)]
 
         extracted_images = []
 

@@ -275,7 +275,7 @@ class MetadataFetcher:
                 "season": ep["season"],
                 "episode": ep["number"],
                 "title": ep.get("name") or "",
-                "summary": ep.get("summary") or "",
+                "summary": re.sub(r'<[^>]+>', '', ep.get("summary") or "").strip(),
                 "runtime": ep.get("runtime") or 0
             }
             for ep in data.get("_embedded", {}).get("episodes", [])
@@ -291,12 +291,69 @@ class MetadataFetcher:
             "id": data["id"],
             "title": data["name"],
             "year": int(data["premiered"].split("-")[0]) if data.get("premiered") else None,
-            "summary": data.get("summary") or "",
+            "summary": re.sub(r'<[^>]+>', '', data.get("summary") or "").strip(),
             "type": show_type,
             "genres": genres,
             "is_animated": is_anim,
             "episodes": normalized_eps
         }
+
+    async def _enrich_missing_summaries_from_tmdb(self, show_info: dict) -> None:
+        """Populates blank TVMaze episode summaries from TMDB when a TMDB API key is configured."""
+        eps = (show_info or {}).get("episodes") or []
+        if not self.tmdb_api_key or not eps:
+            return
+        empty_count = sum(1 for ep in eps if not (ep.get("summary") or "").strip())
+        if empty_count * 2 < len(eps):
+            return
+
+        try:
+            title = show_info.get("title") or ""
+            year = show_info.get("year")
+            if not title:
+                return
+            search_url = (
+                f"https://api.themoviedb.org/3/search/tv"
+                f"?api_key={self.tmdb_api_key}&query={httpx.URL(title).raw_path.decode()}"
+            )
+            res = await self.client.get(search_url)
+            if res.status_code != 200:
+                return
+            results = (res.json() or {}).get("results") or []
+            if not results:
+                return
+
+            chosen = results[0]
+            if year:
+                year_str = str(year)
+                for cand in results[:5]:
+                    if str(cand.get("first_air_date") or "").startswith(year_str):
+                        chosen = cand
+                        break
+            tmdb_id = chosen.get("id")
+            if not tmdb_id:
+                return
+
+            seasons = sorted({int(ep["season"]) for ep in eps if ep.get("season")})[:10]
+            overviews: dict[tuple[int, int], str] = {}
+            for s_num in seasons:
+                s_url = f"https://api.themoviedb.org/3/tv/{tmdb_id}/season/{s_num}?api_key={self.tmdb_api_key}"
+                s_res = await self.client.get(s_url)
+                if s_res.status_code != 200:
+                    continue
+                for tep in (s_res.json() or {}).get("episodes") or []:
+                    ep_no = tep.get("episode_number")
+                    ov = (tep.get("overview") or "").strip()
+                    if ep_no is not None and ov:
+                        overviews[(s_num, int(ep_no))] = ov
+
+            for ep in eps:
+                if not (ep.get("summary") or "").strip():
+                    ov = overviews.get((ep.get("season"), ep.get("episode")))
+                    if ov:
+                        ep["summary"] = ov
+        except Exception as err:
+            logger.debug("TMDB episode summary enrichment skipped for '%s': %s", show_info.get("title"), err)
 
     @staticmethod
     def _norm_title_core(text: str) -> str:
@@ -344,6 +401,7 @@ class MetadataFetcher:
                     len(q_norm) >= 4 and difflib.SequenceMatcher(None, q_norm, m_norm).ratio() >= 0.75
                 ):
                     show_info = self._build_show_info(data)
+                    await self._enrich_missing_summaries_from_tmdb(show_info)
                     self._cache[cache_key] = show_info
                     return show_info
                 logger.info(
@@ -366,6 +424,7 @@ class MetadataFetcher:
                         matched_name = data.get("name", "")
                         if self._titles_match(clean_q, matched_name):
                             show_info = self._build_show_info(data)
+                            await self._enrich_missing_summaries_from_tmdb(show_info)
                             self._cache[cache_key] = show_info
                             return show_info
                 except Exception:
@@ -394,6 +453,7 @@ class MetadataFetcher:
                         res2 = await self.client.get(ep_url)
                         if res2.status_code == 200:
                             show_info = self._build_show_info(res2.json(), best_show=best_show)
+                            await self._enrich_missing_summaries_from_tmdb(show_info)
                             self._cache[cache_key] = show_info
                             return show_info
         except Exception as e2:

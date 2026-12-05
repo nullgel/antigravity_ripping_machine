@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 from pydantic import BaseModel, Field
@@ -84,6 +85,15 @@ class GeminiMatcher:
         return parts
 
     @staticmethod
+    def _sanitize_raw_filename_for_prompt(raw_filename: Optional[str]) -> str:
+        """Masks synthetic pre-match `SxxEyy` split filenames so Gemini won't treat guesses as ground truth."""
+        if not raw_filename:
+            return "Unknown"
+        if re.search(r'(?:^|[_\-\s])s\d{1,2}e\d{1,3}(?:e\d{1,3})?(?=\.[a-z0-9]+$|$)', raw_filename, re.IGNORECASE):
+            return "Split segment (pre-match placeholder filename omitted)"
+        return raw_filename
+
+    @staticmethod
     def _format_canonical_episodes(canonical_episodes: list[dict], season_hint: Optional[int]) -> str:
         """Formats canonical episode catalog without dropping late seasons on >120 episode series."""
         if not canonical_episodes:
@@ -98,8 +108,11 @@ class GeminiMatcher:
             title = ep.get("title") or ""
             runtime = ep.get("runtime") or 0
             if not use_compact or (season_hint is not None and ep.get("season") == season_hint):
-                summary = (ep.get("summary") or "")[:100]
-                lines.append(f"S{s_num:02d}E{e_num:02d}: '{title}' (Runtime: {runtime}m) - Summary: {summary}")
+                clean_summary = re.sub(r'<[^>]+>', '', ep.get("summary") or "").strip()
+                if clean_summary:
+                    lines.append(f"S{s_num:02d}E{e_num:02d}: '{title}' (Runtime: {runtime}m) - Summary: {clean_summary[:140]}")
+                else:
+                    lines.append(f"S{s_num:02d}E{e_num:02d}: '{title}' (Runtime: {runtime}m)")
             else:
                 lines.append(f"S{s_num:02d}E{e_num:02d}: '{title}' ({runtime}m)")
         return "\n".join(lines)
@@ -125,15 +138,17 @@ class GeminiMatcher:
 
         # Prepare episode options list
         canon_text = self._format_canonical_episodes(canonical_episodes, season_hint)
+        safe_raw_filename = self._sanitize_raw_filename_for_prompt(raw_filename)
 
         claimed_block = ""
         if already_claimed_episodes:
             claimed_lines = "\n".join(f"- {item}" for item in already_claimed_episodes)
             claimed_block = (
                 "\nEPISODES ALREADY CLAIMED BY EARLIER TRACKS ON THIS DISC "
-                "(prefer an unclaimed episode ONLY if the video frames/dialogue match it; "
-                "if this track genuinely shows the exact same episode as an earlier track — e.g., a split segment and a standalone DVD cut — "
-                "assign that exact same season, episode, and title so Staging flags it as a duplicate for user review):\n"
+                "(ONLY reuse a claimed episode if this track genuinely depicts the EXACT SAME story/title card as that earlier track — "
+                "e.g., a split segment and a standalone DVD cut of the identical episode. "
+                "If the scenes, title card, or plot depict a DIFFERENT story, DO NOT reuse the claimed episode; "
+                "select the distinct unclaimed episode from the catalog that matches this track's plot):\n"
                 f"{claimed_lines}\n"
             )
 
@@ -143,7 +158,7 @@ You are an expert media library identifier for Plex. Your job is to identify the
 CONTEXT:
 - Likely Title / Series: {show_hint}
 - Season Hint: {season_hint if season_hint else 'Unknown (or Movie)'}
-- Raw MKV Filename: {raw_filename if raw_filename else 'Unknown'}
+- Raw MKV Filename: {safe_raw_filename}
 - Track Index on disc: {track_index}
 - Duration: {duration_seconds // 60} minutes ({duration_seconds}s)
 
@@ -156,8 +171,10 @@ SUBTITLE DIALOGUE SAMPLE:
 \"\"\"
 
 INSTRUCTIONS:
-1. Carefully inspect the attached video frame images, character dialogue, raw filename, and duration. Look for title cards, opening credit text, scene clues, and distinctive character dialogue lines.
+1. Carefully inspect the attached video frame images, character dialogue, and duration. Look for title cards, opening credit text, scene clues, and distinctive character dialogue lines.
    - IMPORTANT RECAP GUARD: Multi-part episodes often open with a 30-60s "Previously on..." recap of the prior part. Rely on later main-body frames (2-7m+) and post-opening dialogue rather than opening recap lines.
+   - IMPORTANT FILENAME GUARD: Never trust SxxEyy numbers from filenames — split segments and DVD rips often carry arbitrary pre-match placeholder numbers. Rely strictly on title cards, opening credits, visual scenes, and subtitle dialogue.
+   - NO-SUBTITLE / LOW-CLUE GUARD: If subtitles are unavailable, examine the early title-card frames carefully for episode title text and distinctive visual props/settings rather than guessing by process of elimination.
 2. Determine whether this track is a Feature Film / Standalone Movie ('media_type': 'movie') or a Television Series Episode ('media_type': 'tv').
    - Standalone Movies (e.g. Close Encounters, Star Wars, Matrix, films):
      * Set "media_type": "movie"
@@ -195,8 +212,8 @@ INSTRUCTIONS:
 }}
 """
         try:
-            # Prepare up to 5 image parts (20s, 45s, 75s, 105s, 150s title-card/scene frames)
-            image_parts = self._load_image_parts(title_card_images, max_images=5)
+            # Prepare up to 6 title-card/scene frames
+            image_parts = self._load_image_parts(title_card_images, max_images=6)
 
             if self.client:
                 # google-genai SDK
@@ -773,7 +790,11 @@ INSTRUCTIONS:
                     ep_label = f"S{s_num:02d}E{res.episode:02d}"
                     if res.second_episode:
                         ep_label += f"-E{res.second_episode:02d}"
-                    already_claimed.append(f"{ep_label}: '{res.episode_title}' (Track #{tidx+1})")
+                    raw_reason = (res.reasoning or "").split("| Duplicate episode match")[0].strip()
+                    snippet = re.sub(r'\s+', ' ', raw_reason)[:120].strip()
+                    claimed_entry = f"{ep_label}: '{res.episode_title}' (Track #{tidx+1}"
+                    claimed_entry += f" — {snippet})" if snippet else ")"
+                    already_claimed.append(claimed_entry)
             except Exception as track_err:
                 last_err = track_err
                 logger.warning(
@@ -792,7 +813,6 @@ INSTRUCTIONS:
         logger.info("Gemini per-track matched %d/%d track(s) for '%s'.", len(results), total_tracks, show_hint)
         return results
 
-import re
 import time
 
 _MODEL_CACHE: dict[str, tuple[float, list[dict]]] = {}
