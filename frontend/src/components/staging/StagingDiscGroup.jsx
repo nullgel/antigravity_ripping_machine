@@ -4,7 +4,7 @@ import OpticalDiscIcon from '../icons/OpticalDiscIcon';
 import FilmCutIcon from '../icons/FilmCutIcon';
 import { DvdLogoIcon, BluRayLogoIcon, UltraHdLogoIcon } from '../icons/MediaFormatLogos';
 import { formatFileSize } from '../../utils/formatters';
-import { getDiscMediaFormat } from '../../utils/stagingHelpers';
+import { getDiscMediaFormat, partitionDiscTracksByDuplicates } from '../../utils/stagingHelpers';
 import StagingTrackCard from './StagingTrackCard';
 
 export default function StagingDiscGroup({
@@ -435,8 +435,9 @@ export default function StagingDiscGroup({
       </div>
 
       {/* Track Cards Grid */}
-      <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-4">
-        {discTracks.map(rawTrack => {
+      {(() => {
+        const { duplicateGroups, regularTracks } = partitionDiscTracksByDuplicates(discTracks, duplicateMap);
+        const renderTrackCard = (rawTrack) => {
           const isTrackExporting = Boolean(
             (exportingTrackIds && exportingTrackIds.has(rawTrack.id)) ||
             isDiscExporting ||
@@ -484,8 +485,66 @@ export default function StagingDiscGroup({
               onKeepOnlyTrack={onKeepOnlyTrack}
             />
           );
-        })}
-      </div>
+        };
+
+        return (
+          <div className="p-4 space-y-4">
+            {duplicateGroups.map(group => {
+              const titlePreview = group.episodeTitles.slice(0, 2).join(' / ');
+              return (
+                <div
+                  key={group.id}
+                  className="rounded-xl border border-amber-500/40 bg-amber-950/15 overflow-hidden shadow-sm"
+                >
+                  <div className="flex items-center justify-between flex-wrap gap-2 px-3.5 py-2 bg-amber-500/10 border-b border-amber-500/25">
+                    <div className="flex items-center space-x-2 min-w-0 flex-wrap gap-y-1">
+                      <Copy className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      <span className="text-xs font-mono font-bold text-amber-200">
+                        {group.collisionLabels.join(', ')}
+                      </span>
+                      {titlePreview && (
+                        <span className="text-xs text-slate-200 font-medium truncate max-w-md" title={group.episodeTitles.join(' / ')}>
+                          — "{titlePreview}"
+                        </span>
+                      )}
+                      <span className="pill-amber">
+                        {group.tracks.length} {group.tracks.length === 1 ? 'Copy' : 'Copies'}
+                      </span>
+                      {group.hasCrossDiscPeers && (
+                        <span className="pill-neutral" title="Also matched on another staged disc">
+                          + Other Disc
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[11px] text-amber-200/75">
+                      Compare copies & click Keep This
+                    </span>
+                  </div>
+                  <div className="p-3 grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {group.tracks.map(renderTrackCard)}
+                  </div>
+                </div>
+              );
+            })}
+
+            {regularTracks.length > 0 && (
+              <>
+                {duplicateGroups.length > 0 && (
+                  <div className="flex items-center space-x-2 pt-1">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Other Tracks ({regularTracks.length})
+                    </span>
+                    <div className="h-px flex-1 bg-slate-800/80" />
+                  </div>
+                )}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {regularTracks.map(renderTrackCard)}
+                </div>
+              </>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 }

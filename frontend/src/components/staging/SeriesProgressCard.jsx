@@ -1,0 +1,301 @@
+import React, { useState } from 'react';
+import {
+  Tv,
+  CheckCircle2,
+  AlertCircle,
+  Copy,
+  X,
+  ChevronDown,
+  ChevronUp,
+} from 'lucide-react';
+
+const STATUS_STYLE = {
+  missing: {
+    chip: 'bg-rose-950/25 border-rose-500/35 text-rose-100',
+    badge: 'text-rose-300 bg-rose-500/15 border-rose-500/30',
+    label: () => 'Missing',
+  },
+  duplicate: {
+    chip: 'bg-amber-950/25 border-amber-500/40 text-amber-100',
+    badge: 'text-amber-300 bg-amber-500/20 border-amber-500/40',
+    label: (ep) => `${ep.staged_copies}×`,
+  },
+  staged: {
+    chip: 'bg-emerald-950/20 border-emerald-500/30 text-emerald-100',
+    badge: 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30',
+    label: () => 'Staged',
+  },
+  staged_and_library: {
+    chip: 'bg-cyan-950/20 border-cyan-500/35 text-cyan-100',
+    badge: 'text-cyan-300 bg-cyan-500/15 border-cyan-500/30',
+    label: () => 'Staged + Plex',
+  },
+  library: {
+    chip: 'bg-blue-950/20 border-blue-500/30 text-blue-100',
+    badge: 'text-blue-300 bg-blue-500/15 border-blue-500/30',
+    label: () => 'In Plex',
+  },
+};
+
+export default function SeriesProgressCard({ seriesList }) {
+  const [expandedByShow, setExpandedByShow] = useState({});
+  const [seasonFilterByShow, setSeasonFilterByShow] = useState({});
+
+  if (!seriesList || seriesList.length === 0) {
+    return null;
+  }
+
+  const toggleTarget = (showTitle, target) => {
+    setExpandedByShow(prev => ({
+      ...prev,
+      [showTitle]: prev[showTitle] === target ? null : target,
+    }));
+  };
+
+  const setSeasonFilter = (showTitle, mode) => {
+    setSeasonFilterByShow(prev => ({ ...prev, [showTitle]: mode }));
+  };
+
+  return (
+    <div className="space-y-3 pt-1">
+      {seriesList.map(series => {
+        const showTitle = series.show_title;
+        const total = Math.max(series.total_episodes || 0, 1);
+        const pct = Math.round(((series.covered_episodes || 0) / total) * 100);
+        const stagedPct = Math.min(100, ((series.staged_episodes || 0) / total) * 100);
+        const libOnlyPct = Math.min(Math.max(0, 100 - stagedPct), ((series.library_only_episodes || 0) / total) * 100);
+        const expandedTarget = expandedByShow[showTitle] ?? null;
+        const seasonFilter = seasonFilterByShow[showTitle] || 'all';
+        const isComplete = (series.missing_episodes || 0) === 0;
+
+        let drawerTitle = '';
+        let drawerEpisodes = [];
+        if (expandedTarget === 'missing') {
+          drawerTitle = `Missing Episodes Across All Seasons (${series.missing_episodes})`;
+          drawerEpisodes = (series.seasons || []).flatMap(s =>
+            (s.episodes || []).filter(ep => ep.status === 'missing')
+          );
+        } else if (typeof expandedTarget === 'number') {
+          const activeSeason = (series.seasons || []).find(s => s.season === expandedTarget);
+          if (activeSeason) {
+            drawerTitle = `Season ${activeSeason.season} (${activeSeason.covered_episodes}/${activeSeason.total_episodes})`;
+            drawerEpisodes = seasonFilter === 'missing'
+              ? (activeSeason.episodes || []).filter(ep => ep.status === 'missing')
+              : (activeSeason.episodes || []);
+          }
+        }
+
+        return (
+          <div
+            key={showTitle}
+            className="bg-surface-950/80 border border-slate-800/90 rounded-xl overflow-hidden shadow-md"
+          >
+            {/* Header */}
+            <div className="bg-gradient-to-r from-slate-900/95 via-slate-900/90 to-indigo-950/35 border-b border-slate-800/80 px-5 py-3">
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div className="flex items-center space-x-3 min-w-0">
+                  <div className="p-2 bg-purple-500/15 border border-purple-500/30 rounded-lg text-purple-300 shrink-0">
+                    <Tv className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center space-x-2 flex-wrap gap-y-1">
+                      <span className="text-sm font-bold text-white tracking-wide">
+                        {showTitle}
+                        {series.year ? ` (${series.year})` : ''}
+                      </span>
+                      <span className="pill-purple">Complete Series Tracker</span>
+                      <span className="pill-neutral">
+                        {series.disc_count} {series.disc_count === 1 ? 'Disc' : 'Discs'} Staged
+                      </span>
+                      <span className={isComplete ? 'pill-emerald' : 'pill-sky'}>
+                        {series.covered_episodes}/{series.total_episodes} Episodes ({pct}%)
+                      </span>
+                      {series.missing_episodes > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => toggleTarget(showTitle, 'missing')}
+                          className={`pill-rose cursor-pointer ${expandedTarget === 'missing' ? 'bg-rose-500/30 border-rose-400/70 text-rose-100' : 'hover:bg-rose-500/25'}`}
+                          title="Inspect all missing episodes across every season"
+                        >
+                          <AlertCircle className="w-3 h-3 shrink-0" />
+                          <span>{series.missing_episodes} Missing</span>
+                        </button>
+                      )}
+                      {series.duplicate_episodes > 0 && (
+                        <span className="pill-amber" title="Unique episodes that currently have 2 or more staged copies">
+                          <Copy className="w-3 h-3 shrink-0" />
+                          <span>{series.duplicate_episodes} Dup</span>
+                        </span>
+                      )}
+                      {series.library_episodes > 0 && (
+                        <span className="pill-blue" title="Episodes already exported or present in your Plex TV library">
+                          {series.library_episodes} In Plex
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center space-x-2 shrink-0">
+                  {isComplete ? (
+                    <span className="pill-emerald">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>Complete Series ✓</span>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => toggleTarget(showTitle, 'missing')}
+                      className="flex items-center space-x-1.5 px-2.5 py-1 text-xs font-medium rounded-lg bg-slate-900 hover:bg-slate-800 text-rose-200 border border-rose-500/40 transition"
+                    >
+                      <span>{expandedTarget === 'missing' ? 'Hide Missing' : `View Missing (${series.missing_episodes})`}</span>
+                      {expandedTarget === 'missing' ? (
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Overall Progress Bar (emerald = staged, blue = Plex-only) */}
+              <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden flex mt-2.5" title={`Staged: ${series.staged_episodes} • Plex-only: ${series.library_only_episodes} • Missing: ${series.missing_episodes}`}>
+                {stagedPct > 0 && (
+                  <div
+                    className="h-full bg-emerald-500 transition-all duration-300"
+                    style={{ width: `${stagedPct}%` }}
+                  />
+                )}
+                {libOnlyPct > 0 && (
+                  <div
+                    className="h-full bg-blue-500 transition-all duration-300"
+                    style={{ width: `${libOnlyPct}%` }}
+                  />
+                )}
+              </div>
+            </div>
+
+            {/* Season Pills Strip */}
+            <div className="px-5 py-2.5 flex flex-wrap items-center gap-2 bg-slate-950/40">
+              {(series.seasons || []).map(season => {
+                const isSelected = expandedTarget === season.season;
+                const sComplete = season.missing_episodes === 0;
+                return (
+                  <button
+                    key={season.season}
+                    type="button"
+                    onClick={() => toggleTarget(showTitle, season.season)}
+                    className={`flex items-center space-x-2 px-2.5 py-1 rounded-lg border text-xs font-mono transition ${
+                      isSelected
+                        ? 'bg-slate-800 border-slate-500 text-white shadow-sm'
+                        : sComplete
+                        ? 'bg-emerald-950/20 border-emerald-500/30 text-emerald-200 hover:border-emerald-400/50'
+                        : 'bg-slate-900/80 border-slate-800 text-slate-300 hover:border-slate-600'
+                    }`}
+                    title={`Click to inspect Season ${season.season} episodes`}
+                  >
+                    <span className="font-bold">S{String(season.season).padStart(2, '0')}</span>
+                    <span className="text-slate-400">
+                      {season.covered_episodes}/{season.total_episodes}
+                    </span>
+                    {sComplete ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    ) : (
+                      <span className="text-[10px] text-rose-300 font-semibold">
+                        -{season.missing_episodes}
+                      </span>
+                    )}
+                    {season.duplicate_episodes > 0 && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" title={`${season.duplicate_episodes} duplicate episode(s) in Season ${season.season}`} />
+                    )}
+                  </button>
+                );
+              })}
+              <span className="text-[11px] text-slate-500 ml-auto">
+                Click a season to inspect episodes
+              </span>
+            </div>
+
+            {/* Expandable Episode Drawer */}
+            {expandedTarget !== null && (
+              <div className="border-t border-slate-800/80 bg-slate-950/70 px-5 py-3 space-y-2.5">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div className="flex items-center space-x-2.5 flex-wrap gap-y-1">
+                    <span className="text-xs font-semibold text-white">{drawerTitle}</span>
+                    {typeof expandedTarget === 'number' && (
+                      <div className="inline-flex items-center rounded-md border border-slate-700/80 overflow-hidden text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setSeasonFilter(showTitle, 'all')}
+                          className={`px-2 py-0.5 font-medium transition ${
+                            seasonFilter === 'all' ? 'bg-slate-800 text-white' : 'bg-slate-950 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          All
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSeasonFilter(showTitle, 'missing')}
+                          className={`px-2 py-0.5 font-medium transition ${
+                            seasonFilter === 'missing' ? 'bg-rose-950/60 text-rose-200' : 'bg-slate-950 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          Missing Only
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center space-x-3 text-[10px] font-mono text-slate-400">
+                    <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-emerald-400 inline-block" /><span>Staged</span></span>
+                    <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-blue-400 inline-block" /><span>In Plex</span></span>
+                    <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-amber-400 inline-block" /><span>Duplicate</span></span>
+                    <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-rose-400 inline-block" /><span>Missing</span></span>
+                    <button
+                      type="button"
+                      onClick={() => toggleTarget(showTitle, expandedTarget)}
+                      className="p-0.5 text-slate-400 hover:text-white rounded"
+                      title="Close episode drawer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {drawerEpisodes.length === 0 ? (
+                  <p className="text-xs text-slate-400 py-2">
+                    No missing episodes in this view.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 max-h-72 overflow-y-auto custom-scrollbar pr-1">
+                    {drawerEpisodes.map(ep => {
+                      const st = STATUS_STYLE[ep.status] || STATUS_STYLE.missing;
+                      const epCode = `S${String(ep.season).padStart(2, '0')}E${String(ep.episode).padStart(2, '0')}`;
+                      const discHint = ep.disc_labels?.length ? ` • Discs: ${ep.disc_labels.join(', ')}` : '';
+                      return (
+                        <div
+                          key={epCode}
+                          className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs ${st.chip}`}
+                          title={`${epCode} - ${ep.title}${discHint}`}
+                        >
+                          <div className="flex items-center space-x-2 min-w-0">
+                            <span className="font-mono font-bold text-[11px] shrink-0 opacity-90">{epCode}</span>
+                            <span className="truncate text-[11px]">{ep.title}</span>
+                          </div>
+                          <span className={`px-1.5 py-0.5 rounded border text-[10px] font-mono font-semibold shrink-0 ${st.badge}`}>
+                            {st.label(ep)}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}

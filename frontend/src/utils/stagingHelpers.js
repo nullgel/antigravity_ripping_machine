@@ -296,3 +296,103 @@ export function isTrackAiMatched(track) {
   if (!reasoningLow) return false;
   return !NON_AI_REASONING_MARKERS.some(marker => reasoningLow.includes(marker));
 }
+
+export function partitionDiscTracksByDuplicates(discTracks, duplicateMap) {
+  const ordered = discTracks || [];
+  if (ordered.length === 0) {
+    return { duplicateGroups: [], regularTracks: [] };
+  }
+
+  const orderIndex = new Map();
+  const byId = new Map();
+  ordered.forEach((t, idx) => {
+    if (t?.id) {
+      byId.set(t.id, t);
+      orderIndex.set(t.id, idx);
+    }
+  });
+
+  // Build symmetric adjacency map of same-disc duplicate peers present on this disc card
+  const adj = new Map();
+  for (const t of ordered) {
+    if (!t?.id) continue;
+    const peers = duplicateMap?.[t.id]?.sameDiscPeers || [];
+    for (const peer of peers) {
+      if (!peer?.id || peer.id === t.id || !byId.has(peer.id)) continue;
+      if (!adj.has(t.id)) adj.set(t.id, new Set());
+      if (!adj.has(peer.id)) adj.set(peer.id, new Set());
+      adj.get(t.id).add(peer.id);
+      adj.get(peer.id).add(t.id);
+    }
+  }
+
+  const visited = new Set();
+  const duplicateGroups = [];
+  const groupedIds = new Set();
+
+  for (const t of ordered) {
+    if (!t?.id || visited.has(t.id)) continue;
+    const neighbors = adj.get(t.id);
+    if (!neighbors || neighbors.size === 0) continue;
+
+    // BFS connected component so overlapping 2-part / split duplicates group together
+    const component = [];
+    const queue = [t.id];
+    visited.add(t.id);
+    while (queue.length > 0) {
+      const currId = queue.shift();
+      component.push(byId.get(currId));
+      for (const nextId of (adj.get(currId) || [])) {
+        if (!visited.has(nextId)) {
+          visited.add(nextId);
+          queue.push(nextId);
+        }
+      }
+    }
+
+    if (component.length < 2) continue;
+    component.sort((a, b) => (orderIndex.get(a.id) ?? 0) - (orderIndex.get(b.id) ?? 0));
+    component.forEach(item => groupedIds.add(item.id));
+
+    const labelCounts = new Map();
+    const titles = [];
+    const seenTitles = new Set();
+    let hasCrossDiscPeers = false;
+
+    for (const item of component) {
+      const info = duplicateMap?.[item.id];
+      if ((info?.crossDiscPeers?.length || 0) > 0) {
+        hasCrossDiscPeers = true;
+      }
+      for (const lbl of (info?.collisionLabels || [])) {
+        labelCounts.set(lbl, (labelCounts.get(lbl) || 0) + 1);
+      }
+      for (const rawTitle of [item.canonical_title, item.second_title]) {
+        const cleanTitle = (rawTitle || '').trim();
+        if (!cleanTitle || isPlaceholderTitle(cleanTitle)) continue;
+        const low = cleanTitle.toLowerCase();
+        if (!seenTitles.has(low)) {
+          seenTitles.add(low);
+          titles.push(cleanTitle);
+        }
+      }
+    }
+
+    const sharedLabels = Array.from(labelCounts.entries())
+      .filter(([, count]) => count >= 2)
+      .map(([lbl]) => lbl);
+    const collisionLabels = (sharedLabels.length > 0 ? sharedLabels : Array.from(labelCounts.keys()))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+    duplicateGroups.push({
+      id: `dup_${component.map(item => item.id).join('_')}`,
+      tracks: component,
+      collisionLabels,
+      episodeTitles: titles,
+      hasCrossDiscPeers,
+    });
+  }
+
+  const regularTracks = ordered.filter(t => !t?.id || !groupedIds.has(t.id));
+  return { duplicateGroups, regularTracks };
+}

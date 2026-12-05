@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Sparkles, CheckCheck, ListOrdered, Copy } from 'lucide-react';
 import MovieTicketIcon from './icons/MovieTicketIcon';
 import SplitTrackModal from './SplitTrackModal';
 import ApproveConfirmModal from './staging/ApproveConfirmModal';
 import AiMatchAllModal from './staging/AiMatchAllModal';
+import SeriesProgressCard from './staging/SeriesProgressCard';
 import StagingDiscGroup from './staging/StagingDiscGroup';
 import { formatFileSize } from '../utils/formatters';
 import {
@@ -51,7 +52,44 @@ export default function StagingQueue({
   const [confirmApproveModal, setConfirmApproveModal] = useState(null);
   const [isAiMatchAllModalOpen, setIsAiMatchAllModalOpen] = useState(false);
   const [showDuplicatesOnly, setShowDuplicatesOnly] = useState(false);
+  const [seriesProgress, setSeriesProgress] = useState([]);
   const frozenTracksRef = React.useRef({});
+
+  const tvSignature = useMemo(() => {
+    return (tracks || [])
+      .filter(t => (t?.media_type || 'tv').toLowerCase() !== 'movie')
+      .map(t => `${t.id}|${t.canonical_show || ''}|${t.canonical_season || ''}|${t.canonical_episode ?? ''}|${t.second_episode ?? ''}|${t.disc_label || ''}`)
+      .sort()
+      .join(';');
+  }, [tracks]);
+
+  useEffect(() => {
+    if (!tvSignature) {
+      setSeriesProgress([]);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch('/api/staging/series-progress', { signal: controller.signal });
+        if (res.ok) {
+          const data = await res.json();
+          if (!controller.signal.aborted && Array.isArray(data)) {
+            setSeriesProgress(data);
+          }
+        }
+      } catch (err) {
+        if (err?.name !== 'AbortError') {
+          console.error('Failed to load staging series progress:', err);
+        }
+      }
+    }, 200);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [tvSignature]);
 
   const triggerReidentify = async ({ scope, useAi, groupKey = null, discLabel = null, jobId = null, trackId = null, onlyUnmatched = null }) => {
     if (!onReidentify) return;
@@ -497,6 +535,9 @@ export default function StagingQueue({
           })()}
         </div>
       </div>
+
+      {/* Complete Series / Box Set Progress Cards */}
+      <SeriesProgressCard seriesList={seriesProgress} />
 
       {/* Discs Groups Enclosed Inside the Queue Container */}
       <div className="space-y-4 pt-1">

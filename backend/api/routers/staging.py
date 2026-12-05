@@ -1,4 +1,5 @@
 import asyncio
+from collections import Counter
 import logging
 import os
 import re
@@ -420,6 +421,244 @@ async def get_show_episodes(show: str, season: Optional[int] = None):
     """Returns canonical episode list for a show and season from TVMaze."""
     episodes = await _api().metadata_fetcher.get_canonical_episodes(show, season)
     return episodes
+
+
+_SERIES_YEAR_RE = re.compile(r'\s*\(\d{4}\)\s*$')
+_LIB_EP_RE = re.compile(r'[Ss](\d{1,2})[Ee](\d{1,3})(?:[-Ee]+(\d{1,3}))?')
+_IGNORED_SERIES_KEYS = {"unknown", "unknownshow", "disc", "dvd", "bluray"}
+
+
+def _norm_series_key(name: str) -> str:
+    """Normalizes a series title for matching across staging, DB exports, and Plex folders."""
+    cleaned = _SERIES_YEAR_RE.sub("", (name or "").strip()).lower()
+    if cleaned.startswith("the "):
+        cleaned = cleaned[4:]
+    return re.sub(r'[^a-z0-9]', '', cleaned)
+
+
+def _scan_library_episodes_for_show(media_dir: Path, show_keys: set[str]) -> set[tuple[int, int]]:
+    """Scans `<media_dir>/Television/<Show>` for existing Plex episode files as `(season, ep)`."""
+    found: set[tuple[int, int]] = set()
+    try:
+        tv_root = Path(media_dir) / "Television"
+        if not tv_root.is_dir():
+            return found
+        for child in tv_root.iterdir():
+            if not child.is_dir() or _norm_series_key(child.name) not in show_keys:
+                continue
+            for root_path, _dirs, files in os.walk(child):
+                for fname in files:
+                    if not fname.lower().endswith((".mkv", ".mp4")):
+                        continue
+                    m = _LIB_EP_RE.search(fname)
+                    if not m:
+                        continue
+                    season = int(m.group(1))
+                    ep1 = int(m.group(2))
+                    found.add((season, ep1))
+                    if m.group(3):
+                        ep2 = int(m.group(3))
+                        if ep1 < ep2 and (ep2 - ep1) <= 4:
+                            for e_num in range(ep1 + 1, ep2 + 1):
+                                found.add((season, e_num))
+    except Exception as exc:
+        logger.debug("Library TV scan skipped for %s: %s", show_keys, exc)
+    return found
+
+
+def _build_series_progress_summary(
+    canonical_title: str,
+    show_info: dict,
+    group_tracks: list[dict],
+    library_eps: set[tuple[int, int]],
+) -> dict:
+    """Computes season-by-season staged/library/missing/duplicate episode breakdown."""
+    staged_counts: Counter[tuple[int, int]] = Counter()
+    disc_labels_by_ep: dict[tuple[int, int], set[str]] = {}
+    distinct_discs = {
+        t.get("job_id") or t.get("disc_label") or t.get("id")
+        for t in group_tracks
+    }
+
+    for t in group_tracks:
+        s_num = t.get("canonical_season") or 1
+        ep_nums = list(dict.fromkeys(
+            e for e in (t.get("canonical_episode"), t.get("second_episode")) if e is not None
+        ))
+        label = (t.get("disc_label") or "").strip()
+        for e_num in ep_nums:
+            key = (s_num, e_num)
+            staged_counts[key] += 1
+            if label:
+                disc_labels_by_ep.setdefault(key, set()).add(label)
+
+    by_season: dict[int, list[dict]] = {}
+    for ep in show_info.get("episodes", []):
+        s_num = ep.get("season")
+        e_num = ep.get("episode")
+        if s_num is None or e_num is None or s_num < 1:
+            continue
+        by_season.setdefault(s_num, []).append(ep)
+
+    seasons_out = []
+    total_eps = 0
+    covered_eps = 0
+    staged_eps = 0
+    library_eps_count = 0
+    library_only_eps = 0
+    missing_eps = 0
+    dup_eps = 0
+
+    for s_num in sorted(by_season):
+        s_eps = sorted(by_season[s_num], key=lambda item: item["episode"])
+        ep_entries = []
+        s_covered = s_staged = s_lib = s_lib_only = s_missing = s_dup = 0
+
+        for ep in s_eps:
+            e_num = ep["episode"]
+            copies = staged_counts.get((s_num, e_num), 0)
+            in_lib = (s_num, e_num) in library_eps
+
+            if copies >= 2:
+                status = "duplicate"
+                s_dup += 1
+            elif copies == 1 and in_lib:
+                status = "staged_and_library"
+            elif copies == 1:
+                status = "staged"
+            elif in_lib:
+                status = "library"
+            else:
+                status = "missing"
+                s_missing += 1
+
+            if copies >= 1:
+                s_staged += 1
+            if in_lib:
+                s_lib += 1
+                if copies == 0:
+                    s_lib_only += 1
+            if copies >= 1 or in_lib:
+                s_covered += 1
+
+            ep_entries.append({
+                "season": s_num,
+                "episode": e_num,
+                "title": ep.get("title") or f"Episode {e_num}",
+                "status": status,
+                "staged_copies": copies,
+                "in_library": in_lib,
+                "disc_labels": sorted(disc_labels_by_ep.get((s_num, e_num), set())),
+            })
+
+        total_eps += len(s_eps)
+        covered_eps += s_covered
+        staged_eps += s_staged
+        library_eps_count += s_lib
+        library_only_eps += s_lib_only
+        missing_eps += s_missing
+        dup_eps += s_dup
+
+        seasons_out.append({
+            "season": s_num,
+            "total_episodes": len(s_eps),
+            "covered_episodes": s_covered,
+            "staged_episodes": s_staged,
+            "library_episodes": s_lib,
+            "library_only_episodes": s_lib_only,
+            "missing_episodes": s_missing,
+            "duplicate_episodes": s_dup,
+            "episodes": ep_entries,
+        })
+
+    return {
+        "show_title": canonical_title,
+        "year": show_info.get("year"),
+        "disc_count": len(distinct_discs),
+        "total_seasons": len(seasons_out),
+        "total_episodes": total_eps,
+        "covered_episodes": covered_eps,
+        "staged_episodes": staged_eps,
+        "library_episodes": library_eps_count,
+        "library_only_episodes": library_only_eps,
+        "missing_episodes": missing_eps,
+        "duplicate_episodes": dup_eps,
+        "seasons": seasons_out,
+    }
+
+
+@router.get("/api/staging/series-progress")
+async def get_staging_series_progress():
+    """Compares staged + exported TV episodes against TVMaze canonical catalogs to highlight missing episodes."""
+    api = _api()
+    staged_tracks = await api.job_store.get_staged_tracks()
+
+    tv_groups: dict[str, list[dict]] = {}
+    for t in staged_tracks:
+        if (t.get("media_type") or "tv").lower() == "movie":
+            continue
+        show_name = (t.get("canonical_show") or "").strip()
+        key = _norm_series_key(show_name)
+        if len(key) < 3 or key in _IGNORED_SERIES_KEYS:
+            continue
+        tv_groups.setdefault(key, []).append(t)
+
+    if not tv_groups:
+        return []
+
+    exported_by_key: dict[str, set[tuple[int, int]]] = {}
+    async with api.job_store.get_connection() as db:
+        async with db.execute(
+            """
+            SELECT canonical_show, canonical_season, canonical_episode, second_episode
+            FROM tracks
+            WHERE status = 'exported'
+              AND COALESCE(LOWER(media_type), 'tv') != 'movie'
+              AND canonical_episode IS NOT NULL
+            """
+        ) as cursor:
+            rows = await cursor.fetchall()
+            for row in rows:
+                s_key = _norm_series_key(row["canonical_show"] or "")
+                if not s_key:
+                    continue
+                season = row["canonical_season"] or 1
+                ep_set = exported_by_key.setdefault(s_key, set())
+                ep_set.add((season, row["canonical_episode"]))
+                if row["second_episode"] is not None:
+                    ep_set.add((season, row["second_episode"]))
+
+    summaries = []
+    for group_key, group_tracks in tv_groups.items():
+        name_counts = Counter(
+            (t.get("canonical_show") or "").strip()
+            for t in group_tracks
+            if (t.get("canonical_show") or "").strip()
+        )
+        query_name = name_counts.most_common(1)[0][0]
+        show_info = await api.metadata_fetcher.search_show(query_name)
+        if not show_info or not show_info.get("episodes"):
+            continue
+
+        canonical_title = show_info.get("title") or query_name
+        match_keys = {group_key, _norm_series_key(canonical_title)}
+
+        library_eps: set[tuple[int, int]] = set()
+        for mk in match_keys:
+            library_eps |= exported_by_key.get(mk, set())
+        library_eps |= _scan_library_episodes_for_show(api.settings.media_dir, match_keys)
+
+        summary = _build_series_progress_summary(
+            canonical_title=canonical_title,
+            show_info=show_info,
+            group_tracks=group_tracks,
+            library_eps=library_eps,
+        )
+        if summary["total_episodes"] > 0:
+            summaries.append(summary)
+
+    summaries.sort(key=lambda item: (-item["disc_count"], item["show_title"].lower()))
+    return summaries
 
 
 @router.get("/api/library/health")
