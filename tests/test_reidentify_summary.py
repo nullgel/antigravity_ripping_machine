@@ -645,3 +645,148 @@ async def test_partial_disc_smart_resume_and_single_track_context(tmp_path: Path
             await db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
             await db.commit()
 
+
+@pytest.mark.asyncio
+async def test_reidentify_all_ai_only_unmatched_vs_everything(tmp_path: Path):
+    """
+    AI Match All supports only_unmatched=True (skips fully AI-matched discs, evaluates only unmatched
+    tracks with claimed-episode context) vs only_unmatched=False (re-runs AI on every staged track).
+    """
+    from types import SimpleNamespace
+    from backend.api.main import reidentify_all_staged_tracks
+
+    await job_store.init_db()
+    job_a = "job_ai_mode_a"
+    job_b = "job_ai_mode_b"
+    t_a1 = f"{job_a}_t00"
+    t_b1 = f"{job_b}_t00"
+    t_b2 = f"{job_b}_t01"
+
+    vid = tmp_path / "ep.mkv"
+    vid.write_text("video")
+
+    try:
+        await job_store.create_job(job_a, "AB_DISC_A", "DVD", "/dev/sr0")
+        await job_store.create_job(job_b, "AB_DISC_B", "DVD", "/dev/sr1")
+
+        await job_store.add_track(t_a1, job_a, 0, 710, "a1.mkv", str(vid))
+        await job_store.update_track(
+            t_a1,
+            transcode_path=str(vid),
+            status="staged",
+            canonical_show="The Angry Beavers",
+            canonical_season=1,
+            canonical_episode=1,
+            canonical_title="Born to Be Beavers",
+            confidence=0.98,
+            reasoning="Gemini matched opening episode.",
+            ai_matched=1,
+        )
+
+        await job_store.add_track(t_b1, job_b, 0, 710, "b1.mkv", str(vid))
+        await job_store.update_track(
+            t_b1,
+            transcode_path=str(vid),
+            status="staged",
+            canonical_show="The Angry Beavers",
+            canonical_season=1,
+            canonical_episode=3,
+            canonical_title="A Dam Too Far",
+            confidence=0.98,
+            reasoning="Gemini matched existing episode.",
+            ai_matched=1,
+        )
+
+        await job_store.add_track(t_b2, job_b, 1, 710, "b2.mkv", str(vid))
+        await job_store.update_track(
+            t_b2,
+            transcode_path=str(vid),
+            status="staged",
+            canonical_show="The Angry Beavers",
+            canonical_season=1,
+            canonical_episode=4,
+            canonical_title="Episode 4",
+            confidence=0.5,
+            reasoning="Default sequential assignment (Click 'AI Match' to query Gemini AI on-demand)",
+            ai_matched=0,
+        )
+
+        batch_calls = []
+
+        async def _fake_batch(**kwargs):
+            batch_calls.append({
+                "track_ids": [t["track_id"] for t in kwargs["tracks"]],
+                "initial_claimed": kwargs.get("initial_claimed_episodes") or [],
+            })
+            out = []
+            for item in kwargs["tracks"]:
+                tid = item["track_id"]
+                if tid == t_b2:
+                    out.append(SimpleNamespace(
+                        track_id=tid, media_type="tv", show_title="The Angry Beavers", year=1997,
+                        season=1, episode=4, episode_title="Long in the Teeth",
+                        second_episode=None, second_title=None, confidence=0.96,
+                        reasoning="Gemini matched title card and dialogue.",
+                    ))
+                elif tid == t_a1:
+                    out.append(SimpleNamespace(
+                        track_id=tid, media_type="tv", show_title="The Angry Beavers", year=1997,
+                        season=1, episode=1, episode_title="Born to Be Beavers",
+                        second_episode=None, second_title=None, confidence=0.99,
+                        reasoning="Gemini verified Episode 1.",
+                    ))
+                else:
+                    out.append(SimpleNamespace(
+                        track_id=tid, media_type="tv", show_title="The Angry Beavers", year=1997,
+                        season=1, episode=3, episode_title="A Dam Too Far",
+                        second_episode=None, second_title=None, confidence=0.99,
+                        reasoning="Gemini verified Episode 3.",
+                    ))
+            return out
+
+        async def _staged_rows():
+            rows = []
+            for tid, lbl in ((t_a1, "AB_DISC_A"), (t_b1, "AB_DISC_B"), (t_b2, "AB_DISC_B")):
+                r = await job_store.get_track(tid)
+                r["disc_label"] = lbl
+                rows.append(r)
+            return rows
+
+        with patch("backend.api.main.broadcast_ws", new=AsyncMock()), \
+             patch("backend.api.main.emit_log", new=AsyncMock()), \
+             patch("backend.api.main.settings.gemini_api_key", "mock-key"), \
+             patch("backend.api.main.metadata_fetcher.boxset_registry", None), \
+             patch("backend.api.main.metadata_fetcher.get_canonical_episodes", new=AsyncMock(return_value=[])), \
+             patch("backend.api.main.media_analyzer.extract_thumbnail", new=AsyncMock()), \
+             patch("backend.api.main.media_analyzer.extract_title_card_frames", new=AsyncMock(return_value=[])), \
+             patch("backend.api.main.media_analyzer.extract_subtitles_sample", new=AsyncMock(return_value="")), \
+             patch("backend.api.main.gemini_matcher.match_tracks_batch", side_effect=_fake_batch), \
+             patch.object(job_store, "get_staged_tracks", side_effect=_staged_rows):
+
+            # 1. only_unmatched=True skips Disc A completely and evaluates only t_b2 on Disc B
+            batch_calls.clear()
+            await reidentify_all_staged_tracks(use_ai=True, only_unmatched=True)
+            assert len(batch_calls) == 1
+            assert batch_calls[0]["track_ids"] == [t_b2]
+            assert batch_calls[0]["initial_claimed"] == ["S01E03: 'A Dam Too Far' (Track #1)"]
+            assert (await job_store.get_track(t_b2))["ai_matched"] == 1
+            assert (await job_store.get_track(t_b2))["canonical_title"] == "Long in the Teeth"
+
+            # 2. A second only_unmatched=True run now sees 0 unmatched tracks and makes 0 Gemini calls
+            batch_calls.clear()
+            await reidentify_all_staged_tracks(use_ai=True, only_unmatched=True)
+            assert batch_calls == []
+
+            # 3. only_unmatched=False forces full re-evaluation across both Disc A and Disc B
+            batch_calls.clear()
+            await reidentify_all_staged_tracks(use_ai=True, only_unmatched=False)
+            assert len(batch_calls) == 2
+            assert batch_calls[0]["track_ids"] == [t_a1]
+            assert batch_calls[1]["track_ids"] == [t_b1, t_b2]
+    finally:
+        async with job_store.get_connection() as db:
+            await db.execute("DELETE FROM tracks WHERE job_id IN (?, ?)", (job_a, job_b))
+            await db.execute("DELETE FROM jobs WHERE id IN (?, ?)", (job_a, job_b))
+            await db.commit()
+
+

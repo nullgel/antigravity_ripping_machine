@@ -43,23 +43,26 @@ async def test_migration_upgrades_legacy_db_and_preserves_data(tmp_path):
     await store.init_db()
 
     assert {"is_cleared"} <= _cols(db, "jobs")
-    assert {"second_episode", "second_title", "media_type", "year", "is_salvaged"} <= _cols(db, "tracks")
+    assert {"second_episode", "second_title", "media_type", "year", "is_salvaged", "ai_matched"} <= _cols(db, "tracks")
     c = sqlite3.connect(db)
     assert c.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='index'")}
     assert {"idx_tracks_job_id_index", "idx_tracks_status", "idx_jobs_status", "idx_jobs_disc_label"} <= names
     # existing rows survive and pick up column defaults
-    assert c.execute("SELECT canonical_show, media_type, is_salvaged FROM tracks WHERE id='j1_t01'").fetchone() == ("Old Show", "tv", 0)
+    assert c.execute("SELECT canonical_show, media_type, is_salvaged, ai_matched FROM tracks WHERE id='j1_t01'").fetchone() == ("Old Show", "tv", 0, 0)
     c.close()
 
     await store.add_track("j1_t02", "j1", 1, 1360, "salvaged_t01.mkv", "/staging/raw/j1/salvaged_t01.mkv", is_salvaged=True)
     saved_row = await store.get_track("j1_t02")
     assert saved_row is not None
     assert saved_row["is_salvaged"] == 1
+    assert saved_row["ai_matched"] == 0
 
     from backend.api.schemas import TrackResponse
     assert TrackResponse(**saved_row).is_salvaged is True
-    assert TrackResponse(**{**saved_row, "is_salvaged": None}).is_salvaged is False
+    assert TrackResponse(**saved_row).ai_matched is False
+    assert TrackResponse(**{**saved_row, "is_salvaged": None, "ai_matched": None}).is_salvaged is False
+    assert TrackResponse(**{**saved_row, "ai_matched": 1}).ai_matched is True
 
 
 @pytest.mark.asyncio

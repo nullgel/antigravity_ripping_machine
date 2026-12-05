@@ -252,3 +252,47 @@ export function computeDuplicateTracksMap(tracks) {
     duplicateEpisodeCount,
   };
 }
+
+const NON_AI_REASONING_MARKERS = [
+  'split from marathon track',
+  'default sequential',
+  'manual',
+  'restored from',
+  'catalog',
+  'box set',
+  'boxset',
+  'bonus / extra track',
+  'track exceeded season episode count',
+  'auto-detected redundant',
+  'duplicate dvd title cut',
+  'excluded duplicate cut',
+  'excluded 2-episode compilation',
+  'track duration',
+  'matched paired segments',
+  'deterministic',
+  'tvmaze',
+  'tmdb',
+  'pre-transcode ai triage',
+];
+
+export function isTrackAiMatched(track) {
+  if (!track) return false;
+  const title = (track.canonical_title || '').trim();
+  const reasoning = (track.reasoning || '').trim();
+  const reasoningLow = reasoning.toLowerCase();
+
+  if (
+    isPlaceholderTitle(title) ||
+    title.startsWith('Unsplit Episode') ||
+    title.startsWith('Unknown Episode') ||
+    title.startsWith('Special Feature') ||
+    reasoning.includes('Split from marathon track') ||
+    reasoning.includes('Default sequential assignment')
+  ) {
+    return false;
+  }
+
+  if (track.ai_matched) return true;
+  if (!reasoningLow) return false;
+  return !NON_AI_REASONING_MARKERS.some(marker => reasoningLow.includes(marker));
+}

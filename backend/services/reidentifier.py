@@ -173,6 +173,77 @@ def _prepare_partial_disc_ai_eval(
     return disc_tracks, [], default_show_hint
 
 
+_NON_AI_REASONING_MARKERS = (
+    "split from marathon track",
+    "default sequential",
+    "manual",
+    "restored from",
+    "catalog",
+    "box set",
+    "boxset",
+    "bonus / extra track",
+    "track exceeded season episode count",
+    "auto-detected redundant",
+    "duplicate dvd title cut",
+    "excluded duplicate cut",
+    "excluded 2-episode compilation",
+    "track duration",
+    "matched paired segments",
+    "deterministic",
+    "tvmaze",
+    "tmdb",
+    "pre-transcode ai triage",
+)
+
+
+def _is_track_already_ai_matched(t: dict) -> bool:
+    """Returns True when a track already has a completed Gemini AI match."""
+    if _is_unidentified_placeholder_track(t):
+        return False
+    title = str(t.get("canonical_title") or "").strip()
+    if title.startswith(("Unsplit Episode", "Unknown Episode", "Special Feature")):
+        return False
+    if bool(t.get("ai_matched")):
+        return True
+    reasoning = str(t.get("reasoning") or "").strip().lower()
+    if not reasoning:
+        return False
+    return not any(marker in reasoning for marker in _NON_AI_REASONING_MARKERS)
+
+
+def _select_disc_ai_eval_tracks(
+    disc_tracks: list[dict],
+    default_show_hint: str,
+    season_hint: Optional[int],
+    canonical_eps: Optional[list[dict]] = None,
+    only_unmatched: Optional[bool] = None,
+) -> tuple[list[dict], list[str], str]:
+    """Selects which tracks on a disc should be sent to Gemini AI based on matching mode."""
+    if only_unmatched is True:
+        matched = [t for t in disc_tracks if _is_track_already_ai_matched(t)]
+        unmatched = [t for t in disc_tracks if not _is_track_already_ai_matched(t)]
+        resolved_show = default_show_hint
+        if not canonical_eps:
+            sibling_show = next(
+                (t.get("canonical_show") for t in matched if t.get("canonical_show")),
+                None,
+            )
+            if sibling_show:
+                resolved_show = sibling_show
+        claimed = [
+            c for t in matched
+            if (c := _format_claimed_episode(t, season_hint))
+        ]
+        return unmatched, claimed, resolved_show
+
+    if only_unmatched is False:
+        return disc_tracks, [], default_show_hint
+
+    return _prepare_partial_disc_ai_eval(
+        disc_tracks, default_show_hint, season_hint, canonical_eps=canonical_eps
+    )
+
+
 def _snapshot_track(t: Optional[dict], *, include_media: bool = False) -> dict:
     """Captures comparable identification fields before re-identification."""
     snap = {
@@ -423,6 +494,7 @@ async def _apply_validated_ai_results(
             confidence=target_confidence,
             reasoning=target_reasoning,
             thumbnail_path=str(thumb_path) if thumb_path.exists() else None,
+            ai_matched=1,
             status=status_to_set,
         )
         ep_str = _format_ep_log_tag(
@@ -637,6 +709,7 @@ async def reidentify_single_track(track_id: str, use_ai: bool = False) -> dict:
                     confidence=new_data["confidence"],
                     reasoning=new_data["reasoning"],
                     thumbnail_path=str(thumb_path) if thumb_path.exists() else None,
+                    ai_matched=1,
                     status=new_data["status"],
                 )
                 ep_str = _format_ep_log_tag(
@@ -688,7 +761,12 @@ async def reidentify_single_track(track_id: str, use_ai: bool = False) -> dict:
     )
 
 
-async def reidentify_disc_tracks(disc_label: Optional[str] = None, job_id: Optional[str] = None, use_ai: bool = False) -> dict:
+async def reidentify_disc_tracks(
+    disc_label: Optional[str] = None,
+    job_id: Optional[str] = None,
+    use_ai: bool = False,
+    only_unmatched: Optional[bool] = None,
+) -> dict:
     """
     Re-identifies all staged tracks on a specific disc (by disc_label or job_id).
     When use_ai=True, batches all tracks of this disc via Gemini AI.
@@ -766,82 +844,92 @@ async def reidentify_disc_tracks(disc_label: Optional[str] = None, job_id: Optio
             )
         else:
             all_candidate_tracks = [t for t in tracks if not _is_skipped_playall_or_unlinked_dup(t)]
-            ai_eval_tracks, initial_claimed, eff_show_hint = _prepare_partial_disc_ai_eval(
-                all_candidate_tracks, show_hint, season_hint, canonical_eps=canonical_eps
+            ai_eval_tracks, initial_claimed, eff_show_hint = _select_disc_ai_eval_tracks(
+                all_candidate_tracks,
+                show_hint,
+                season_hint,
+                canonical_eps=canonical_eps,
+                only_unmatched=only_unmatched,
             )
-            total_eval = max(len(ai_eval_tracks), 1)
-            await _emit_reidentify_progress({
-                "is_active": True,
-                "scope": "disc",
-                "mode": "ai",
-                "job_id": eff_job_id,
-                "disc_label": disc_label,
-                "current": 0,
-                "total": total_eval,
-                "percentage": 5.0,
-                "current_disc_label": disc_label,
-                "is_complete": False,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            })
-
-            skip_note = (
-                f" (resuming after {len(initial_claimed)} already-identified episode(s))"
-                if initial_claimed
-                else ""
-            )
-            await api.emit_log(
-                f"Querying Gemini AI per track (up to 5 frames + dialogue) for {len(ai_eval_tracks)} tracks from '{disc_label}'{skip_note}...",
-                "ai",
-            )
-            batch_inputs = await _prepare_ai_batch_inputs(ai_eval_tracks)
-
-            async def _on_disc_track_progress(done_idx: int, total_cnt: int, _res_item):
+            if only_unmatched is True and not ai_eval_tracks:
+                await api.emit_log(
+                    f"Skipping Gemini AI match for '{disc_label}': all {len(all_candidate_tracks)} track(s) have already been AI matched.",
+                    "ai",
+                )
+            else:
+                total_eval = max(len(ai_eval_tracks), 1)
                 await _emit_reidentify_progress({
                     "is_active": True,
                     "scope": "disc",
                     "mode": "ai",
                     "job_id": eff_job_id,
                     "disc_label": disc_label,
-                    "current": done_idx,
-                    "total": max(total_cnt, 1),
-                    "percentage": round((done_idx / max(total_cnt, 1)) * 100, 1),
+                    "current": 0,
+                    "total": total_eval,
+                    "percentage": 5.0,
                     "current_disc_label": disc_label,
                     "is_complete": False,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 })
 
-            try:
-                match_kwargs = dict(
-                    show_hint=eff_show_hint,
-                    season_hint=season_hint,
-                    tracks=batch_inputs,
-                    canonical_episodes=canonical_eps,
-                    progress_callback=_on_disc_track_progress,
+                skip_note = (
+                    f" (resuming after {len(initial_claimed)} already-identified episode(s))"
+                    if initial_claimed
+                    else ""
                 )
-                if initial_claimed:
-                    match_kwargs["initial_claimed_episodes"] = initial_claimed
-                model_name = getattr(api.gemini_matcher, "model_name", None) or getattr(api.settings, "gemini_model", "gemini")
                 await api.emit_log(
-                    f"AI batch match ({model_name}): analyzing {len(batch_inputs)} track(s) for '{disc_label}'...",
+                    f"Querying Gemini AI per track (up to 5 frames + dialogue) for {len(ai_eval_tracks)} tracks from '{disc_label}'{skip_note}...",
                     "ai",
                 )
-                ai_results = await api.gemini_matcher.match_tracks_batch(**match_kwargs)
-                await _apply_validated_ai_results(
-                    ai_eval_tracks,
-                    ai_results,
-                    season_hint,
-                    changes,
-                    fallback_first_track=True,
-                    disc_label_override=disc_label,
-                    log_verb="Gemini batch matched Track",
-                )
-            except Exception as e:
-                logger.warning("Gemini batch re-identification failed for %s: %s", disc_label, str(e) or type(e).__name__)
-                ai_error = str(e) or type(e).__name__
-                await api.emit_log(
-                    f"Gemini batch matching failed for {disc_label}: {ai_error}. Existing assignments preserved.",
-                    "warning",
-                )
+                batch_inputs = await _prepare_ai_batch_inputs(ai_eval_tracks)
+
+                async def _on_disc_track_progress(done_idx: int, total_cnt: int, _res_item):
+                    await _emit_reidentify_progress({
+                        "is_active": True,
+                        "scope": "disc",
+                        "mode": "ai",
+                        "job_id": eff_job_id,
+                        "disc_label": disc_label,
+                        "current": done_idx,
+                        "total": max(total_cnt, 1),
+                        "percentage": round((done_idx / max(total_cnt, 1)) * 100, 1),
+                        "current_disc_label": disc_label,
+                        "is_complete": False,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    })
+
+                try:
+                    match_kwargs = dict(
+                        show_hint=eff_show_hint,
+                        season_hint=season_hint,
+                        tracks=batch_inputs,
+                        canonical_episodes=canonical_eps,
+                        progress_callback=_on_disc_track_progress,
+                    )
+                    if initial_claimed:
+                        match_kwargs["initial_claimed_episodes"] = initial_claimed
+                    model_name = getattr(api.gemini_matcher, "model_name", None) or getattr(api.settings, "gemini_model", "gemini")
+                    await api.emit_log(
+                        f"AI batch match ({model_name}): analyzing {len(batch_inputs)} track(s) for '{disc_label}'...",
+                        "ai",
+                    )
+                    ai_results = await api.gemini_matcher.match_tracks_batch(**match_kwargs)
+                    await _apply_validated_ai_results(
+                        ai_eval_tracks,
+                        ai_results,
+                        season_hint,
+                        changes,
+                        fallback_first_track=True,
+                        disc_label_override=disc_label,
+                        log_verb="Gemini batch matched Track",
+                    )
+                except Exception as e:
+                    logger.warning("Gemini batch re-identification failed for %s: %s", disc_label, str(e) or type(e).__name__)
+                    ai_error = str(e) or type(e).__name__
+                    await api.emit_log(
+                        f"Gemini batch matching failed for {disc_label}: {ai_error}. Existing assignments preserved.",
+                        "warning",
+                    )
     else:
         await _emit_reidentify_progress({
             "is_active": True,
@@ -906,7 +994,10 @@ async def reidentify_disc_tracks(disc_label: Optional[str] = None, job_id: Optio
     )
 
 
-async def reidentify_all_staged_tracks(use_ai: bool = False) -> dict:
+async def reidentify_all_staged_tracks(
+    use_ai: bool = False,
+    only_unmatched: Optional[bool] = None,
+) -> dict:
     api = _api()
     mode = "ai" if use_ai else "deterministic"
     tracks = await api.job_store.get_staged_tracks()
@@ -980,7 +1071,9 @@ async def reidentify_all_staged_tracks(use_ai: bool = False) -> dict:
         if use_ai:
             d_label = jt[0].get("disc_label") or "Unknown"
             s_hint, sea_hint, _ = api.metadata_fetcher.clean_disc_title(d_label)
-            eval_subset, _, _ = _prepare_partial_disc_ai_eval(candidates_jt, s_hint, sea_hint)
+            eval_subset, _, _ = _select_disc_ai_eval_tracks(
+                candidates_jt, s_hint, sea_hint, only_unmatched=only_unmatched
+            )
             rem_eval_tracks_by_job[jid] = eval_subset
         else:
             rem_eval_tracks_by_job[jid] = candidates_jt
@@ -1020,38 +1113,106 @@ async def reidentify_all_staged_tracks(use_ai: bool = False) -> dict:
                 await api.emit_log("Gemini API key is not configured; cannot perform on-demand AI matching.", "warning")
             else:
                 total_rem_tracks = sum(len(v) for v in rem_eval_tracks_by_job.values())
-                await api.emit_log(
-                    f"Querying Gemini AI per track (up to 5 frames + dialogue) for {total_rem_tracks} tracks across {len(remaining_by_job)} disc(s)...",
-                    "ai",
-                )
-
-                for _disc_idx, (jid, job_tracks) in enumerate(remaining_by_job.items()):
-                    disc_label = job_tracks[0].get("disc_label") or "Unknown"
-                    disc_start_count = completed_tracks_count
-                    await _emit_reidentify_progress({
-                        "is_active": True,
-                        "scope": "all",
-                        "mode": "ai",
-                        "job_id": None,
-                        "disc_label": None,
-                        "current": completed_tracks_count,
-                        "total": max(total_tracks_goal, 1),
-                        "percentage": max(5.0, round((completed_tracks_count / max(total_tracks_goal, 1)) * 100, 1)),
-                        "current_disc_label": disc_label,
-                        "is_complete": False,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                    })
-                    show_hint, season_hint, _disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
-                    canonical_eps = await api.metadata_fetcher.get_canonical_episodes(show_hint, None)
-                    all_disc_candidates = [t for t in job_tracks if not _is_skipped_playall_or_unlinked_dup(t)]
-                    ai_eval_tracks, initial_claimed, eff_show_hint = _prepare_partial_disc_ai_eval(
-                        all_disc_candidates, show_hint, season_hint, canonical_eps=canonical_eps
+                if total_rem_tracks == 0 and only_unmatched is True:
+                    await api.emit_log(
+                        "All staged tracks have already been AI matched (0 new tracks to analyze).",
+                        "ai",
                     )
-                    batch_inputs = await _prepare_ai_batch_inputs(ai_eval_tracks)
+                else:
+                    await api.emit_log(
+                        f"Querying Gemini AI per track (up to 5 frames + dialogue) for {total_rem_tracks} tracks across {len([v for v in rem_eval_tracks_by_job.values() if v])} disc(s)...",
+                        "ai",
+                    )
 
-                    async def _on_all_track_progress(_done_idx: int, _disc_total: int, _res_item):
-                        nonlocal completed_tracks_count
-                        completed_tracks_count += 1
+                    for _disc_idx, (jid, job_tracks) in enumerate(remaining_by_job.items()):
+                        disc_label = job_tracks[0].get("disc_label") or "Unknown"
+                        show_hint, season_hint, _disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
+                        canonical_eps = await api.metadata_fetcher.get_canonical_episodes(show_hint, None)
+                        all_disc_candidates = [t for t in job_tracks if not _is_skipped_playall_or_unlinked_dup(t)]
+                        ai_eval_tracks, initial_claimed, eff_show_hint = _select_disc_ai_eval_tracks(
+                            all_disc_candidates,
+                            show_hint,
+                            season_hint,
+                            canonical_eps=canonical_eps,
+                            only_unmatched=only_unmatched,
+                        )
+                        if only_unmatched is True and not ai_eval_tracks:
+                            await api.emit_log(
+                                f"Skipping '{disc_label}' (all tracks already AI matched).",
+                                "ai",
+                            )
+                            continue
+                        disc_start_count = completed_tracks_count
+                        await _emit_reidentify_progress({
+                            "is_active": True,
+                            "scope": "all",
+                            "mode": "ai",
+                            "job_id": None,
+                            "disc_label": None,
+                            "current": completed_tracks_count,
+                            "total": max(total_tracks_goal, 1),
+                            "percentage": max(5.0, round((completed_tracks_count / max(total_tracks_goal, 1)) * 100, 1)),
+                            "current_disc_label": disc_label,
+                            "is_complete": False,
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                        })
+                        batch_inputs = await _prepare_ai_batch_inputs(ai_eval_tracks)
+
+                        async def _on_all_track_progress(_done_idx: int, _disc_total: int, _res_item):
+                            nonlocal completed_tracks_count
+                            completed_tracks_count += 1
+                            await _emit_reidentify_progress({
+                                "is_active": True,
+                                "scope": "all",
+                                "mode": "ai",
+                                "job_id": None,
+                                "disc_label": None,
+                                "current": completed_tracks_count,
+                                "total": max(total_tracks_goal, 1),
+                                "percentage": round((completed_tracks_count / max(total_tracks_goal, 1)) * 100, 1),
+                                "current_disc_label": disc_label,
+                                "is_complete": False,
+                                "timestamp": datetime.now(timezone.utc).isoformat(),
+                            })
+
+                        try:
+                            match_kwargs = dict(
+                                show_hint=eff_show_hint,
+                                season_hint=season_hint,
+                                tracks=batch_inputs,
+                                canonical_episodes=canonical_eps,
+                                progress_callback=_on_all_track_progress,
+                            )
+                            if initial_claimed:
+                                match_kwargs["initial_claimed_episodes"] = initial_claimed
+                            model_name = getattr(api.gemini_matcher, "model_name", None) or getattr(api.settings, "gemini_model", "gemini")
+                            await api.emit_log(
+                                f"AI batch match ({model_name}): analyzing {len(batch_inputs)} track(s) for '{disc_label}'...",
+                                "ai",
+                            )
+                            ai_results = await api.gemini_matcher.match_tracks_batch(**match_kwargs)
+                            await _apply_validated_ai_results(
+                                ai_eval_tracks,
+                                ai_results,
+                                season_hint,
+                                changes,
+                                fallback_first_track=False,
+                                disc_label_override=None,
+                                log_verb="Gemini matched Track",
+                            )
+                        except Exception as e:
+                            logger.warning(
+                                "Gemini batch re-identification failed for %s: %s",
+                                disc_label, str(e) or type(e).__name__,
+                            )
+                            ai_error = str(e) or type(e).__name__
+                            await api.emit_log(
+                                f"Gemini batch matching failed for {disc_label}: {ai_error}. Existing assignments preserved.",
+                                "warning",
+                            )
+                        disc_end_target = disc_start_count + len(ai_eval_tracks)
+                        if completed_tracks_count < disc_end_target:
+                            completed_tracks_count = disc_end_target
                         await _emit_reidentify_progress({
                             "is_active": True,
                             "scope": "all",
@@ -1061,59 +1222,7 @@ async def reidentify_all_staged_tracks(use_ai: bool = False) -> dict:
                             "current": completed_tracks_count,
                             "total": max(total_tracks_goal, 1),
                             "percentage": round((completed_tracks_count / max(total_tracks_goal, 1)) * 100, 1),
-                            "current_disc_label": disc_label,
-                            "is_complete": False,
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
                         })
-
-                    try:
-                        match_kwargs = dict(
-                            show_hint=eff_show_hint,
-                            season_hint=season_hint,
-                            tracks=batch_inputs,
-                            canonical_episodes=canonical_eps,
-                            progress_callback=_on_all_track_progress,
-                        )
-                        if initial_claimed:
-                            match_kwargs["initial_claimed_episodes"] = initial_claimed
-                        model_name = getattr(api.gemini_matcher, "model_name", None) or getattr(api.settings, "gemini_model", "gemini")
-                        await api.emit_log(
-                            f"AI batch match ({model_name}): analyzing {len(batch_inputs)} track(s) for '{disc_label}'...",
-                            "ai",
-                        )
-                        ai_results = await api.gemini_matcher.match_tracks_batch(**match_kwargs)
-                        await _apply_validated_ai_results(
-                            ai_eval_tracks,
-                            ai_results,
-                            season_hint,
-                            changes,
-                            fallback_first_track=False,
-                            disc_label_override=None,
-                            log_verb="Gemini matched Track",
-                        )
-                    except Exception as e:
-                        logger.warning(
-                            "Gemini batch re-identification failed for %s: %s",
-                            disc_label, str(e) or type(e).__name__,
-                        )
-                        ai_error = str(e) or type(e).__name__
-                        await api.emit_log(
-                            f"Gemini batch matching failed for {disc_label}: {ai_error}. Existing assignments preserved.",
-                            "warning",
-                        )
-                    disc_end_target = disc_start_count + len(ai_eval_tracks)
-                    if completed_tracks_count < disc_end_target:
-                        completed_tracks_count = disc_end_target
-                    await _emit_reidentify_progress({
-                        "is_active": True,
-                        "scope": "all",
-                        "mode": "ai",
-                        "job_id": None,
-                        "disc_label": None,
-                        "current": completed_tracks_count,
-                        "total": max(total_tracks_goal, 1),
-                        "percentage": round((completed_tracks_count / max(total_tracks_goal, 1)) * 100, 1),
-                    })
         else:
             # Deterministic TVMaze catalog matching across remaining non-boxset staged discs (0 API calls, free local)
             for _jid, job_tracks in remaining_by_job.items():

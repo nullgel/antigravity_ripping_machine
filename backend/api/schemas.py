@@ -140,10 +140,11 @@ class TrackResponse(BaseModel):
     encoder_type: Optional[str] = None
     file_size_bytes: Optional[int] = None
     is_salvaged: bool = False
+    ai_matched: bool = False
 
-    @field_validator("is_salvaged", mode="before")
+    @field_validator("is_salvaged", "ai_matched", mode="before")
     @classmethod
-    def _coerce_is_salvaged(cls, v):
+    def _coerce_bool_flags(cls, v):
         return bool(v)
 
 
@@ -306,6 +307,7 @@ class ReidentifyRequest(BaseModel):
     disc_label: Optional[str] = None
     job_id: Optional[str] = None
     use_ai: bool = False
+    only_unmatched: Optional[bool] = None
 
 
 class BulkAssignRequest(BaseModel):

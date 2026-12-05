@@ -24,12 +24,12 @@ _TRACK_COLUMNS = frozenset({
     "transcode_path", "export_path", "status", "canonical_show", "canonical_season",
     "canonical_episode", "canonical_title", "second_episode", "second_title",
     "media_type", "year", "confidence", "reasoning", "thumbnail_path", "is_salvaged",
-    "created_at",
+    "ai_matched", "created_at",
 })
 
 
 # Bump when adding a migration step in JobStore._migrate(); stored in PRAGMA user_version.
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # Columns added after the first release: (table, column, DDL type/default).
 _LEGACY_COLUMNS = (
@@ -45,6 +45,7 @@ _LEGACY_COLUMNS = (
     ("drive_stats", "firmware_revision", "TEXT"),
     ("jobs", "serial_number", "TEXT"),
     ("tracks", "is_salvaged", "INTEGER DEFAULT 0"),
+    ("tracks", "ai_matched", "INTEGER DEFAULT 0"),
 )
 
 # Every WHERE/JOIN in this module filters on one of these; without them each lookup scans the table.
@@ -145,6 +146,7 @@ class JobStore:
                         reasoning TEXT,
                         thumbnail_path TEXT,
                         is_salvaged INTEGER DEFAULT 0,
+                        ai_matched INTEGER DEFAULT 0,
                         created_at TEXT,
                         FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
                     );

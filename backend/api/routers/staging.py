@@ -1049,10 +1049,13 @@ async def reidentify_staged(req: Optional[ReidentifyRequest] = None):
     disc_label = req.disc_label if req and req.disc_label else None
     job_id = req.job_id if req and req.job_id else None
     use_ai = req.use_ai if req and req.use_ai else False
+    only_unmatched = req.only_unmatched if req else None
 
     if track_id:
         return await api.reidentify_single_track(track_id, use_ai=use_ai)
     elif job_id or disc_label:
-        return await api.reidentify_disc_tracks(disc_label=disc_label, job_id=job_id, use_ai=use_ai)
+        return await api.reidentify_disc_tracks(
+            disc_label=disc_label, job_id=job_id, use_ai=use_ai, only_unmatched=only_unmatched
+        )
     else:
-        return await api.reidentify_all_staged_tracks(use_ai=use_ai)
+        return await api.reidentify_all_staged_tracks(use_ai=use_ai, only_unmatched=only_unmatched)

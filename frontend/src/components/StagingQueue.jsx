@@ -3,6 +3,7 @@ import { Sparkles, CheckCheck, ListOrdered, Copy } from 'lucide-react';
 import MovieTicketIcon from './icons/MovieTicketIcon';
 import SplitTrackModal from './SplitTrackModal';
 import ApproveConfirmModal from './staging/ApproveConfirmModal';
+import AiMatchAllModal from './staging/AiMatchAllModal';
 import StagingDiscGroup from './staging/StagingDiscGroup';
 import { formatFileSize } from '../utils/formatters';
 import {
@@ -48,16 +49,17 @@ export default function StagingQueue({
   const [bulkApproveScope, setBulkApproveScope] = useState(null);
   const [splittingDisc, setSplittingDisc] = useState(null);
   const [confirmApproveModal, setConfirmApproveModal] = useState(null);
+  const [isAiMatchAllModalOpen, setIsAiMatchAllModalOpen] = useState(false);
   const [showDuplicatesOnly, setShowDuplicatesOnly] = useState(false);
   const frozenTracksRef = React.useRef({});
 
-  const triggerReidentify = async ({ scope, useAi, groupKey = null, discLabel = null, jobId = null, trackId = null }) => {
+  const triggerReidentify = async ({ scope, useAi, groupKey = null, discLabel = null, jobId = null, trackId = null, onlyUnmatched = null }) => {
     if (!onReidentify) return;
     const mode = useAi ? 'ai' : 'deterministic';
     setReidentifyingTarget({ scope, mode, groupKey, discLabel, jobId, trackId });
     setInternalIsReidentifying(true);
     try {
-      await onReidentify({ discLabel, jobId, trackId, useAi });
+      await onReidentify({ discLabel, jobId, trackId, useAi, onlyUnmatched });
     } finally {
       setInternalIsReidentifying(false);
       setReidentifyingTarget(null);
@@ -397,18 +399,10 @@ export default function StagingQueue({
                   </button>
 
                   <button
-                    onClick={async () => {
-                      const numDiscs = Object.keys(discs).length;
-                      const confirmed = window.confirm(
-                        `Run Gemini AI matching across all staged discs (${numDiscs} ${numDiscs === 1 ? 'disc' : 'discs'}, ${totalUniqueTracks} tracks)?\n\nThis will query Gemini AI per track to inspect subtitles and multiple title-card/scene frames across all discs.`
-                      );
-                      if (confirmed) {
-                        await triggerReidentify({ scope: 'all', useAi: true });
-                      }
-                    }}
+                    onClick={() => setIsAiMatchAllModalOpen(true)}
                     disabled={isAiMatching || isQueueBusy}
                     className="h-8 relative overflow-hidden flex items-center justify-center space-x-1.5 px-3 text-xs font-medium first:rounded-l-lg last:rounded-r-lg rounded-none bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 transition shadow-sm min-w-[120px] disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
-                    title="Query Gemini AI per track across all staged discs"
+                    title="Query Gemini AI across new tracks or all staged discs"
                   >
                     {(isAiMatching || isAiComplete) && (
                       <div
@@ -577,6 +571,17 @@ export default function StagingQueue({
         modal={confirmApproveModal}
         onClose={() => setConfirmApproveModal(null)}
         onConfirm={handleConfirmApprove}
+      />
+
+      <AiMatchAllModal
+        isOpen={isAiMatchAllModalOpen}
+        tracks={allUniqueTracks}
+        discCount={Object.keys(discs).length}
+        onClose={() => setIsAiMatchAllModalOpen(false)}
+        onConfirm={({ onlyUnmatched }) => {
+          setIsAiMatchAllModalOpen(false);
+          triggerReidentify({ scope: 'all', useAi: true, onlyUnmatched });
+        }}
       />
     </section>
   );

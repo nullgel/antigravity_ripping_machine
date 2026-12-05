@@ -759,6 +759,7 @@ export default function App() {
     const discLabel = options?.discLabel || null;
     const jobId = options?.jobId || null;
     const useAi = Boolean(options?.useAi);
+    const onlyUnmatched = options?.onlyUnmatched;
     const scope = trackId ? 'track' : (jobId || discLabel) ? 'disc' : 'all';
 
     if (useAi) {
@@ -816,12 +817,16 @@ export default function App() {
     }
 
     try {
-      const res = await reidentifyStagingApi({
+      const payload = {
         track_id: trackId,
         disc_label: discLabel,
         job_id: jobId,
         use_ai: useAi
-      });
+      };
+      if (onlyUnmatched !== undefined && onlyUnmatched !== null) {
+        payload.only_unmatched = onlyUnmatched;
+      }
+      const res = await reidentifyStagingApi(payload);
       if (res.ok) {
         const data = await res.json();
         if (data && (data.total_checked !== undefined || data.changes !== undefined)) {
