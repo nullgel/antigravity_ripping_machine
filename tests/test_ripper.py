@@ -665,5 +665,40 @@ def test_apply_registration_key_persists_and_preserves_sdf_stop(tmp_path):
     assert ripper.sdf_stop == "DRIVE_B_2.0_SER2"
 
 
+@pytest.mark.asyncio
+async def test_ripper_cancel_raises_rip_cancelled_error_even_with_partial_files(tmp_path):
+    from backend.core.ripper import RipCancelledError
+
+    ripper = MakeMKVRipper()
+    (tmp_path / "Star_Trek_Into_Darkness_t00.mkv").write_bytes(b"partial-truncated-mkv")
+
+    mock_proc = AsyncMock()
+    mock_proc.stdout.readline.side_effect = [
+        b'PRGC:5028,0,"Saving to MKV file"\n',
+        b'Saving to Star_Trek_Into_Darkness_t00.mkv\n',
+        b'',
+    ]
+    mock_proc.terminate = MagicMock()
+    mock_proc.kill = MagicMock()
+    mock_proc.wait = AsyncMock(return_value=-15)
+    mock_proc.returncode = -15
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_proc), \
+         patch("asyncio.sleep", AsyncMock()), \
+         patch("backend.core.ripper.MakeMKVRipper._resolve_binary", return_value="makemkvcon"):
+        with pytest.raises(RipCancelledError, match="cancelled"):
+            await ripper.rip_disc("/dev/sr8", tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_ripper_cancel_without_active_process_sets_cancelled_flag():
+    ripper = MakeMKVRipper()
+    assert ripper.is_cancelled("/dev/sr6") is False
+    await ripper.cancel("/dev/sr6")
+    assert ripper.is_cancelled("/dev/sr6") is True
+    ripper.clear_cancelled("/dev/sr6")
+    assert ripper.is_cancelled("/dev/sr6") is False
+
+
 
 

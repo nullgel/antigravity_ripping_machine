@@ -34,6 +34,10 @@ class PartialExtractionError(RuntimeError):
         self.is_read_error = is_read_error
 
 
+class RipCancelledError(RuntimeError):
+    """Raised when MakeMKV extraction is explicitly cancelled by user/eject."""
+
+
 class MakeMKVRipper:
     """Manages MakeMKV robotic-mode disc ripping with isolated per-drive process tracking."""
 
@@ -45,7 +49,16 @@ class MakeMKVRipper:
         self.makemkvcon_bin = makemkvcon_bin
         self.sdf_stop = (sdf_stop or "").strip().strip('"').strip("'")
         self._active_processes: dict[str, asyncio.subprocess.Process] = {}
+        self._cancelled_devices: set[str] = set()
         self._launch_lock = asyncio.Lock()
+
+    def is_cancelled(self, device: str) -> bool:
+        """Returns True if extraction on device was marked cancelled."""
+        return device in self._cancelled_devices
+
+    def clear_cancelled(self, device: str) -> None:
+        """Clears cancellation flag for device once handled or before a new rip."""
+        self._cancelled_devices.discard(device)
 
     def set_sdf_stop(self, sdf_stop: Optional[str]) -> None:
         """Updates the MakeMKV SDF_STOP drive identifier string used when launching makemkvcon."""
@@ -173,6 +186,7 @@ class MakeMKVRipper:
         Monitors for hardware CSS authentication errors and process hangs.
         """
         output_dir.mkdir(parents=True, exist_ok=True)
+        self._cancelled_devices.discard(device)
         binary = self._resolve_binary()
         cmd = [
             binary,
@@ -581,6 +595,12 @@ class MakeMKVRipper:
                 except Exception:
                     pass
 
+        was_cancelled = (device in self._cancelled_devices) or (rc in (-15, -9, 143, 137))
+        if was_cancelled:
+            self._cancelled_devices.discard(device)
+            logger.warning("MakeMKV extraction on %s was cancelled (returncode=%s). Discarding partial output.", device, rc)
+            raise RipCancelledError(f"MakeMKV extraction on {device} was cancelled (returncode={rc}).")
+
         def track_sort_key(p: Path) -> int:
             m = re.search(r'_t(\d+)', p.stem)
             if m:
@@ -674,7 +694,8 @@ class MakeMKVRipper:
         return actual_files
 
     async def cancel(self, device: Optional[str] = None) -> None:
-        if device and device in self._active_processes:
+        if device:
+            self._cancelled_devices.add(device)
             proc = self._active_processes.pop(device, None)
             if proc:
                 logger.warning("Canceling MakeMKV process for %s...", device)
@@ -685,7 +706,8 @@ class MakeMKVRipper:
                         proc.kill()
                 except Exception as e:
                     logger.error("Error terminating MakeMKV for %s: %s", device, e)
-        elif not device:
+        else:
+            self._cancelled_devices.update(self._active_processes.keys())
             for dev, p in list(self._active_processes.items()):
                 try:
                     p.kill()

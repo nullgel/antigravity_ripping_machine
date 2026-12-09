@@ -12,7 +12,7 @@ from typing import Any, Callable, Optional
 
 from backend.api.schemas import DriveInfo, TrackResponse
 from backend.core.drive_manager import DriveState
-from backend.core.ripper import MAKEMKV_META_FILENAME, PartialExtractionError
+from backend.core.ripper import MAKEMKV_META_FILENAME, PartialExtractionError, RipCancelledError
 from backend.core.tasks import spawn
 from backend.intelligence.play_all_detector import detect_play_all_tracks, filter_protected_skip_indices
 
@@ -550,6 +550,8 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
 
         for rip_attempt in range(1, max_rip_attempts + 1):
             try:
+                if api._is_drive_ejected(dev) or api.ripper.is_cancelled(dev):
+                    raise RipCancelledError(f"Extraction on {dev} cancelled before attempt {rip_attempt}.")
                 if rip_attempt > 1:
                     drv = api.drive_manager.get_drive(dev)
                     if drv:
@@ -641,6 +643,8 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
                         on_disc_title=handle_discovered_disc_title,
                     )
                 except Exception as makemkv_err:
+                    if isinstance(makemkv_err, RipCancelledError):
+                        raise makemkv_err
                     err_msg = str(makemkv_err).lower()
                     if disc_type == "DVD" and ("hardware css" in err_msg or "scrambled" in err_msg):
                         raise makemkv_err
@@ -741,6 +745,9 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
                     except Exception:
                         pass
 
+                if isinstance(extract_err, RipCancelledError) or api.ripper.is_cancelled(dev):
+                    raise last_extract_err
+
                 if any(k in str(extract_err).lower() for k in ("hardware rpc-2", "hardware css", "scrambled")):
                     raise last_extract_err
 
@@ -838,7 +845,7 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
         )
 
     except Exception as e:
-        is_manual_eject = api._is_drive_ejected(dev)
+        is_manual_eject = isinstance(e, RipCancelledError) or api.ripper.is_cancelled(dev) or api._is_drive_ejected(dev)
 
         if is_manual_eject:
             await api.emit_log(f"[{dev}] Disc '{disc_label}' ejected before rip completed. Operation cancelled.", "warning")
@@ -875,6 +882,7 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
         ))
     finally:
         api.active_pipeline_drives.discard(dev)
+        api.ripper.clear_cancelled(dev)
         api.drive_manager.set_drive_read_speed(dev, getattr(api.settings, "max_read_speed", 0))
         drive = api.drive_manager.get_drive(dev)
         cooldown = api.drive_manager._eject_cooldown.get(dev, 0)
