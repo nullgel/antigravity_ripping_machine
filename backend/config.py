@@ -84,6 +84,7 @@ class AGRMSettings(BaseModel):
     # MakeMKV & HandBrake
     makemkvcon_path: str = os.getenv("MAKEMKVCON_PATH", "makemkvcon")
     makemkv_key: str = os.getenv("MAKEMKV_KEY", "")
+    makemkv_sdf_stop: str = os.getenv("MAKEMKV_SDF_STOP", "")
     handbrake_path: str = os.getenv("HANDBRAKE_PATH", "HandBrakeCLI")
     transcode_enabled: bool = os.getenv("TRANSCODE_ENABLED", "false").lower() in ("true", "1", "yes")
     quality_profile: str = os.getenv("QUALITY_PROFILE", "auto")  # auto, dvd_live_action, dvd_animation, bluray_live_action, bluray_animation, bluray_archival

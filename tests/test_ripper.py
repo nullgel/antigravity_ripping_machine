@@ -520,5 +520,150 @@ async def test_ripper_aborts_startup_spinlock_with_zero_read_bytes_and_allows_re
     assert any("Scanning disc structure (12 MB read)" in op for op in scan_ops)
 
 
+@pytest.mark.asyncio
+async def test_ripper_passes_noscan_and_sdf_stop_env(tmp_path):
+    ripper = MakeMKVRipper(sdf_stop="TEST-DRIVE_REV1_SERIAL001")
+
+    info_proc = AsyncMock()
+    info_proc.communicate = AsyncMock(return_value=(b'CINFO:2,0,"TEST_DISC"\nTCOUNT:0\n', b""))
+
+    rip_proc = AsyncMock()
+    rip_proc.stdout.readline.side_effect = [
+        b'PRGC:5028,0,"Saving to MKV file"\n',
+        b'Saving to title_00.mkv\n',
+        b'',
+    ]
+    rip_proc.wait = AsyncMock(return_value=0)
+    rip_proc.returncode = 0
+    (tmp_path / "title_00.mkv").write_bytes(b"mkv")
+
+    calls = []
+
+    async def fake_exec(*args, **kwargs):
+        calls.append((list(args), kwargs.get("env", {})))
+        return info_proc if "info" in args else rip_proc
+
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec), \
+         patch("asyncio.sleep", AsyncMock()), \
+         patch("backend.core.ripper.MakeMKVRipper._resolve_binary", return_value="makemkvcon"):
+        await ripper.get_disc_info("/dev/sr6")
+        await ripper.rip_disc("/dev/sr7", tmp_path)
+
+    assert len(calls) == 2
+    assert "--noscan" in calls[0][0] and "info" in calls[0][0]
+    assert "--noscan" in calls[1][0] and "mkv" in calls[1][0]
+    assert calls[0][1].get("SDF_STOP") == "TEST-DRIVE_REV1_SERIAL001"
+    assert calls[1][1].get("SDF_STOP") == "TEST-DRIVE_REV1_SERIAL001"
+
+
+@pytest.mark.asyncio
+async def test_ripper_aborts_open_phase_when_stdout_trickles_past_max_duration(tmp_path):
+    # 1. Non-scrambled open stall exceeds MAX_DISC_OPEN_DURATION despite continuous MSG/PRGC stdout
+    ripper = MakeMKVRipper()
+    ripper.MAX_DISC_OPEN_DURATION = 300.0
+
+    trickle_lines = [
+        b'PRGC:3102,0,"Processing title sets"\n',
+        b'MSG:3007,0,0,"Using direct disc access mode","Using direct disc access mode"\n',
+        b'MSG:4004,0,2,"The source file is corrupt or invalid"\n',
+    ]
+    t_norm = [1000.0]
+
+    async def norm_readline():
+        line = trickle_lines.pop(0)
+        if not trickle_lines:
+            t_norm[0] = 1305.0
+        else:
+            t_norm[0] += 50.0
+        return line
+
+    proc_normal = AsyncMock()
+    proc_normal.pid = 88881
+    proc_normal.returncode = None
+    proc_normal.kill = MagicMock(side_effect=lambda: setattr(proc_normal, "returncode", -9))
+    proc_normal.wait = AsyncMock(return_value=-9)
+    proc_normal.stdout.readline = norm_readline
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc_normal), \
+         patch("asyncio.sleep", AsyncMock()), \
+         patch("backend.core.ripper.MakeMKVRipper._resolve_binary", return_value="makemkvcon"), \
+         patch("backend.core.ripper.MakeMKVRipper.check_scrambled_errors", return_value=False), \
+         patch("time.monotonic", side_effect=lambda: t_norm[0]):
+        with pytest.raises(RuntimeError, match="Opening disc exceeded 300s at 0.0%"):
+            await ripper.rip_disc("/dev/sr5", tmp_path / "open_normal")
+    proc_normal.kill.assert_called_once()
+
+    # 2. Scrambled-sector error during slow open phase raises Hardware CSS Error on MAX_DISC_OPEN_DURATION
+    css_lines = [
+        b'PRGC:3102,0,"Processing title sets"\n',
+        b'MSG:2003,0,1,"Read of scrambled sector without authentication"\n',
+        b'MSG:4004,0,2,"The source file is corrupt or invalid"\n',
+    ]
+    t_css = [2000.0]
+
+    async def css_readline():
+        line = css_lines.pop(0)
+        if not css_lines:
+            t_css[0] = 2305.0
+        else:
+            t_css[0] += 50.0
+        return line
+
+    proc_css = AsyncMock()
+    proc_css.pid = 88882
+    proc_css.returncode = None
+    proc_css.kill = MagicMock(side_effect=lambda: setattr(proc_css, "returncode", -9))
+    proc_css.wait = AsyncMock(return_value=-9)
+    proc_css.stdout.readline = css_readline
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc_css), \
+         patch("asyncio.sleep", AsyncMock()), \
+         patch("backend.core.ripper.MakeMKVRipper._resolve_binary", return_value="makemkvcon"), \
+         patch("backend.core.ripper.MakeMKVRipper.check_scrambled_errors", return_value=False), \
+         patch("time.monotonic", side_effect=lambda: t_css[0]):
+        with pytest.raises(RuntimeError, match="Hardware CSS Error"):
+            await ripper.rip_disc("/dev/sr5", tmp_path / "open_css")
+    proc_css.kill.assert_called_once()
+
+
+def test_apply_registration_key_persists_and_preserves_sdf_stop(tmp_path):
+    fake_home = tmp_path / "home"
+    fake_cfg = tmp_path / "config"
+    ripper = MakeMKVRipper()
+
+    reg_proc = MagicMock(returncode=0, stdout="ok")
+    with patch("backend.core.ripper.Path.home", return_value=fake_home), \
+         patch("backend.core.ripper.os.getuid", return_value=1000), \
+         patch("backend.core.ripper.subprocess.run", return_value=reg_proc) as mock_run:
+        ok = ripper.apply_registration_key("M-TEST-KEY-123", config_dir=fake_cfg, sdf_stop="DRIVE_A_1.0_SER1")
+
+    assert ok is True
+    assert ripper.sdf_stop == "DRIVE_A_1.0_SER1"
+    mock_run.assert_called_once()
+    conf = (fake_cfg / ".MakeMKV" / "settings.conf").read_text(encoding="utf-8")
+    assert 'app_Key = "M-TEST-KEY-123"' in conf
+    assert 'sdf_Stop = "DRIVE_A_1.0_SER1"' in conf
+
+    # Updating key alone with sdf_stop=None must preserve existing sdf_Stop
+    with patch("backend.core.ripper.Path.home", return_value=fake_home), \
+         patch("backend.core.ripper.os.getuid", return_value=1000), \
+         patch("backend.core.ripper.subprocess.run", return_value=reg_proc):
+        assert ripper.apply_registration_key("M-TEST-KEY-456", config_dir=fake_cfg, sdf_stop=None) is True
+    conf2 = (fake_cfg / ".MakeMKV" / "settings.conf").read_text(encoding="utf-8")
+    assert 'app_Key = "M-TEST-KEY-456"' in conf2
+    assert 'sdf_Stop = "DRIVE_A_1.0_SER1"' in conf2
+
+    # Updating sdf_stop alone with empty key must preserve app_Key and skip makemkvcon reg
+    with patch("backend.core.ripper.Path.home", return_value=fake_home), \
+         patch("backend.core.ripper.os.getuid", return_value=1000), \
+         patch("backend.core.ripper.subprocess.run") as mock_run_none:
+        assert ripper.apply_registration_key("", config_dir=fake_cfg, sdf_stop="DRIVE_B_2.0_SER2") is True
+    mock_run_none.assert_not_called()
+    conf3 = (fake_cfg / ".MakeMKV" / "settings.conf").read_text(encoding="utf-8")
+    assert 'app_Key = "M-TEST-KEY-456"' in conf3
+    assert 'sdf_Stop = "DRIVE_B_2.0_SER2"' in conf3
+    assert ripper.sdf_stop == "DRIVE_B_2.0_SER2"
+
+
 
 

@@ -241,6 +241,7 @@ class SettingsUpdateRequest(BaseModel):
     audio_passthrough: Optional[bool] = None
     include_commentary_tracks: Optional[bool] = None
     makemkv_key: Optional[str] = None
+    makemkv_sdf_stop: Optional[str] = None
     plex_refresh_on_export: Optional[bool] = None
     min_title_length_seconds: Optional[int] = None
     max_concurrent_transcodes: Optional[int] = None

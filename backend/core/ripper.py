@@ -37,10 +37,26 @@ class PartialExtractionError(RuntimeError):
 class MakeMKVRipper:
     """Manages MakeMKV robotic-mode disc ripping with isolated per-drive process tracking."""
 
-    def __init__(self, makemkvcon_bin: str = "makemkvcon"):
+    DISC_OPEN_TIMEOUT: float = 120.0      # Max seconds without stdout while opening disc / analyzing DVD VM
+    MAX_DISC_OPEN_DURATION: float = 300.0 # Hard cap at 0.0% open phase with zero output even if stdout trickles
+    ACTIVE_RIP_TIMEOUT: float = 360.0     # Max seconds without stdout while actively writing MKVs
+
+    def __init__(self, makemkvcon_bin: str = "makemkvcon", sdf_stop: str = ""):
         self.makemkvcon_bin = makemkvcon_bin
+        self.sdf_stop = (sdf_stop or "").strip().strip('"').strip("'")
         self._active_processes: dict[str, asyncio.subprocess.Process] = {}
         self._launch_lock = asyncio.Lock()
+
+    def set_sdf_stop(self, sdf_stop: Optional[str]) -> None:
+        """Updates the MakeMKV SDF_STOP drive identifier string used when launching makemkvcon."""
+        self.sdf_stop = (sdf_stop or "").strip().strip('"').strip("'")
+
+    def _makemkv_env(self) -> dict[str, str]:
+        """Builds subprocess environment including SDF_STOP when configured."""
+        env = dict(os.environ)
+        if self.sdf_stop:
+            env["SDF_STOP"] = self.sdf_stop
+        return env
 
     def _resolve_binary(self) -> str:
         candidates = [
@@ -76,14 +92,15 @@ class MakeMKVRipper:
     async def get_disc_info(self, device: str = "/dev/sr0") -> dict:
         """Runs makemkvcon info to inspect titles, track lengths, and chapter markers."""
         binary = self._resolve_binary()
-        cmd = [binary, "-r", "info", f"dev:{device}", "--minlength=120"]
+        cmd = [binary, "-r", "--noscan", "info", f"dev:{device}", "--minlength=120"]
         logger.info("Executing: %s", " ".join(cmd))
 
         async with self._launch_lock:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+                stderr=asyncio.subprocess.PIPE,
+                env=self._makemkv_env(),
             )
             await asyncio.sleep(0.5)
 
@@ -160,6 +177,7 @@ class MakeMKVRipper:
         cmd = [
             binary,
             "-r",
+            "--noscan",
             "--progress=-stdout",
             f"--minlength={min_length_seconds}",
             "mkv",
@@ -176,7 +194,8 @@ class MakeMKVRipper:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT
+                stderr=asyncio.subprocess.STDOUT,
+                env=self._makemkv_env(),
             )
             self._active_processes[device] = proc
             await asyncio.sleep(8.0)
@@ -238,20 +257,53 @@ class MakeMKVRipper:
         # Notify initial opening state so UI immediately reflects active work
         _notify_progress(0.0, "Opening disc & reading TOC...", None)
 
-        DISC_OPEN_TIMEOUT = 120.0  # Max seconds without output while opening disc / analyzing DVD VM
-        ACTIVE_RIP_TIMEOUT = 360.0 # Max seconds without output while actively writing MKVs
+        def _output_mkv_bytes() -> int:
+            try:
+                return sum(f.stat().st_size for f in output_dir.glob("*.mkv") if f.is_file() and not f.name.startswith("."))
+            except Exception:
+                return 0
+
+        def _abort_stalled(log_msg: str, err_msg: str) -> None:
+            is_scrambled = has_scrambled_error or self.check_scrambled_errors(device, dmesg_baseline)
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            if is_scrambled:
+                logger.error("MakeMKV hung due to hardware CSS scrambled sector rejection on %s. Terminating process.", device)
+                raise RuntimeError(
+                    f"Hardware CSS Error on {device}: The drive hardware rejected reading encrypted DVD sectors "
+                    "('Read of scrambled sector without authentication'). This drive enforces RPC-2 region restrictions "
+                    "and cannot authenticate CSS for this disc. Please use a LibreDrive-enabled optical drive (e.g. /dev/sr7)."
+                )
+            logger.warning("%s", log_msg)
+            raise RuntimeError(err_msg)
+
+        def _check_open_phase_timeout(now_mono: float) -> None:
+            if is_saving_titles or total_progress != 0.0 or ripped_files:
+                return
+            if (now_mono - open_phase_start) >= self.MAX_DISC_OPEN_DURATION and _output_mkv_bytes() == 0:
+                _abort_stalled(
+                    f"MakeMKV stalled on {device}: Opening disc exceeded {int(self.MAX_DISC_OPEN_DURATION)}s at 0.0% "
+                    f"during '{current_op}' with no titles written. Terminating process.",
+                    f"MakeMKV stalled on {device}: Opening disc exceeded {int(self.MAX_DISC_OPEN_DURATION)}s at 0.0% "
+                    f"during '{current_op}' with no titles written. The disc may have read errors or copy protection.",
+                )
+
+        open_phase_start = time.monotonic()
 
         try:
             assert proc.stdout is not None
             while True:
                 # Dynamic timeout based on phase
-                timeout = DISC_OPEN_TIMEOUT if total_progress == 0.0 and not ripped_files else ACTIVE_RIP_TIMEOUT
+                timeout = self.DISC_OPEN_TIMEOUT if total_progress == 0.0 and not ripped_files else self.ACTIVE_RIP_TIMEOUT
                 try:
                     line_bytes = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout)
                 except asyncio.TimeoutError:
                     if proc.returncode is None:
-                        curr_file_bytes = sum(f.stat().st_size for f in output_dir.glob("*.mkv") if f.is_file() and not f.name.startswith("."))
+                        curr_file_bytes = _output_mkv_bytes()
                         now_mono = time.monotonic()
+                        _check_open_phase_timeout(now_mono)
 
                         # Check actual block I/O read_bytes (not rchar, which counts startup binary/library reads)
                         curr_read_bytes = 0
@@ -284,24 +336,11 @@ class MakeMKVRipper:
                             # Files exist or real disc sectors were read recently
                             continue
 
-                        is_scrambled = has_scrambled_error or self.check_scrambled_errors(device, dmesg_baseline)
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
-                        if is_scrambled:
-                            logger.error("MakeMKV hung due to hardware CSS scrambled sector rejection on %s. Terminating process.", device)
-                            raise RuntimeError(
-                                f"Hardware CSS Error on {device}: The drive hardware rejected reading encrypted DVD sectors "
-                                "('Read of scrambled sector without authentication'). This drive enforces RPC-2 region restrictions "
-                                "and cannot authenticate CSS for this disc. Please use a LibreDrive-enabled optical drive (e.g. /dev/sr7)."
-                            )
-                        else:
-                            logger.warning("MakeMKV stalled on %s (no output for %ds with progress=%.1f%%). Terminating process.", device, int(timeout), total_progress)
-                            raise RuntimeError(
-                                f"MakeMKV stalled on {device}: No response received for {int(timeout)}s during '{current_op}'. "
-                                "The disc may be unreadable or copy-protected."
-                            )
+                        _abort_stalled(
+                            f"MakeMKV stalled on {device} (no output for {int(timeout)}s with progress={total_progress:.1f}%). Terminating process.",
+                            f"MakeMKV stalled on {device}: No response received for {int(timeout)}s during '{current_op}'. "
+                            "The disc may be unreadable or copy-protected.",
+                        )
                     break
 
                 if not line_bytes:
@@ -530,6 +569,8 @@ class MakeMKVRipper:
                                     except Exception as te:
                                         logger.debug("[%s] on_disc_title callback error: %s", device, te)
 
+                _check_open_phase_timeout(time.monotonic())
+
             await proc.wait()
             rc = proc.returncode
         finally:
@@ -654,14 +695,25 @@ class MakeMKVRipper:
 
     DEFAULT_BETA_KEY = ""
 
-    def apply_registration_key(self, key: Optional[str] = None, config_dir: Optional[Path] = None) -> bool:
+    def apply_registration_key(
+        self,
+        key: Optional[str] = None,
+        config_dir: Optional[Path] = None,
+        sdf_stop: Optional[str] = None,
+    ) -> bool:
         """
-        Saves MakeMKV registration key permanently to settings.conf and registers with makemkvcon.
+        Saves MakeMKV registration key and/or sdf_Stop drive override to settings.conf
+        and registers with makemkvcon when a registration key is provided.
         """
         clean_key = (key or "").strip().strip('"').strip("'")
         if not clean_key:
             clean_key = self.DEFAULT_BETA_KEY
-        if not clean_key:
+        clean_sdf: Optional[str] = None
+        if sdf_stop is not None:
+            clean_sdf = sdf_stop.strip().strip('"').strip("'")
+            self.sdf_stop = clean_sdf
+
+        if not clean_key and clean_sdf is None:
             logger.info("No MakeMKV registration key configured; skipping registration.")
             return False
 
@@ -680,15 +732,22 @@ class MakeMKVRipper:
                     with open(conf_path, "r", encoding="utf-8", errors="ignore") as f:
                         existing_lines = [
                             l for l in f.readlines()
-                            if not l.strip().startswith("app_Key") and not l.strip().startswith("app_PreferredLanguage")
+                            if not (clean_key and (l.strip().startswith("app_Key") or l.strip().startswith("app_PreferredLanguage")))
+                            and not (clean_sdf is not None and l.strip().startswith("sdf_Stop"))
                         ]
-                existing_lines.append(f'app_Key = "{clean_key}"\n')
-                existing_lines.append('app_PreferredLanguage = "eng"\n')
+                if clean_key:
+                    existing_lines.append(f'app_Key = "{clean_key}"\n')
+                    existing_lines.append('app_PreferredLanguage = "eng"\n')
+                if clean_sdf is not None:
+                    existing_lines.append(f'sdf_Stop = "{clean_sdf}"\n')
                 with open(conf_path, "w", encoding="utf-8") as f:
                     f.writelines(existing_lines)
-                logger.info("Saved MakeMKV registration key and preferred language to %s", conf_path)
+                logger.info("Updated MakeMKV settings.conf at %s", conf_path)
             except Exception as e:
                 logger.warning("Could not write MakeMKV config to %s: %s", conf_path, e)
+
+        if not clean_key:
+            return True
 
         binary = self._resolve_binary()
         try:

@@ -99,8 +99,10 @@ async def _identify_and_confirm_drive_title(
 
 
 def _should_skip_label_only_history(device_path: str, disc_label: Optional[str]) -> bool:
-    """Returns True when physical fingerprinting distinguishes this disc from previously ripped discs with the same label."""
+    """Returns True when generic labels or physical fingerprinting prevent label-only 'already ripped' false positives."""
     api = _api()
+    if api.drive_manager.is_placeholder_disc_label(disc_label):
+        return True
     if api.drive_manager.has_distinct_completed_fingerprint(device_path, disc_label):
         return True
     boxset_reg = getattr(api.metadata_fetcher, "boxset_registry", None)
@@ -419,10 +421,10 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
     # Check if this show is animated to apply profile before job creation
     show_hint, _, _ = api.metadata_fetcher.clean_disc_title(disc_label)
     anim_prof = None
-    if show_hint:
+    drv = api.drive_manager.get_drive(dev)
+    if show_hint and not (drv and (drv.profile_override or drv.profile_confirmed)):
         try:
             is_anim = await api.metadata_fetcher.is_show_animated(show_hint)
-            drv = api.drive_manager.get_drive(dev)
             if is_anim and drv and not drv.profile_override:
                 anim_prof = "bluray_animation" if "BD" in (disc_type or "").upper() else "dvd_animation"
                 drv.active_profile = anim_prof

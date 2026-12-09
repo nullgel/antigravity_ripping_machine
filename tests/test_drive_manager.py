@@ -746,6 +746,39 @@ def test_get_disc_fingerprint_uses_live_blkgetsize64_and_ignores_stale_sysfs():
         assert open_calls == [os.O_RDONLY | os.O_NONBLOCK]
 
 
+def test_is_placeholder_disc_label_and_skip_label_only_history():
+    from backend.api import main as api_main
+    from backend.services.pipeline import _should_skip_label_only_history
+
+    assert DriveManager.is_placeholder_disc_label("DISC") is True
+    assert DriveManager.is_placeholder_disc_label("DVD_VIDEO") is True
+    assert DriveManager.is_placeholder_disc_label("BD-ROM") is True
+    assert DriveManager.is_placeholder_disc_label("") is True
+    assert DriveManager.is_placeholder_disc_label(None) is True
+    assert DriveManager.is_placeholder_disc_label("BATTERIES_NOT_INCLUDED") is False
+    assert DriveManager.is_placeholder_disc_label("VOYAGER_S6D2") is False
+
+    dm = api_main.drive_manager
+    with patch.object(dm, "has_distinct_completed_fingerprint", return_value=False), \
+         patch.object(dm, "get_disc_fingerprint", return_value=None):
+        assert _should_skip_label_only_history("/dev/sr6", "DISC") is True
+        assert _should_skip_label_only_history("/dev/sr6", "DVD_VIDEO") is True
+        assert _should_skip_label_only_history("/dev/sr6", "BLADE_RUNNER") is False
+
+
+def test_fetch_drive_serials_uses_noscan():
+    dm = DriveManager(default_device="/dev/sr0")
+    mock_res = MagicMock(returncode=0, stdout='DRV:0,0,999,0,"DVD-ROM VENDOR MODEL D.02 ABC12345","","/dev/sr0"\n')
+    with patch("shutil.which", return_value="/usr/bin/makemkvcon"), \
+         patch("subprocess.run", return_value=mock_res) as mock_run:
+        serials = dm._fetch_drive_serials()
+
+    cmd = mock_run.call_args[0][0]
+    assert "--noscan" in cmd
+    assert "disc:9999" in cmd
+    assert serials.get("/dev/sr0") == "ABC12345"
+
+
 
 
 

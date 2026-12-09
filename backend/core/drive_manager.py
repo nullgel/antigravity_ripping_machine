@@ -232,7 +232,7 @@ class DriveManager:
 
         try:
             res = subprocess.run(
-                [bin_path, "-r", "info", "disc:9999"],
+                [bin_path, "-r", "--noscan", "info", "disc:9999"],
                 capture_output=True,
                 text=True,
                 timeout=12
@@ -265,6 +265,12 @@ class DriveManager:
         except Exception as e:
             logger.debug("Failed to query drive serial numbers via MakeMKV: %s", e)
         return serials
+
+    @staticmethod
+    def is_placeholder_disc_label(label: Optional[str]) -> bool:
+        """Returns True when a disc volume label is a generic/placeholder string (e.g. DISC, DVD_VIDEO)."""
+        norm = re.sub(r"[^A-Z0-9]", "", (label or "").upper())
+        return norm in _PLACEHOLDER_DISC_LABELS
 
     @staticmethod
     def detect_drive_capabilities(model: Optional[str], disc_type: Optional[str] = None) -> list[str]:

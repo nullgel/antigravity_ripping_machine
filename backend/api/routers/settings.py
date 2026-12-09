@@ -235,8 +235,13 @@ async def update_settings(req: SettingsUpdateRequest):
         await api.emit_log(f"Configured video encoder engine: {enc_lbl}", "info")
     if req.audio_passthrough is not None:
         api.transcoder.set_audio_passthrough(req.audio_passthrough)
-    if req.makemkv_key is not None:
-        api.ripper.apply_registration_key(api.settings.makemkv_key, api.settings.config_dir)
+    if req.makemkv_key is not None or req.makemkv_sdf_stop is not None:
+        sdf_val = (
+            api.settings.makemkv_sdf_stop
+            if req.makemkv_sdf_stop is not None
+            else (getattr(api.settings, "makemkv_sdf_stop", "") or None)
+        )
+        api.ripper.apply_registration_key(api.settings.makemkv_key, api.settings.config_dir, sdf_stop=sdf_val)
     if req.gemini_api_key is not None or req.gemini_model is not None:
         api.gemini_matcher = GeminiMatcher(api.settings.gemini_api_key, api.settings.gemini_model)
     if req.allowed_rerip_series is not None:

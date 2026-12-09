@@ -77,7 +77,7 @@ logger = logging.getLogger("agrm.api")
 settings: AGRMSettings = load_settings()
 job_store = JobStore(settings.db_path)
 drive_manager = DriveManager(settings.optical_device, settings.drive_poll_interval_sec, getattr(settings, "drive_labels", {}))
-ripper = MakeMKVRipper(settings.makemkvcon_path)
+ripper = MakeMKVRipper(settings.makemkvcon_path, sdf_stop=getattr(settings, "makemkv_sdf_stop", ""))
 transcoder = HandBrakeTranscoder(
     settings.handbrake_path,
     settings.encoder_type,
@@ -465,7 +465,11 @@ async def lifespan(app: FastAPI):
     await job_store.init_db()
     _load_system_log_history()
     await job_store.cleanup_stale_jobs()
-    ripper.apply_registration_key(settings.makemkv_key, settings.config_dir)
+    ripper.apply_registration_key(
+        settings.makemkv_key,
+        settings.config_dir,
+        sdf_stop=getattr(settings, "makemkv_sdf_stop", "") or None,
+    )
     poll_task = asyncio.create_task(drive_manager.poll_loop())
     thermal_task = asyncio.create_task(_cluster_thermal_monitor_loop())
     spawn(auto_resume_raw_folders(), name="auto_resume_raw_folders")
