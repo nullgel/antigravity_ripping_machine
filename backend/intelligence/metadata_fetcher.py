@@ -1,9 +1,11 @@
 import asyncio
 import difflib
+import html
 import inspect
 import logging
 import re
 from typing import Any, Callable, Optional
+from urllib.parse import quote
 import httpx
 
 logger = logging.getLogger("agrm.metadata_fetcher")
@@ -356,6 +358,242 @@ class MetadataFetcher:
             logger.debug("TMDB episode summary enrichment skipped for '%s': %s", show_info.get("title"), err)
 
     @staticmethod
+    def _norm_ep_key(title: str) -> str:
+        s = (title or "").lower().replace("&", " and ")
+        return re.sub(r'[^a-z0-9]', '', s)
+
+    @staticmethod
+    def _clean_wikitext_summary(raw: str) -> str:
+        if not raw:
+            return ""
+        text = re.sub(r'<!--[\s\S]*?-->', ' ', raw)
+        text = re.sub(r'<ref\b[^>/]*/>', '', text, flags=re.IGNORECASE)
+        text = re.sub(r'<ref\b[^>]*>[\s\S]*?</ref>', '', text, flags=re.IGNORECASE)
+        text = re.sub(r"\[\[(?:File|Image):[^\]]*\]\]", '', text, flags=re.IGNORECASE)
+        for _ in range(3):
+            text = re.sub(r'\[\[[^|\[\]]+\|([^\[\]]+)\]\]', r'\1', text)
+            text = re.sub(r'\[\[([^\[\]]+)\]\]', r'\1', text)
+        text = text.replace("{{'}}", "'").replace("{{'s}}", "'s")
+        for _ in range(5):
+            prev = text
+            text = re.sub(r'\{\{[^{}]*\}\}', '', text)
+            if text == prev:
+                break
+        text = text.replace("'''", "").replace("''", "")
+        text = re.sub(r'<[^>]+>', ' ', text)
+        text = html.unescape(text)
+        return re.sub(r'\s+', ' ', text).strip()
+
+    @classmethod
+    def _extract_wikipedia_episode_summaries(cls, wikitext: str) -> dict[str, str]:
+        """Extracts `{normalized_title: summary}` from MediaWiki `{{Episode list}}` blocks."""
+        if not wikitext:
+            return {}
+        summaries: dict[str, str] = {}
+        n = len(wikitext)
+        for m in re.finditer(r'\{\{\s*Episode\s+list', wikitext, re.IGNORECASE):
+            pos = m.start() + 2
+            depth = 2
+            while pos < n and depth > 0:
+                if wikitext[pos:pos + 2] == '{{':
+                    depth += 2
+                    pos += 2
+                elif wikitext[pos:pos + 2] == '}}':
+                    depth -= 2
+                    pos += 2
+                else:
+                    pos += 1
+            if depth != 0:
+                continue
+            block = wikitext[m.start() + 2:pos - 2]
+
+            parts: list[str] = []
+            buf: list[str] = []
+            b_depth = 0
+            l_depth = 0
+            i = 0
+            blen = len(block)
+            while i < blen:
+                two = block[i:i + 2]
+                if two == '{{':
+                    b_depth += 2
+                    buf.append(two)
+                    i += 2
+                elif two == '}}' and b_depth >= 2:
+                    b_depth -= 2
+                    buf.append(two)
+                    i += 2
+                elif two == '[[':
+                    l_depth += 2
+                    buf.append(two)
+                    i += 2
+                elif two == ']]' and l_depth >= 2:
+                    l_depth -= 2
+                    buf.append(two)
+                    i += 2
+                elif block[i] == '|' and b_depth == 0 and l_depth == 0:
+                    parts.append(''.join(buf))
+                    buf = []
+                    i += 1
+                else:
+                    buf.append(block[i])
+                    i += 1
+            if buf:
+                parts.append(''.join(buf))
+
+            fields: dict[str, str] = {}
+            for part in parts[1:]:
+                if '=' not in part:
+                    continue
+                k, v = part.split('=', 1)
+                fields[k.strip().lower()] = v.strip()
+
+            clean_sum = cls._clean_wikitext_summary(fields.get("shortsummary") or "")
+            if not clean_sum:
+                continue
+
+            for raw_t in (fields.get("title"), fields.get("alttitle")):
+                if not raw_t:
+                    continue
+                clean_t = cls._clean_wikitext_summary(raw_t).strip('"\' ')
+                if not clean_t:
+                    continue
+                key = cls._norm_ep_key(clean_t)
+                if key:
+                    summaries.setdefault(key, clean_sum)
+                stripped_t = re.sub(r'^(?:the|a|an)\s+', '', clean_t, flags=re.IGNORECASE).strip()
+                s_key = cls._norm_ep_key(stripped_t)
+                if len(s_key) >= 4:
+                    summaries.setdefault(s_key, clean_sum)
+
+        return summaries
+
+    @staticmethod
+    def _extract_wikipedia_transcluded_seasons(wikitext: str) -> list[str]:
+        """Finds transcluded Wikipedia subpages like `{{:Home Movies (season 3)}}`."""
+        seen: set[str] = set()
+        pages: list[str] = []
+        for raw_name in re.findall(r'\{\{:([^|}\n]+)\}\}', wikitext or ""):
+            name = raw_name.strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            pages.append(name)
+            if len(pages) >= 16:
+                break
+        return pages
+
+    async def _fetch_wikipedia_wikitexts(self, titles: list[str]) -> dict[str, str]:
+        """Fetches raw MediaWiki wikitext for one or more page titles in a single API call."""
+        clean_titles = [t.strip() for t in titles if t and t.strip()]
+        if not clean_titles:
+            return {}
+        headers = {"User-Agent": "AGRM/1.0 (media-metadata)"}
+        out: dict[str, str] = {}
+        for idx in range(0, len(clean_titles), 10):
+            batch = clean_titles[idx:idx + 10]
+            encoded = quote("|".join(batch), safe="|")
+            url = (
+                "https://en.wikipedia.org/w/api.php"
+                "?action=query&prop=revisions&rvprop=content&rvslots=main"
+                f"&redirects=1&format=json&titles={encoded}"
+            )
+            res = await self.client.get(url, headers=headers, timeout=8.0)
+            if res.status_code != 200:
+                continue
+            pages = ((res.json() or {}).get("query") or {}).get("pages") or {}
+            if not isinstance(pages, dict):
+                continue
+            for page in pages.values():
+                if not isinstance(page, dict) or "missing" in page:
+                    continue
+                revs = page.get("revisions") or []
+                if not revs:
+                    continue
+                rev0 = revs[0] or {}
+                txt = ((rev0.get("slots") or {}).get("main") or {}).get("*") or rev0.get("*") or ""
+                if txt:
+                    out[page.get("title") or ""] = txt
+        return out
+
+    async def _enrich_missing_summaries_from_wikipedia(self, show_info: dict) -> None:
+        """Populates blank TVMaze episode summaries from Wikipedia episode lists (no API key needed)."""
+        eps = (show_info or {}).get("episodes") or []
+        if not eps:
+            return
+        empty_count = sum(1 for ep in eps if not (ep.get("summary") or "").strip())
+        if empty_count * 2 < len(eps):
+            return
+
+        title = (show_info.get("title") or "").strip()
+        if not title:
+            return
+
+        try:
+            direct_title = f"List of {title} episodes"
+            fetched = await self._fetch_wikipedia_wikitexts([direct_title])
+            if not fetched:
+                headers = {"User-Agent": "AGRM/1.0 (media-metadata)"}
+                s_url = (
+                    "https://en.wikipedia.org/w/api.php"
+                    "?action=query&list=search&srlimit=3&format=json"
+                    f"&srsearch={quote(direct_title)}"
+                )
+                s_res = await self.client.get(s_url, headers=headers, timeout=8.0)
+                if s_res.status_code == 200:
+                    hits = ((s_res.json() or {}).get("query") or {}).get("search") or []
+                    t_core = self._norm_title_core(title)
+                    chosen_hit = next(
+                        (
+                            h.get("title")
+                            for h in hits
+                            if "episode" in (h.get("title") or "").lower()
+                            and (not t_core or t_core in self._norm_title_core(h.get("title") or ""))
+                        ),
+                        None,
+                    )
+                    if chosen_hit:
+                        fetched = await self._fetch_wikipedia_wikitexts([chosen_hit])
+
+            if not fetched:
+                return
+
+            summaries: dict[str, str] = {}
+            transcluded: list[str] = []
+            for txt in fetched.values():
+                summaries.update(self._extract_wikipedia_episode_summaries(txt))
+                for sub_page in self._extract_wikipedia_transcluded_seasons(txt):
+                    if sub_page not in transcluded:
+                        transcluded.append(sub_page)
+
+            if transcluded and len(summaries) < (len(eps) // 2):
+                sub_texts = await self._fetch_wikipedia_wikitexts(transcluded)
+                for txt in sub_texts.values():
+                    for k, v in self._extract_wikipedia_episode_summaries(txt).items():
+                        summaries.setdefault(k, v)
+
+            if not summaries:
+                return
+
+            for ep in eps:
+                if (ep.get("summary") or "").strip():
+                    continue
+                ep_title = (ep.get("title") or "").strip()
+                if not ep_title:
+                    continue
+                key = self._norm_ep_key(ep_title)
+                matched_sum = summaries.get(key)
+                if not matched_sum:
+                    stripped = re.sub(r'^(?:the|a|an)\s+', '', ep_title, flags=re.IGNORECASE).strip()
+                    s_key = self._norm_ep_key(stripped)
+                    if len(s_key) >= 4:
+                        matched_sum = summaries.get(s_key)
+                if matched_sum:
+                    ep["summary"] = matched_sum
+        except Exception as err:
+            logger.debug("Wikipedia episode summary enrichment skipped for '%s': %s", title, err)
+
+    @staticmethod
     def _norm_title_core(text: str) -> str:
         """Normalizes a title by stripping punctuation and common stop/noise words."""
         stop_words = {"the", "and", "of", "a", "an", "show", "series"}
@@ -402,6 +640,7 @@ class MetadataFetcher:
                 ):
                     show_info = self._build_show_info(data)
                     await self._enrich_missing_summaries_from_tmdb(show_info)
+                    await self._enrich_missing_summaries_from_wikipedia(show_info)
                     self._cache[cache_key] = show_info
                     return show_info
                 logger.info(
@@ -425,6 +664,7 @@ class MetadataFetcher:
                         if self._titles_match(clean_q, matched_name):
                             show_info = self._build_show_info(data)
                             await self._enrich_missing_summaries_from_tmdb(show_info)
+                            await self._enrich_missing_summaries_from_wikipedia(show_info)
                             self._cache[cache_key] = show_info
                             return show_info
                 except Exception:
@@ -454,6 +694,7 @@ class MetadataFetcher:
                         if res2.status_code == 200:
                             show_info = self._build_show_info(res2.json(), best_show=best_show)
                             await self._enrich_missing_summaries_from_tmdb(show_info)
+                            await self._enrich_missing_summaries_from_wikipedia(show_info)
                             self._cache[cache_key] = show_info
                             return show_info
         except Exception as e2:

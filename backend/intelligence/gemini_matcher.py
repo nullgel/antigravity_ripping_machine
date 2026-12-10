@@ -110,7 +110,7 @@ class GeminiMatcher:
             if not use_compact or (season_hint is not None and ep.get("season") == season_hint):
                 clean_summary = re.sub(r'<[^>]+>', '', ep.get("summary") or "").strip()
                 if clean_summary:
-                    lines.append(f"S{s_num:02d}E{e_num:02d}: '{title}' (Runtime: {runtime}m) - Summary: {clean_summary[:140]}")
+                    lines.append(f"S{s_num:02d}E{e_num:02d}: '{title}' (Runtime: {runtime}m) - Summary: {clean_summary[:260]}")
                 else:
                     lines.append(f"S{s_num:02d}E{e_num:02d}: '{title}' (Runtime: {runtime}m)")
             else:
@@ -187,6 +187,7 @@ INSTRUCTIONS:
    - IMPORTANT RECAP GUARD: Multi-part episodes often open with a 30-60s "Previously on..." recap of the prior part. Rely on later main-body frames (2-7m+) and post-opening dialogue rather than opening recap lines.
    - IMPORTANT FILENAME GUARD: Never trust SxxEyy numbers from filenames — split segments and DVD rips often carry arbitrary pre-match placeholder numbers. Rely strictly on title cards, opening credits, visual scenes, and subtitle dialogue.
    - NO-SUBTITLE / LOW-CLUE GUARD: If subtitles are unavailable, examine the early title-card frames carefully for episode title text and distinctive visual props/settings rather than guessing by process of elimination.
+   - DVD TRACK ORDER TIEBREAKER: Commercial TV DVDs usually (though not always) store episodes in consecutive order on each disc. Never override clear dialogue or title-card evidence with track order, but use neighboring claimed tracks as a tiebreaker if a track's plot clues are sparse or ambiguous.
 2. Determine whether this track is a Feature Film / Standalone Movie ('media_type': 'movie') or a Television Series Episode ('media_type': 'tv').
    - Standalone Movies (e.g. Close Encounters, Star Wars, Matrix, films):
      * Set "media_type": "movie"

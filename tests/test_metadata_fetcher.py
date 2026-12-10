@@ -901,5 +901,103 @@ async def test_metadata_fetcher_strips_html_and_enriches_blank_summaries_from_tm
         await fetcher.close()
 
 
+@pytest.mark.asyncio
+async def test_metadata_fetcher_wikipedia_summary_enrichment_with_transcluded_seasons(monkeypatch):
+    assert MetadataFetcher._clean_wikitext_summary(
+        "Melissa dates a [[French people|French]] boy named ''Octavio''.<ref name=\"fn1\">cite</ref> {{cn|date=May 2020}}"
+    ) == "Melissa dates a French boy named Octavio."
+
+    sample_sublist = """
+{{Episode list/sublist|Home Movies season 3
+ |EpisodeNumber2 = 5
+ |Title=Four's Company
+ |OriginalAirDate={{Start date|2002|10|06}}
+ |ShortSummary=Melissa begins dating [[Octavio]], while Brendon and Melissa argue over a [[Susan B. Anthony]] school project.
+}}
+{{Episode list/sublist|Home Movies season 3
+ |EpisodeNumber2 = 7
+ |Title=My Cheatin' Heart<ref>Note</ref>
+ |OriginalAirDate={{Start date|2002|10|20}}
+ |ShortSummary=Andrew signs Brendon up for [[golf]] lessons while Brendon tries to shoot his movie backwards.
+}}
+{{Episode list/sublist|Home Movies season 3
+ |EpisodeNumber2 = 9
+ |Title="Storm Warning"
+ |OriginalAirDate={{Start date|2002|11|03}}
+ |ShortSummary=Coach McGuirk wants Paula to pose as his fiancée for his visiting sister during a severe storm.
+}}
+"""
+    extracted = MetadataFetcher._extract_wikipedia_episode_summaries(sample_sublist)
+    assert "fourscompany" in extracted
+    assert "Susan B. Anthony" in extracted["fourscompany"]
+    assert "golf lessons" in extracted["mycheatinheart"]
+    assert "visiting sister" in extracted["stormwarning"]
+
+    fetcher = MetadataFetcher(tmdb_api_key=None)
+
+    class FakeResponse:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    async def fake_get(url, *args, **kwargs):
+        if "api.tvmaze.com/singlesearch/shows" in url:
+            return FakeResponse(200, {
+                "id": 999,
+                "name": "Home Movies",
+                "premiered": "1999-04-26",
+                "summary": "<p>Brendon Small.</p>",
+                "type": "Animation",
+                "genres": ["Comedy"],
+                "_embedded": {
+                    "episodes": [
+                        {"season": 3, "number": 5, "name": "Four's Company", "summary": "", "runtime": 22},
+                        {"season": 3, "number": 7, "name": "My Cheatin' Heart", "summary": None, "runtime": 22},
+                        {"season": 3, "number": 9, "name": "Storm Warning", "summary": "", "runtime": 22},
+                    ]
+                },
+            })
+        if "en.wikipedia.org/w/api.php" in url and "List%20of%20Home%20Movies%20episodes" in url:
+            return FakeResponse(200, {
+                "query": {
+                    "pages": {
+                        "101": {
+                            "pageid": 101,
+                            "title": "List of Home Movies episodes",
+                            "revisions": [{"slots": {"main": {"*": "{{:Home Movies (season 3)}}"}}}],
+                        }
+                    }
+                }
+            })
+        if "en.wikipedia.org/w/api.php" in url and "Home%20Movies%20%28season%203%29" in url:
+            return FakeResponse(200, {
+                "query": {
+                    "pages": {
+                        "202": {
+                            "pageid": 202,
+                            "title": "Home Movies (season 3)",
+                            "revisions": [{"slots": {"main": {"*": sample_sublist}}}],
+                        }
+                    }
+                }
+            })
+        return FakeResponse(404, {})
+
+    monkeypatch.setattr(fetcher.client, "get", fake_get)
+    try:
+        info = await fetcher.search_show("Home Movies")
+        assert info is not None
+        by_title = {e["title"]: e["summary"] for e in info["episodes"]}
+        assert "Susan B. Anthony" in by_title["Four's Company"]
+        assert "golf lessons" in by_title["My Cheatin' Heart"]
+        assert "visiting sister" in by_title["Storm Warning"]
+    finally:
+        await fetcher.close()
+
+
+
 
 
