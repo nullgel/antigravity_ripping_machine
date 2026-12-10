@@ -111,9 +111,10 @@ class AGRMSettings(BaseModel):
     cluster_thermal_pause_c: int = int(os.getenv("CLUSTER_THERMAL_PAUSE_C", "85"))
     cluster_thermal_resume_c: int = int(os.getenv("CLUSTER_THERMAL_RESUME_C", "75"))
 
-    # Gemini AI Intelligence
+    # Gemini AI & Metadata Intelligence
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
     gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+    tmdb_api_key: str = os.getenv("TMDB_API_KEY", "")
     auto_export_threshold: float = float(os.getenv("AUTO_EXPORT_THRESHOLD", "0.95"))
     review_mode: bool = os.getenv("REVIEW_MODE", "true").lower() in ("true", "1", "yes")
     exclude_extras: bool = os.getenv("EXCLUDE_EXTRAS", "true").lower() in ("true", "1", "yes")

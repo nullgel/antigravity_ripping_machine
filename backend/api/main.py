@@ -99,7 +99,7 @@ cluster_telemetry = ClusterTelemetryCollector(
     ssh_key_path=transcoder.ssh_key_path,
     ssh_known_hosts_path=transcoder.ssh_known_hosts_path,
 )
-metadata_fetcher = MetadataFetcher()
+metadata_fetcher = MetadataFetcher(tmdb_api_key=settings.tmdb_api_key)
 media_analyzer = MediaAnalyzer()
 gemini_matcher = GeminiMatcher(settings.gemini_api_key, settings.gemini_model)
 file_organizer = FileOrganizer(settings.media_dir, settings.plex_url, settings.plex_token)

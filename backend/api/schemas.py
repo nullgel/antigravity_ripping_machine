@@ -232,6 +232,7 @@ class IgnoreTranscodeTrackRequest(BaseModel):
 class SettingsUpdateRequest(BaseModel):
     gemini_api_key: Optional[str] = None
     gemini_model: Optional[str] = None
+    tmdb_api_key: Optional[str] = None
     auto_rip_on_insert: Optional[bool] = None
     auto_eject_on_finish: Optional[bool] = None
     auto_eject_already_ripped: Optional[bool] = None

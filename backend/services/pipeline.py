@@ -1326,17 +1326,40 @@ async def process_ripped_tracks(
         # 3. Disc Metadata Lookup & Quality Profile Resolution
         show_hint, season_hint, disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
         boxset_matched = False
+        tmdb_movie_runtime_sec: Optional[int] = None
         if triage_plan.is_movie_disc:
             show_hint = triage_plan.title_override or show_hint
             season_hint = None
             canonical_eps = []
             show_meta = None
             show_year = triage_plan.year_override
+            movie_meta: Optional[dict] = None
+            search_movie_fn = getattr(api.metadata_fetcher, "search_movie", None)
+            if callable(search_movie_fn):
+                try:
+                    res_meta = await search_movie_fn(show_hint, year=show_year)
+                    if isinstance(res_meta, dict) and res_meta.get("title"):
+                        movie_meta = res_meta
+                        show_year = show_year or movie_meta.get("year")
+                        tmdb_movie_runtime_sec = movie_meta.get("runtime_seconds")
+                        year_str = f" ({movie_meta['year']})" if movie_meta.get("year") else ""
+                        rt_min = movie_meta.get("runtime_minutes")
+                        if rt_min:
+                            await api.emit_log(
+                                f"{dev_tag}TMDB verified Movie: '{movie_meta['title']}'{year_str} (runtime {rt_min}m).",
+                                "ai",
+                            )
+                except Exception as mv_err:
+                    logger.debug("TMDB movie lookup failed for '%s': %s", show_hint, mv_err)
             from backend.core.quality_profiles import is_series_animated
             is_anim = (
                 triage_plan.is_animated_override
                 if triage_plan.is_animated_override is not None
-                else is_series_animated(show_hint)
+                else (
+                    True
+                    if (movie_meta and movie_meta.get("is_animated") is True)
+                    else is_series_animated(show_hint)
+                )
             )
             year_note = f" ({show_year})" if show_year else ""
             await api.emit_log(
@@ -1554,6 +1577,17 @@ async def process_ripped_tracks(
             )
             - play_all_indices
             - movie_duplicate_indices
+        )
+
+        has_tmdb_runtime_feature = bool(
+            tmdb_movie_runtime_sec
+            and any(
+                abs(int(td.get("duration_seconds") or 0) - tmdb_movie_runtime_sec)
+                <= max(300, int(tmdb_movie_runtime_sec * 0.12))
+                for td in track_durations
+                if td["track_index"] not in movie_duplicate_indices
+                and td["track_index"] not in ai_skipped_extra_indices
+            )
         )
 
         def _is_skipped_entry(td: dict) -> bool:
@@ -2222,15 +2256,33 @@ async def process_ripped_tracks(
                 match_show = show_hint
                 match_season = None
                 match_episode = None
-                match_title = (dec.title or f"Special Feature {idx + 1}") if is_extra else show_hint
-                raw_conf = dec.confidence if (dec and dec.confidence > 0) else triage_plan.confidence
-                match_confidence = min(raw_conf, 0.90)
                 triage_reason_src = (
                     dec.reasoning
                     if (dec and dec.reasoning)
                     else (triage_plan.triage.reasoning if triage_plan.triage else "Identified as movie")
                 )
-                match_reasoning = f"Pre-transcode AI triage: {triage_reason_src} (Click 'AI Match' for frame/subtitle verification)"
+                extra_rt_note = ""
+                if (
+                    not is_extra
+                    and has_tmdb_runtime_feature
+                    and tmdb_movie_runtime_sec
+                    and dur < int(tmdb_movie_runtime_sec * 0.80)
+                ):
+                    is_extra = True
+                    extra_rt_note = (
+                        f" [TMDB runtime check: {dur//60}m vs {tmdb_movie_runtime_sec//60}m feature -> classified as extra]"
+                    )
+                if is_extra:
+                    dec_title = dec.title.strip() if (dec and dec.title) else ""
+                    if dec_title and dec_title.lower() != (show_hint or "").lower():
+                        match_title = dec_title
+                    else:
+                        match_title = f"Special Feature {idx + 1}"
+                else:
+                    match_title = show_hint
+                raw_conf = dec.confidence if (dec and dec.confidence > 0) else triage_plan.confidence
+                match_confidence = min(raw_conf, 0.90)
+                match_reasoning = f"Pre-transcode AI triage: {triage_reason_src}{extra_rt_note} (Click 'AI Match' for frame/subtitle verification)"
                 second_ep = None
                 second_title = None
                 await api.emit_log(

@@ -998,6 +998,110 @@ async def test_metadata_fetcher_wikipedia_summary_enrichment_with_transcluded_se
         await fetcher.close()
 
 
+@pytest.mark.asyncio
+async def test_tmdb_primary_tv_catalog_and_movie_search_v3_and_v4_bearer(monkeypatch):
+    class FakeResponse:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    seen_calls = []
+
+    async def fake_get(url, *args, **kwargs):
+        seen_calls.append((url, kwargs.get("headers") or {}))
+        if "api.tvmaze.com" in url:
+            if "FallbackShow" in url:
+                return FakeResponse(200, {
+                    "id": 777,
+                    "name": "FallbackShow",
+                    "premiered": "2001-01-01",
+                    "type": "Scripted",
+                    "genres": [],
+                    "_embedded": {"episodes": [{"season": 1, "number": 1, "name": "Pilot", "summary": "From TVMaze.", "runtime": 22}]},
+                })
+            raise AssertionError(f"TVMaze should not be called when TMDB succeeds: {url}")
+        if "/3/search/tv" in url:
+            if "FallbackShow" in url:
+                return FakeResponse(200, {"results": [{"id": 888, "name": "FallbackShow", "first_air_date": "2001-01-01"}]})
+            return FakeResponse(200, {
+                "results": [{"id": 2345, "name": "Home Movies", "first_air_date": "1999-04-26", "genre_ids": [16, 35]}]
+            })
+        if "/3/tv/888" in url:
+            return FakeResponse(404, {})
+        if "/3/tv/2345/season/3" in url:
+            return FakeResponse(200, {
+                "episodes": [
+                    {"season_number": 3, "episode_number": 5, "name": "Four's Company", "overview": "Melissa dates Octavio.", "runtime": 22},
+                    {"season_number": 3, "episode_number": 7, "name": "My Cheatin' Heart", "overview": "Brendon plays golf with Andrew.", "runtime": 22},
+                ]
+            })
+        if "/3/tv/2345" in url:
+            return FakeResponse(200, {
+                "id": 2345,
+                "name": "Home Movies",
+                "first_air_date": "1999-04-26",
+                "overview": "Eight-year-old filmmaker.",
+                "genres": [{"id": 16, "name": "Animation"}, {"id": 35, "name": "Comedy"}],
+                "episode_run_time": [22],
+                "seasons": [{"season_number": 0}, {"season_number": 3}],
+            })
+        if "/3/search/movie" in url:
+            return FakeResponse(200, {
+                "results": [{"id": 630, "title": "The Wizard of Oz", "release_date": "1939-08-25", "genre_ids": [12, 14]}]
+            })
+        if "/3/movie/630" in url:
+            return FakeResponse(200, {
+                "id": 630,
+                "title": "The Wizard of Oz",
+                "release_date": "1939-08-25",
+                "runtime": 102,
+                "genres": [{"id": 12, "name": "Adventure"}],
+                "overview": "Dorothy follows the Yellow Brick Road.",
+            })
+        return FakeResponse(404, {})
+
+    # Test with v3 api_key
+    fetcher = MetadataFetcher(tmdb_api_key="tmdb-v3-secret")
+    monkeypatch.setattr(fetcher.client, "get", fake_get)
+    try:
+        show = await fetcher.search_show("Home Movies")
+        assert show is not None
+        assert show["source"] == "tmdb"
+        assert show["is_animated"] is True
+        assert show["year"] == 1999
+        assert [(e["season"], e["episode"], e["title"]) for e in show["episodes"]] == [
+            (3, 5, "Four's Company"),
+            (3, 7, "My Cheatin' Heart"),
+        ]
+        assert any("api_key=tmdb-v3-secret" in url for url, _ in seen_calls)
+
+        # Fallback to TVMaze if TMDB /tv/{id} fails
+        fb = await fetcher.search_show("FallbackShow")
+        assert fb is not None
+        assert fb["episodes"][0]["summary"] == "From TVMaze."
+
+        # Switch to v4 Bearer token -> clears caches and sends Authorization: Bearer
+        seen_calls.clear()
+        fetcher.set_tmdb_api_key("eyJhbGciOiJIUzI1NiJ9.payload.sig")
+        assert fetcher._cache == {}
+        assert fetcher._movie_cache == {}
+
+        mv = await fetcher.search_movie("The Wizard of Oz", year=1939)
+        assert mv is not None
+        assert mv["title"] == "The Wizard of Oz"
+        assert mv["year"] == 1939
+        assert mv["runtime_minutes"] == 102
+        assert mv["runtime_seconds"] == 6120
+        assert any(hdr.get("Authorization") == "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig" for _, hdr in seen_calls)
+        assert all("api_key=" not in url for url, _ in seen_calls)
+    finally:
+        await fetcher.close()
+
+
+
 
 
 

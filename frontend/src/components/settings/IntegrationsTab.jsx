@@ -1,5 +1,5 @@
 import React from 'react';
-import { Key, ShieldCheck, Sparkles, RotateCw, Server, Tv, Check, Copy } from 'lucide-react';
+import { Key, ShieldCheck, Sparkles, RotateCw, Server, Tv, Check, Copy, Clapperboard } from 'lucide-react';
 import Switch from './Switch';
 import { getToken, copyTextToClipboard } from '../../authToken';
 
@@ -112,6 +112,35 @@ export default function IntegrationsTab({
             Dynamically retrieved from Google AI Studio. Flash models (e.g. 3.8-flash / 3.6-flash) are recommended for rapid subtitle matching and title card OCR.
           </p>
         </div>
+      </div>
+
+      {/* The Movie Database (TMDB) API Key */}
+      <div className="bg-slate-950/70 border border-slate-800/90 rounded-xl p-4 space-y-2">
+        <div className="flex items-center justify-between">
+          <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wider flex items-center space-x-1.5">
+            <Clapperboard className="w-3.5 h-3.5 text-brand-500" />
+            <span>The Movie Database (TMDB) API Key (Optional)</span>
+          </label>
+          {(formData.tmdb_api_key_set || Boolean(formData.tmdb_api_key)) && (
+            <span className="inline-flex items-center space-x-1 px-2 py-0.5 text-[10px] font-mono font-semibold rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+              <Check className="w-3 h-3" />
+              <span>Active</span>
+            </span>
+          )}
+        </div>
+        <input
+          type="password"
+          value={formData.tmdb_api_key || ''}
+          onChange={e => onChange('tmdb_api_key', e.target.value)}
+          placeholder="TMDB v3 API Key or v4 Read Access Token"
+          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-brand-500 font-mono"
+        />
+        <p className="text-[11px] text-slate-500">
+          Matches Plex&apos;s TMDB episode ordering, provides full episode plot summaries, and verifies movie release years &amp; runtimes during disc triage. Leave blank to keep TVMaze + Wikipedia fallback. Create a free key at{' '}
+          <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noreferrer" className="text-brand-400 hover:underline">
+            themoviedb.org/settings/api
+          </a>.
+        </p>
       </div>
 
       {/* Plex Media Server URL & Token */}

@@ -90,7 +90,7 @@ async def update_settings(req: SettingsUpdateRequest):
     data, dropped = sanitize_settings_update(req.model_dump(exclude_unset=True))
     if dropped:
         logger.warning("Ignored attempt to change protected setting(s) via API: %s", ", ".join(sorted(dropped)))
-    for secret in ("gemini_api_key", "plex_token", "makemkv_key"):
+    for secret in ("gemini_api_key", "tmdb_api_key", "plex_token", "makemkv_key"):
         if secret not in data:
             setattr(req, secret, None)
     prev_remote_nodes = list(getattr(api.settings, "remote_transcode_nodes", None) or [])
@@ -244,6 +244,18 @@ async def update_settings(req: SettingsUpdateRequest):
         api.ripper.apply_registration_key(api.settings.makemkv_key, api.settings.config_dir, sdf_stop=sdf_val)
     if req.gemini_api_key is not None or req.gemini_model is not None:
         api.gemini_matcher = GeminiMatcher(api.settings.gemini_api_key, api.settings.gemini_model)
+    if req.tmdb_api_key is not None:
+        api.metadata_fetcher.set_tmdb_api_key(api.settings.tmdb_api_key)
+        if api.metadata_fetcher.tmdb_api_key:
+            await api.emit_log(
+                "Configured TMDB API key (primary TV catalog & movie runtime verification enabled).",
+                "info",
+            )
+        else:
+            await api.emit_log(
+                "Cleared TMDB API key (reverted to TVMaze + Wikipedia fallback).",
+                "info",
+            )
     if req.allowed_rerip_series is not None:
         await api.refresh_drive_already_ripped_states()
     if req.max_read_speed is not None:

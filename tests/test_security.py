@@ -272,3 +272,42 @@ def test_cookie_and_auth_param_authentication():
     res_query_token = client.get("/api/data?token=secret-token")
     assert res_query_token.status_code == 200
 
+
+def test_tmdb_api_key_masking_and_settings_propagation(tmp_path):
+    from unittest.mock import AsyncMock, patch
+    from backend.api import main as api_main
+
+    c = TestClient(api_main.app)
+    old_key = getattr(api_main.settings, "tmdb_api_key", "")
+    old_file_organizer = api_main.file_organizer
+    try:
+        with (
+            patch.object(api_main, "save_settings", lambda s: None),
+            patch.object(api_main, "emit_log", new=AsyncMock()),
+            patch.object(api_main, "broadcast_ws", new=AsyncMock()),
+        ):
+            # 1. Setting a key masks it in GET /api/settings and updates metadata_fetcher live
+            res = c.post("/api/settings", json={"tmdb_api_key": "my-tmdb-v3-secret"})
+            assert res.status_code == 200
+            body = res.json()
+            assert body["tmdb_api_key"] == MASK
+            assert body["tmdb_api_key_set"] is True
+            assert api_main.metadata_fetcher.tmdb_api_key == "my-tmdb-v3-secret"
+
+            # 2. Echoing masked placeholder preserves existing key
+            res2 = c.post("/api/settings", json={"tmdb_api_key": MASK})
+            assert res2.status_code == 200
+            assert api_main.settings.tmdb_api_key == "my-tmdb-v3-secret"
+            assert api_main.metadata_fetcher.tmdb_api_key == "my-tmdb-v3-secret"
+
+            # 3. Clearing with empty string resets key cleanly
+            res3 = c.post("/api/settings", json={"tmdb_api_key": ""})
+            assert res3.status_code == 200
+            assert res3.json()["tmdb_api_key"] == ""
+            assert res3.json()["tmdb_api_key_set"] is False
+            assert api_main.metadata_fetcher.tmdb_api_key is None
+    finally:
+        api_main.settings.tmdb_api_key = old_key
+        api_main.metadata_fetcher.set_tmdb_api_key(old_key)
+        api_main.file_organizer = old_file_organizer
+

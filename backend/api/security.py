@@ -23,7 +23,7 @@ logger = logging.getLogger("agrm.security")
 MASK = "********"
 
 # Settings that must never be returned to clients in clear text.
-SECRET_FIELDS: tuple[str, ...] = ("gemini_api_key", "plex_token", "makemkv_key", "api_token")
+SECRET_FIELDS: tuple[str, ...] = ("gemini_api_key", "tmdb_api_key", "plex_token", "makemkv_key", "api_token")
 
 # Filesystem roots / storage locations. Changing these at runtime would let an API caller
 # redirect purge/export operations anywhere, so they are only configurable via env/yaml.

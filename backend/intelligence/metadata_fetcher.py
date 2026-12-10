@@ -17,9 +17,10 @@ class MetadataFetcher:
     Includes deterministic DVD order & runtime heuristic mapping for optical discs.
     """
     def __init__(self, tmdb_api_key: Optional[str] = None):
-        self.tmdb_api_key = tmdb_api_key
+        self.tmdb_api_key = (tmdb_api_key or "").strip() or None
         self.client = httpx.AsyncClient(timeout=15.0)
         self._cache: dict[str, dict] = {}
+        self._movie_cache: dict[tuple[str, Optional[int]], dict] = {}
         self._log_callback: Optional[Callable[[str, str], Any]] = None
         try:
             from backend.intelligence.boxset_registry import BoxSetRegistry
@@ -27,6 +28,43 @@ class MetadataFetcher:
         except Exception as e:
             logger.warning("Could not initialize BoxSetRegistry: %s", e)
             self.boxset_registry = None
+
+    def set_tmdb_api_key(self, api_key: Optional[str]) -> None:
+        """Updates the optional TMDB API key / Bearer token and invalidates metadata caches."""
+        self.tmdb_api_key = (api_key or "").strip() or None
+        self._cache.clear()
+        self._movie_cache.clear()
+
+    async def _tmdb_get(
+        self,
+        path: str,
+        query_params: Optional[dict[str, str]] = None,
+    ) -> Optional[dict]:
+        """Performs an authenticated TMDB v3 GET (supporting v3 api_key or v4 Bearer JWT)."""
+        key = (self.tmdb_api_key or "").strip()
+        if not key:
+            return None
+
+        params_list: list[tuple[str, str]] = []
+        headers: dict[str, str] = {}
+        if key.startswith("eyJ") and "." in key:
+            headers["Authorization"] = f"Bearer {key}"
+        else:
+            params_list.append(("api_key", key))
+
+        for k, v in (query_params or {}).items():
+            if v is not None and str(v) != "":
+                params_list.append((str(k), str(v)))
+
+        qs = "&".join(f"{quote(k, safe='')}={quote(v, safe='')}" for k, v in params_list)
+        url = f"https://api.themoviedb.org/3{path}"
+        if qs:
+            url = f"{url}?{qs}"
+
+        res = await self.client.get(url, headers=headers or None, timeout=10.0)
+        if res.status_code != 200:
+            return None
+        return res.json()
 
     def set_log_callback(self, callback: Optional[Callable[[str, str], Any]]) -> None:
         """Sets an optional callback(text, level) for UI activity logging during AI lookups."""
@@ -314,14 +352,8 @@ class MetadataFetcher:
             year = show_info.get("year")
             if not title:
                 return
-            search_url = (
-                f"https://api.themoviedb.org/3/search/tv"
-                f"?api_key={self.tmdb_api_key}&query={httpx.URL(title).raw_path.decode()}"
-            )
-            res = await self.client.get(search_url)
-            if res.status_code != 200:
-                return
-            results = (res.json() or {}).get("results") or []
+            search_data = await self._tmdb_get("/search/tv", {"query": title})
+            results = (search_data or {}).get("results") or []
             if not results:
                 return
 
@@ -339,11 +371,10 @@ class MetadataFetcher:
             seasons = sorted({int(ep["season"]) for ep in eps if ep.get("season")})[:10]
             overviews: dict[tuple[int, int], str] = {}
             for s_num in seasons:
-                s_url = f"https://api.themoviedb.org/3/tv/{tmdb_id}/season/{s_num}?api_key={self.tmdb_api_key}"
-                s_res = await self.client.get(s_url)
-                if s_res.status_code != 200:
+                s_data = await self._tmdb_get(f"/tv/{tmdb_id}/season/{s_num}")
+                if not s_data:
                     continue
-                for tep in (s_res.json() or {}).get("episodes") or []:
+                for tep in s_data.get("episodes") or []:
                     ep_no = tep.get("episode_number")
                     ov = (tep.get("overview") or "").strip()
                     if ep_no is not None and ov:
@@ -614,8 +645,185 @@ class MetadataFetcher:
             len(q_core) >= 5 and len(m_core) >= 5 and (q_core in m_core or m_core in q_core)
         )
 
+    async def _search_show_tmdb(self, query: str) -> Optional[dict]:
+        """Fetches TV series and full TMDB/Plex episode ordering when `tmdb_api_key` is configured."""
+        if not self.tmdb_api_key:
+            return None
+        try:
+            search_data = await self._tmdb_get("/search/tv", {"query": query})
+            results = (search_data or {}).get("results") or []
+            if not results:
+                return None
+
+            q_norm = re.sub(r'[^a-zA-Z0-9]', '', query).lower()
+            chosen = None
+            for cand in results[:5]:
+                cand_name = cand.get("name") or cand.get("original_name") or ""
+                if not cand_name:
+                    continue
+                m_norm = re.sub(r'[^a-zA-Z0-9]', '', cand_name).lower()
+                if self._titles_match(query, cand_name) or (
+                    len(q_norm) >= 4 and difflib.SequenceMatcher(None, q_norm, m_norm).ratio() >= 0.75
+                ):
+                    chosen = cand
+                    break
+
+            if not chosen or not chosen.get("id"):
+                return None
+
+            tmdb_id = chosen["id"]
+            details = await self._tmdb_get(f"/tv/{tmdb_id}")
+            if not details or not isinstance(details.get("seasons"), list):
+                return None
+
+            season_nums = sorted({
+                int(s["season_number"])
+                for s in details["seasons"]
+                if isinstance(s, dict) and s.get("season_number") is not None and int(s["season_number"]) >= 1
+            })[:30]
+            if not season_nums:
+                return None
+
+            sem = asyncio.Semaphore(5)
+
+            async def _fetch_season(s_num: int) -> tuple[int, Optional[dict]]:
+                async with sem:
+                    return s_num, await self._tmdb_get(f"/tv/{tmdb_id}/season/{s_num}")
+
+            season_payloads = await asyncio.gather(*(_fetch_season(s_num) for s_num in season_nums))
+
+            ep_runtimes = details.get("episode_run_time") or []
+            default_runtime = int(ep_runtimes[0]) if ep_runtimes and isinstance(ep_runtimes[0], (int, float)) else 0
+            episodes: list[dict] = []
+            for s_num, s_data in sorted(season_payloads, key=lambda x: x[0]):
+                if not s_data:
+                    continue
+                for tep in s_data.get("episodes") or []:
+                    ep_no = tep.get("episode_number")
+                    if ep_no is None:
+                        continue
+                    rt = tep.get("runtime")
+                    episodes.append({
+                        "season": int(tep.get("season_number") or s_num),
+                        "episode": int(ep_no),
+                        "title": (tep.get("name") or "").strip() or f"Episode {ep_no}",
+                        "summary": (tep.get("overview") or "").strip(),
+                        "runtime": int(rt) if isinstance(rt, (int, float)) and rt > 0 else default_runtime,
+                    })
+
+            if not episodes:
+                return None
+
+            genre_objs = details.get("genres") or []
+            genres = [g.get("name", "") for g in genre_objs if isinstance(g, dict) and g.get("name")]
+            is_anim = any(
+                (isinstance(g, dict) and (g.get("id") == 16 or (g.get("name") or "").lower() in ("animation", "anime", "cartoon")))
+                for g in genre_objs
+            ) or (16 in (chosen.get("genre_ids") or []))
+
+            first_air = str(details.get("first_air_date") or chosen.get("first_air_date") or "")
+            year_val = int(first_air.split("-")[0]) if first_air[:4].isdigit() else None
+
+            show_info = {
+                "id": tmdb_id,
+                "source": "tmdb",
+                "title": details.get("name") or chosen.get("name") or query,
+                "year": year_val,
+                "summary": (details.get("overview") or "").strip(),
+                "type": "Animation" if is_anim else (details.get("type") or "Scripted"),
+                "genres": genres,
+                "is_animated": is_anim,
+                "episodes": episodes,
+            }
+            await self._enrich_missing_summaries_from_wikipedia(show_info)
+            return show_info
+        except Exception as exc:
+            logger.debug("TMDB TV catalog lookup skipped for '%s': %s", query, exc)
+            return None
+
+    async def search_movie(self, query: str, year: Optional[int] = None) -> Optional[dict]:
+        """Fetches movie title, release year, animation flag, and runtime from TMDB."""
+        if not self.tmdb_api_key or not query:
+            return None
+        clean_q = query.strip()
+        if len(re.sub(r'[^a-zA-Z0-9]', '', clean_q)) < 2:
+            return None
+
+        cache_key = (clean_q.lower(), int(year) if year else None)
+        if cache_key in self._movie_cache:
+            return self._movie_cache[cache_key]
+
+        try:
+            params: dict[str, str] = {"query": clean_q}
+            if year:
+                params["year"] = str(int(year))
+            data = await self._tmdb_get("/search/movie", params)
+            results = (data or {}).get("results") or []
+            if not results and year:
+                data = await self._tmdb_get("/search/movie", {"query": clean_q})
+                results = (data or {}).get("results") or []
+            if not results:
+                return None
+
+            q_norm = re.sub(r'[^a-zA-Z0-9]', '', clean_q).lower()
+            matching: list[dict] = []
+            for cand in results[:6]:
+                cand_title = cand.get("title") or cand.get("original_title") or ""
+                if not cand_title:
+                    continue
+                m_norm = re.sub(r'[^a-zA-Z0-9]', '', cand_title).lower()
+                if self._titles_match(clean_q, cand_title) or (
+                    len(q_norm) >= 4 and difflib.SequenceMatcher(None, q_norm, m_norm).ratio() >= 0.75
+                ):
+                    matching.append(cand)
+            if not matching:
+                return None
+
+            chosen = matching[0]
+            if year:
+                for cand in matching:
+                    r_date = str(cand.get("release_date") or "")
+                    if r_date[:4].isdigit() and abs(int(r_date[:4]) - int(year)) <= 1:
+                        chosen = cand
+                        break
+
+            movie_id = chosen.get("id")
+            if not movie_id:
+                return None
+            details = await self._tmdb_get(f"/movie/{movie_id}")
+            if not details:
+                return None
+
+            genre_objs = details.get("genres") or []
+            genres = [g.get("name", "") for g in genre_objs if isinstance(g, dict) and g.get("name")]
+            is_anim = any(
+                (isinstance(g, dict) and (g.get("id") == 16 or (g.get("name") or "").lower() in ("animation", "anime")))
+                for g in genre_objs
+            ) or (16 in (chosen.get("genre_ids") or []))
+            rel_date = str(details.get("release_date") or chosen.get("release_date") or "")
+            rel_year = int(rel_date.split("-")[0]) if rel_date[:4].isdigit() else (int(year) if year else None)
+            rt_raw = details.get("runtime")
+            rt_min = int(rt_raw) if isinstance(rt_raw, (int, float)) and rt_raw > 0 else None
+
+            movie_info = {
+                "id": movie_id,
+                "source": "tmdb",
+                "title": details.get("title") or chosen.get("title") or clean_q,
+                "year": rel_year,
+                "runtime_minutes": rt_min,
+                "runtime_seconds": rt_min * 60 if rt_min else None,
+                "is_animated": is_anim,
+                "genres": genres,
+                "overview": (details.get("overview") or "").strip(),
+            }
+            self._movie_cache[cache_key] = movie_info
+            return movie_info
+        except Exception as exc:
+            logger.debug("TMDB movie lookup skipped for '%s': %s", clean_q, exc)
+            return None
+
     async def search_show(self, query: str, *, allow_short: bool = False) -> Optional[dict]:
-        """Searches TVMaze for show details and canonical episodes."""
+        """Searches TMDB (if API key configured) or TVMaze for show details and canonical episodes."""
         cache_key = query.lower().strip()
         if cache_key in self._cache:
             return self._cache[cache_key]
@@ -625,6 +833,13 @@ class MetadataFetcher:
         if not allow_short and q_norm_len <= 2:
             logger.info("Skipping TVMaze lookup for short ambiguous query '%s'", clean_q)
             return None
+
+        # 0. Primary TMDB TV catalog (matches Plex TMDB episode ordering) when API key is configured
+        if self.tmdb_api_key:
+            tmdb_info = await self._search_show_tmdb(clean_q)
+            if tmdb_info:
+                self._cache[cache_key] = tmdb_info
+                return tmdb_info
 
         # 1. Try singlesearch first
         try:

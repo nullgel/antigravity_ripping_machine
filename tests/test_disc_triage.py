@@ -1068,3 +1068,105 @@ def test_detect_duplicate_feature_tracks_skips_unchaptered_equal_duration_twin()
     assert solo_ambig == []
 
 
+@pytest.mark.asyncio
+async def test_pipeline_tmdb_movie_runtime_check_flags_shorter_bonus_track_as_extra(tmp_path: Path):
+    store = JobStore(tmp_path / "tmdb_movie.db")
+    await store.init_db()
+    job_id = "job_wiz_tmdb"
+    disc_label = "WIZARD_OF_OZ"
+    staging_dir = tmp_path / "staging"
+
+    # t00 = 70m bonus documentary (4204s), t07 = 101m main feature (6108s)
+    track_specs = [
+        (0, 4204, 1024),
+        (7, 6108, 4096),
+    ]
+    dur_map = {f"{disc_label}_t{tidx:02d}.mkv": dur for tidx, dur, _ in track_specs}
+    raw_dir = _make_raw_disc(staging_dir, job_id, disc_label, track_specs)
+    await store.create_job(job_id, disc_label, "BD", "/dev/sr0")
+
+    async def fake_transcode_track(input_file, output_file, preset="", progress_callback=None, on_start=None, **kwargs):
+        if progress_callback:
+            progress_callback(100.0, 90.0, 0)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        output_file.write_bytes(b"encoded")
+        return output_file
+
+    fake_transcoder = MagicMock()
+    fake_transcoder.transcode_track = fake_transcode_track
+    fake_transcoder.cancel = AsyncMock()
+
+    fake_analyzer = MagicMock()
+    fake_analyzer.get_duration = AsyncMock(side_effect=lambda p: 6108 if "t07" in p.name else 4204)
+    fake_analyzer.probe = AsyncMock(
+        side_effect=lambda p: {
+            "streams": [{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080}],
+            "chapters": [{"id": 0}] * (55 if "t07" in p.name else 3),
+        }
+    )
+    fake_analyzer.extract_triage_preview_frames = AsyncMock(return_value=[])
+    fake_analyzer.extract_subtitles_sample = AsyncMock(return_value="")
+    fake_analyzer.extract_thumbnail = AsyncMock(return_value=None)
+
+    fake_fetcher = MagicMock()
+    fake_fetcher.clean_disc_title.return_value = ("Wizard Of Oz", None, None)
+    fake_fetcher.get_canonical_episodes = AsyncMock(return_value=[])
+    fake_fetcher.search_show = AsyncMock(return_value=None)
+    fake_fetcher.search_movie = AsyncMock(return_value={
+        "id": 630,
+        "source": "tmdb",
+        "title": "The Wizard of Oz",
+        "year": 1939,
+        "runtime_minutes": 102,
+        "runtime_seconds": 6120,
+        "is_animated": False,
+        "genres": ["Adventure", "Fantasy"],
+    })
+    fake_fetcher.is_show_animated = AsyncMock(return_value=False)
+    fake_fetcher.map_disc_tracks_deterministically.return_value = []
+    fake_fetcher.boxset_registry = None
+
+    # Suppose AI triage ambiguously labeled both tracks as main_feature with exclude_extras=False
+    triage_res = DiscTriageResult(
+        media_type="movie",
+        canonical_title="The Wizard of Oz",
+        year=1939,
+        is_animated=False,
+        confidence=0.96,
+        tracks=[
+            TrackTriageDecision(track_index=0, role="main_feature", title="Making of Oz", confidence=0.80),
+            TrackTriageDecision(track_index=7, role="main_feature", title="The Wizard of Oz", confidence=0.98),
+        ],
+    )
+    fake_matcher = MagicMock()
+    fake_matcher.api_key = "test-key"
+    fake_matcher.client = MagicMock()
+    fake_matcher.triage_disc = AsyncMock(return_value=triage_res)
+
+    with (
+        patch.object(api_main, "job_store", store),
+        patch.object(api_main.settings, "staging_dir", staging_dir),
+        patch.object(api_main.settings, "transcode_enabled", True),
+        patch.object(api_main.settings, "review_mode", True),
+        patch.object(api_main.settings, "exclude_extras", False),
+        patch.object(api_main.settings, "skip_play_all_tracks", True),
+        patch.object(api_main.settings, "pre_transcode_ai_triage", True),
+        patch.object(api_main.settings, "pause_on_uncertain_profile", False),
+        patch.object(api_main.settings, "gemini_api_key", "test-key"),
+        patch.object(api_main, "gemini_matcher", fake_matcher),
+        patch.object(api_main, "transcoder", fake_transcoder),
+        patch.object(api_main, "media_analyzer", fake_analyzer),
+        patch.object(api_main, "metadata_fetcher", fake_fetcher),
+        patch.object(api_main, "_probe_video_size", return_value=(1920, 1080)),
+        patch.object(api_main, "broadcast_ws", new=AsyncMock()),
+        patch.object(api_main, "emit_log", new=AsyncMock()),
+    ):
+        await process_ripped_tracks(job_id, disc_label, "BD", raw_dir, "/dev/sr0")
+
+    tracks = {t["track_index"]: t for t in await store.get_tracks_for_job(job_id)}
+    assert tracks[7]["canonical_title"] == "The Wizard of Oz"
+    assert tracks[0]["canonical_title"] == "Making of Oz"
+    assert "TMDB runtime check" in (tracks[0]["reasoning"] or "")
+
+
+
