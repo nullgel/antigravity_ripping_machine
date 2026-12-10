@@ -4,7 +4,7 @@ import OpticalDiscIcon from '../icons/OpticalDiscIcon';
 import FilmCutIcon from '../icons/FilmCutIcon';
 import { DvdLogoIcon, BluRayLogoIcon, UltraHdLogoIcon } from '../icons/MediaFormatLogos';
 import { formatFileSize } from '../../utils/formatters';
-import { getDiscMediaFormat, partitionDiscTracksByDuplicates } from '../../utils/stagingHelpers';
+import { getDiscMediaFormat, partitionDiscTracksByDuplicates, analyzeDuplicateGroupRecommendations } from '../../utils/stagingHelpers';
 import StagingTrackCard from './StagingTrackCard';
 
 export default function StagingDiscGroup({
@@ -46,6 +46,9 @@ export default function StagingDiscGroup({
   onDiscard,
   duplicateMap,
   onKeepOnlyTrack,
+  seasonLock,
+  onSeasonLockChange,
+  onOpenPreviewModal,
 }) {
   const firstTrack = discTracks[0];
   const isMovieDisc = discTracks.some(t => (t.media_type || '').toLowerCase() === 'movie');
@@ -365,6 +368,28 @@ export default function StagingDiscGroup({
                 </button>
               </div>
 
+              {canReidentify && (
+                <div
+                  className="h-8 flex items-center space-x-1.5 bg-slate-950 border border-slate-800 rounded-lg px-2.5"
+                  title="Optional season lock for Catalog/AI matching when the disc label does not include a season number"
+                >
+                  <span className="text-[11px] text-slate-400 font-medium whitespace-nowrap">Season:</span>
+                  <select
+                    disabled={isQueueBusy}
+                    value={seasonLock || ''}
+                    onChange={e => onSeasonLockChange && onSeasonLockChange(groupKey, e.target.value ? parseInt(e.target.value, 10) : null)}
+                    className="bg-slate-900 border border-slate-700/80 rounded h-5 px-1 text-xs text-white font-mono focus:outline-none focus:border-slate-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <option value="">Auto</option>
+                    {Array.from({ length: 20 }, (_, i) => i + 1).map(sNum => (
+                      <option key={sNum} value={sNum}>
+                        S{String(sNum).padStart(2, '0')}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div className="inline-flex items-center -space-x-px rounded-lg shadow-sm">
                 <button
                   disabled={isQueueBusy}
@@ -392,7 +417,7 @@ export default function StagingDiscGroup({
                 {canReidentify && (
                   <>
                     <button
-                      onClick={() => onTriggerReidentify({ scope: 'disc', useAi: false, groupKey, discLabel: rawLabel, jobId: firstTrack.job_id })}
+                      onClick={() => onTriggerReidentify({ scope: 'disc', useAi: false, groupKey, discLabel: rawLabel, jobId: firstTrack.job_id, seasonOverride: seasonLock || null })}
                       disabled={isQueueBusy}
                       className="h-8 relative flex items-center space-x-1 px-2.5 text-xs font-medium bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 rounded-none first:rounded-l-lg last:rounded-r-lg transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
                       title={`Re-run local TVMaze catalog match for '${rawLabel}' (0 API calls)`}
@@ -402,7 +427,7 @@ export default function StagingDiscGroup({
                     </button>
 
                     <button
-                      onClick={() => onTriggerReidentify({ scope: 'disc', useAi: true, groupKey, discLabel: rawLabel, jobId: firstTrack.job_id })}
+                      onClick={() => onTriggerReidentify({ scope: 'disc', useAi: true, groupKey, discLabel: rawLabel, jobId: firstTrack.job_id, seasonOverride: seasonLock || null })}
                       disabled={isQueueBusy}
                       className="h-8 relative overflow-hidden flex items-center space-x-1 px-2.5 text-xs font-medium bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 rounded-none first:rounded-l-lg last:rounded-r-lg transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
                       title={`Run Gemini AI matching on each track of this disc (${discTracks.length} tracks)`}
@@ -437,7 +462,20 @@ export default function StagingDiscGroup({
       {/* Track Cards Grid */}
       {(() => {
         const { duplicateGroups, regularTracks } = partitionDiscTracksByDuplicates(discTracks, duplicateMap);
-        const renderTrackCard = (rawTrack) => {
+        const dupRecommendations = {};
+        for (const group of duplicateGroups) {
+          const recs = analyzeDuplicateGroupRecommendations(group.tracks, { isMovie: isMovieDisc });
+          Object.assign(dupRecommendations, recs);
+        }
+        const regularMovieRecs = isMovieDisc && regularTracks.length >= 2 && duplicateGroups.length === 0
+          ? analyzeDuplicateGroupRecommendations(regularTracks, { isMovie: true })
+          : {};
+        const handleTrackReidentify = (opts) => onTriggerReidentify({
+          ...opts,
+          seasonOverride: opts.seasonOverride !== undefined ? opts.seasonOverride : (seasonLock || null),
+        });
+
+        const renderTrackCard = (rawTrack, recsMap = {}) => {
           const isTrackExporting = Boolean(
             (exportingTrackIds && exportingTrackIds.has(rawTrack.id)) ||
             isDiscExporting ||
@@ -477,11 +515,13 @@ export default function StagingDiscGroup({
               onSaveEdit={onSaveEdit}
               onSelectEpisodeFromDropdown={onSelectEpisodeFromDropdown}
               onToggleReasoning={onToggleReasoning}
-              onTriggerReidentify={onTriggerReidentify}
+              onTriggerReidentify={handleTrackReidentify}
               onDiscard={onDiscard}
               onRequestApprove={onRequestApprove}
               onOpenSplitModal={onOpenSplitModal ? () => onOpenSplitModal(track, discTracks) : undefined}
+              onOpenPreviewModal={onOpenPreviewModal ? () => onOpenPreviewModal(track) : undefined}
               duplicateInfo={duplicateMap?.[track.id] || null}
+              recommendation={recsMap[track.id] || null}
               onKeepOnlyTrack={onKeepOnlyTrack}
             />
           );
@@ -521,7 +561,7 @@ export default function StagingDiscGroup({
                     </span>
                   </div>
                   <div className="p-3 grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {group.tracks.map(renderTrackCard)}
+                    {group.tracks.map(tr => renderTrackCard(tr, dupRecommendations))}
                   </div>
                 </div>
               );
@@ -538,7 +578,7 @@ export default function StagingDiscGroup({
                   </div>
                 )}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {regularTracks.map(renderTrackCard)}
+                  {regularTracks.map(tr => renderTrackCard(tr, regularMovieRecs))}
                 </div>
               </>
             )}

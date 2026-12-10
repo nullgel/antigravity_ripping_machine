@@ -1,12 +1,16 @@
 import asyncio
 from collections import Counter
+import hashlib
+import inspect
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import FileResponse
 
 from backend.api.schemas import (
     ApprovalRequest,
@@ -24,16 +28,104 @@ from backend.api.schemas import (
     TrackResponse,
     TrackUpdateRequest,
 )
+from backend.intelligence.media_analyzer import summarize_probe_metadata
 from backend.services.pipeline import cleanup_track_staging_files
 
 logger = logging.getLogger("agrm.api.staging")
 
 router = APIRouter(tags=["staging"])
 
+_STREAM_META_CACHE: dict[tuple[str, int, int], dict] = {}
+_STREAM_META_CACHE_MAX = 500
+_STREAM_PROBE_SEMAPHORE = asyncio.Semaphore(4)
+_PREVIEW_CACHE_DIR = Path("/tmp/agrm_previews")
+_PREVIEW_MAX_AGE_SECONDS = 1800
+_PREVIEW_MAX_FILES = 40
+
 
 def _api():
     from backend.api import main as api_main
     return api_main
+
+
+def _resolve_track_video_path(api, track: dict) -> Optional[Path]:
+    """Resolves the staged MKV/MP4 path on disk for `track`."""
+    for key in ("transcode_path", "raw_path"):
+        p_str = track.get(key)
+        if p_str:
+            cand = Path(p_str)
+            if cand.exists():
+                return cand
+    staging_dir = getattr(getattr(api, "settings", None), "staging_dir", None)
+    if staging_dir:
+        tid = track.get("id")
+        raw_fn = track.get("raw_filename") or ""
+        for cand in (
+            Path(staging_dir) / "transcoded" / f"{tid}.mkv",
+            Path(staging_dir) / "transcoded" / raw_fn if raw_fn else None,
+        ):
+            if cand is not None and cand.exists():
+                return cand
+    return None
+
+
+async def _get_cached_stream_meta(api, video_path: Optional[Path]) -> dict:
+    """Probes and caches lightweight stream/chapter metadata keyed by `(path, mtime_ns, size)`."""
+    if video_path is None:
+        return {}
+    try:
+        st = video_path.stat()
+        cache_key = (str(video_path), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return {}
+
+    cached = _STREAM_META_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    analyzer = getattr(api, "media_analyzer", None)
+    if analyzer is None or not hasattr(analyzer, "probe"):
+        return {}
+
+    try:
+        async with _STREAM_PROBE_SEMAPHORE:
+            probe_data = await analyzer.probe(video_path)
+    except Exception as exc:
+        logger.debug("Stream probe failed for %s: %s", video_path, exc)
+        return {}
+
+    summary = summarize_probe_metadata(probe_data if isinstance(probe_data, dict) else {})
+    if summary:
+        if len(_STREAM_META_CACHE) >= _STREAM_META_CACHE_MAX:
+            _STREAM_META_CACHE.pop(next(iter(_STREAM_META_CACHE)))
+        _STREAM_META_CACHE[cache_key] = summary
+    return summary
+
+
+def _prune_preview_cache(cache_dir: Path) -> None:
+    """Keeps `/tmp/agrm_previews` bounded by age and file count."""
+    try:
+        if not cache_dir.is_dir():
+            return
+        now = time.time()
+        entries: list[tuple[float, Path]] = []
+        for p in cache_dir.iterdir():
+            if not p.is_file() or p.suffix.lower() != ".mp4":
+                continue
+            try:
+                mtime = p.stat().st_mtime
+                if (now - mtime) > _PREVIEW_MAX_AGE_SECONDS:
+                    p.unlink(missing_ok=True)
+                else:
+                    entries.append((mtime, p))
+            except OSError:
+                pass
+        if len(entries) > _PREVIEW_MAX_FILES:
+            entries.sort(key=lambda item: item[0])
+            for _mtime, old_p in entries[: len(entries) - _PREVIEW_MAX_FILES]:
+                old_p.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 @router.get("/api/transcoding", response_model=list[TrackResponse])
@@ -217,8 +309,8 @@ async def get_staging_queue():
     api = _api()
     tracks = await api.job_store.get_staged_tracks()
     thumbs_dir = api.settings.staging_dir / "thumbnails"
-    res = []
-    for t in tracks:
+
+    async def _enrich_track(t: dict) -> TrackResponse:
         t_copy = dict(t)
         tid = t.get("id")
         scrub_thumbs = [
@@ -227,8 +319,161 @@ async def get_staging_queue():
             if (thumbs_dir / f"{tid}_{i}.jpg").exists()
         ]
         t_copy["thumbnails"] = scrub_thumbs if scrub_thumbs else None
-        res.append(TrackResponse(**t_copy))
-    return res
+        video_path = _resolve_track_video_path(api, t_copy)
+        meta = await _get_cached_stream_meta(api, video_path)
+        for field in (
+            "chapter_count",
+            "audio_summary",
+            "audio_channels",
+            "audio_track_count",
+            "subtitle_count",
+            "video_resolution",
+        ):
+            if field in meta and meta[field] is not None:
+                t_copy[field] = meta[field]
+        return TrackResponse(**t_copy)
+
+    return list(await asyncio.gather(*(_enrich_track(t) for t in tracks)))
+
+
+@router.get("/api/staging/{track_id}/media-info")
+async def get_track_media_info(track_id: str):
+    """Returns detailed video, audio, subtitle streams and chapters for preview inspection."""
+    api = _api()
+    track = await api.job_store.get_track(track_id)
+    if not track:
+        raise HTTPException(status_code=404, detail="Track not found")
+
+    video_path = _resolve_track_video_path(api, track)
+    if not video_path or not video_path.exists():
+        raise HTTPException(status_code=404, detail=f"Source media file not found on disk for track {track_id}")
+
+    from backend.core.chapter_splitter import extract_chapters
+
+    meta = await _get_cached_stream_meta(api, video_path)
+    chapters = await extract_chapters(video_path)
+    file_size_bytes = None
+    try:
+        file_size_bytes = video_path.stat().st_size
+    except OSError:
+        pass
+
+    return {
+        "track_id": track_id,
+        "job_id": track.get("job_id"),
+        "raw_filename": track.get("raw_filename"),
+        "canonical_show": track.get("canonical_show"),
+        "canonical_title": track.get("canonical_title"),
+        "duration_seconds": int(track.get("duration_seconds") or 0),
+        "file_size_bytes": file_size_bytes,
+        "source_file": track.get("source_file"),
+        "video_resolution": meta.get("video_resolution"),
+        "video_codec": meta.get("video_codec"),
+        "chapter_count": len(chapters) if chapters else meta.get("chapter_count", 0),
+        "chapters": chapters,
+        "audio_streams": meta.get("audio_streams") or [],
+        "subtitle_streams": meta.get("subtitle_streams") or [],
+        "audio_summary": meta.get("audio_summary"),
+        "audio_channels": meta.get("audio_channels"),
+        "subtitle_count": meta.get("subtitle_count") or 0,
+    }
+
+
+@router.get("/api/staging/{track_id}/preview")
+async def get_track_preview_clip(
+    track_id: str,
+    start: float = 0.0,
+    duration: int = 25,
+    audio_index: int = 0,
+):
+    """Transcodes/caches a fast browser-compatible 480p H.264+AAC MP4 preview snippet."""
+    api = _api()
+    track = await api.job_store.get_track(track_id)
+    if not track:
+        raise HTTPException(status_code=404, detail="Track not found")
+
+    video_path = _resolve_track_video_path(api, track)
+    if not video_path or not video_path.exists():
+        raise HTTPException(status_code=404, detail=f"Source media file not found on disk for track {track_id}")
+
+    eff_dur = max(5, min(int(duration), 45))
+    eff_audio = max(0, int(audio_index))
+    eff_start = max(0.0, float(start))
+    track_dur = int(track.get("duration_seconds") or 0)
+    if track_dur > 5:
+        eff_start = min(eff_start, float(max(0, track_dur - 5)))
+
+    try:
+        st = video_path.stat()
+        mtime_ns, fsize = int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        mtime_ns, fsize = 0, 0
+
+    _PREVIEW_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    _prune_preview_cache(_PREVIEW_CACHE_DIR)
+
+    key_raw = f"{track_id}|{mtime_ns}|{fsize}|{int(eff_start)}|{eff_dur}|{eff_audio}"
+    digest = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:20]
+    cache_file = _PREVIEW_CACHE_DIR / f"{track_id}_{digest}.mp4"
+
+    if not cache_file.exists() or cache_file.stat().st_size == 0:
+        tmp_mp4 = _PREVIEW_CACHE_DIR / f"{track_id}_{digest}.{os.getpid()}.tmp.mp4"
+        ffmpeg_bin = getattr(getattr(api, "media_analyzer", None), "ffmpeg_bin", None) or "ffmpeg"
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-ss", f"{eff_start:.2f}",
+            "-i", str(video_path),
+            "-t", str(eff_dur),
+            "-map", "0:v:0",
+            "-map", f"0:a:{eff_audio}?",
+            "-vf", "scale=-2:480",
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-crf", "26",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-ac", "2",
+            "-b:a", "128k",
+            "-movflags", "+faststart",
+            str(tmp_mp4),
+        ]
+        proc: Optional[asyncio.subprocess.Process] = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=35.0)
+            if proc.returncode != 0 or not tmp_mp4.exists() or tmp_mp4.stat().st_size == 0:
+                err_tail = (stderr or b"").decode("utf-8", errors="ignore")[-400:].strip()
+                tmp_mp4.unlink(missing_ok=True)
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Failed to generate preview clip: {err_tail or f'ffmpeg exit {proc.returncode}'}",
+                )
+            os.replace(tmp_mp4, cache_file)
+        except asyncio.TimeoutError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            tmp_mp4.unlink(missing_ok=True)
+            raise HTTPException(status_code=504, detail="Preview clip generation timed out")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            tmp_mp4.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail=f"Preview generation error: {exc}")
+
+    return FileResponse(
+        path=str(cache_file),
+        media_type="video/mp4",
+        filename=f"preview_{track_id}.mp4",
+    )
 
 
 @router.get("/api/staging/{track_id}/thumbnails")
@@ -423,47 +668,12 @@ async def get_show_episodes(show: str, season: Optional[int] = None):
     return episodes
 
 
-_SERIES_YEAR_RE = re.compile(r'\s*\(\d{4}\)\s*$')
-_LIB_EP_RE = re.compile(r'[Ss](\d{1,2})[Ee](\d{1,3})(?:[-Ee]+(\d{1,3}))?')
+from backend.intelligence.library_scanner import (
+    norm_series_key as _norm_series_key,
+    scan_library_episodes_for_show as _scan_library_episodes_for_show,
+)
+
 _IGNORED_SERIES_KEYS = {"unknown", "unknownshow", "disc", "dvd", "bluray"}
-
-
-def _norm_series_key(name: str) -> str:
-    """Normalizes a series title for matching across staging, DB exports, and Plex folders."""
-    cleaned = _SERIES_YEAR_RE.sub("", (name or "").strip()).lower()
-    if cleaned.startswith("the "):
-        cleaned = cleaned[4:]
-    return re.sub(r'[^a-z0-9]', '', cleaned)
-
-
-def _scan_library_episodes_for_show(media_dir: Path, show_keys: set[str]) -> set[tuple[int, int]]:
-    """Scans `<media_dir>/Television/<Show>` for existing Plex episode files as `(season, ep)`."""
-    found: set[tuple[int, int]] = set()
-    try:
-        tv_root = Path(media_dir) / "Television"
-        if not tv_root.is_dir():
-            return found
-        for child in tv_root.iterdir():
-            if not child.is_dir() or _norm_series_key(child.name) not in show_keys:
-                continue
-            for root_path, _dirs, files in os.walk(child):
-                for fname in files:
-                    if not fname.lower().endswith((".mkv", ".mp4")):
-                        continue
-                    m = _LIB_EP_RE.search(fname)
-                    if not m:
-                        continue
-                    season = int(m.group(1))
-                    ep1 = int(m.group(2))
-                    found.add((season, ep1))
-                    if m.group(3):
-                        ep2 = int(m.group(3))
-                        if ep1 < ep2 and (ep2 - ep1) <= 4:
-                            for e_num in range(ep1 + 1, ep2 + 1):
-                                found.add((season, e_num))
-    except Exception as exc:
-        logger.debug("Library TV scan skipped for %s: %s", show_keys, exc)
-    return found
 
 
 def _build_series_progress_summary(
@@ -1289,10 +1499,19 @@ async def reidentify_staged(req: Optional[ReidentifyRequest] = None):
     job_id = req.job_id if req and req.job_id else None
     use_ai = req.use_ai if req and req.use_ai else False
     only_unmatched = req.only_unmatched if req else None
+    season_override = req.season_override if req and req.season_override is not None else None
 
     if track_id:
+        sig = inspect.signature(api.reidentify_single_track)
+        if season_override is not None and "season_override" in sig.parameters:
+            return await api.reidentify_single_track(track_id, use_ai=use_ai, season_override=season_override)
         return await api.reidentify_single_track(track_id, use_ai=use_ai)
     elif job_id or disc_label:
+        sig = inspect.signature(api.reidentify_disc_tracks)
+        if season_override is not None and "season_override" in sig.parameters:
+            return await api.reidentify_disc_tracks(
+                disc_label=disc_label, job_id=job_id, use_ai=use_ai, only_unmatched=only_unmatched, season_override=season_override
+            )
         return await api.reidentify_disc_tracks(
             disc_label=disc_label, job_id=job_id, use_ai=use_ai, only_unmatched=only_unmatched
         )

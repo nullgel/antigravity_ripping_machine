@@ -6,6 +6,7 @@ import ApproveConfirmModal from './staging/ApproveConfirmModal';
 import AiMatchAllModal from './staging/AiMatchAllModal';
 import SeriesProgressCard from './staging/SeriesProgressCard';
 import StagingDiscGroup from './staging/StagingDiscGroup';
+import TrackPreviewModal from './staging/TrackPreviewModal';
 import { formatFileSize } from '../utils/formatters';
 import {
   sanitizeFilename,
@@ -45,10 +46,12 @@ export default function StagingQueue({
   );
   const [discStartEps, setDiscStartEps] = useState({});
   const [discMovieForms, setDiscMovieForms] = useState({});
+  const [discSeasonLocks, setDiscSeasonLocks] = useState({});
   const [episodesCatalog, setEpisodesCatalog] = useState({});
   const [isBulkApproving, setIsBulkApproving] = useState(false);
   const [bulkApproveScope, setBulkApproveScope] = useState(null);
   const [splittingDisc, setSplittingDisc] = useState(null);
+  const [previewTrack, setPreviewTrack] = useState(null);
   const [confirmApproveModal, setConfirmApproveModal] = useState(null);
   const [isAiMatchAllModalOpen, setIsAiMatchAllModalOpen] = useState(false);
   const [showDuplicatesOnly, setShowDuplicatesOnly] = useState(false);
@@ -91,13 +94,13 @@ export default function StagingQueue({
     };
   }, [tvSignature]);
 
-  const triggerReidentify = async ({ scope, useAi, groupKey = null, discLabel = null, jobId = null, trackId = null, onlyUnmatched = null }) => {
+  const triggerReidentify = async ({ scope, useAi, groupKey = null, discLabel = null, jobId = null, trackId = null, onlyUnmatched = null, seasonOverride = null }) => {
     if (!onReidentify) return;
     const mode = useAi ? 'ai' : 'deterministic';
     setReidentifyingTarget({ scope, mode, groupKey, discLabel, jobId, trackId });
     setInternalIsReidentifying(true);
     try {
-      await onReidentify({ discLabel, jobId, trackId, useAi, onlyUnmatched });
+      await onReidentify({ discLabel, jobId, trackId, useAi, onlyUnmatched, seasonOverride });
     } finally {
       setInternalIsReidentifying(false);
       setReidentifyingTarget(null);
@@ -587,6 +590,9 @@ export default function StagingQueue({
               onBulkAssign={onBulkAssign}
               onBulkAssignDisc={handleBulkAssignDisc}
               onOpenSplitModal={(track, dTracks) => setSplittingDisc({ track, discTracks: dTracks })}
+              onOpenPreviewModal={(track) => setPreviewTrack(track)}
+              seasonLock={discSeasonLocks[groupKey] || null}
+              onSeasonLockChange={(k, val) => setDiscSeasonLocks(prev => ({ ...prev, [k]: val }))}
               onRequestApprove={setConfirmApproveModal}
               onDiscard={onDiscard}
             />
@@ -605,6 +611,13 @@ export default function StagingQueue({
               onUpdate();
             }
           }}
+        />
+      )}
+
+      {previewTrack && (
+        <TrackPreviewModal
+          track={previewTrack}
+          onClose={() => setPreviewTrack(null)}
         />
       )}
 

@@ -760,6 +760,7 @@ export default function App() {
     const jobId = options?.jobId || null;
     const useAi = Boolean(options?.useAi);
     const onlyUnmatched = options?.onlyUnmatched;
+    const seasonOverride = options?.seasonOverride ?? null;
     const scope = trackId ? 'track' : (jobId || discLabel) ? 'disc' : 'all';
 
     if (useAi) {
@@ -825,6 +826,9 @@ export default function App() {
       };
       if (onlyUnmatched !== undefined && onlyUnmatched !== null) {
         payload.only_unmatched = onlyUnmatched;
+      }
+      if (seasonOverride !== undefined && seasonOverride !== null) {
+        payload.season_override = seasonOverride;
       }
       const res = await reidentifyStagingApi(payload);
       if (res.ok) {

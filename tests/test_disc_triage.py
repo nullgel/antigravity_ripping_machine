@@ -7,7 +7,7 @@ import pytest
 
 from backend.api import main as api_main
 from backend.core.job_store import JobStore
-from backend.intelligence.disc_triage import build_triage_plan
+from backend.intelligence.disc_triage import build_triage_plan, detect_movie_duplicate_tracks
 from backend.intelligence.gemini_matcher import (
     DiscTriageResult,
     GeminiMatcher,
@@ -1039,4 +1039,32 @@ async def test_pipeline_movie_disc_skips_localized_duplicates_and_uses_visual_se
     assert any("AI disc triage (gemini-3.8-flash): analyzing 'BRAVE'" in msg and lvl == "ai" for msg, lvl in ai_logs_b)
     assert any("AI branch check (gemini-3.8-flash): comparing 3 title-card frame(s)" in msg and lvl == "ai" for msg, lvl in ai_logs_b)
     assert any("AI branch result: kept Track #15 ('BRAVE_t14.mkv', conf 97%)" in msg and lvl == "ai" for msg, lvl in ai_logs_b)
+
+
+def test_detect_duplicate_feature_tracks_skips_unchaptered_equal_duration_twin():
+    # Track 7 = 6108s with 55 chapters (real feature); Track 19 = 6108s with 0 chapters (raw .m2ts twin)
+    tracks = [
+        {"track_index": 0, "duration_seconds": 4204, "chapter_count": 3, "video_width": 720, "video_height": 480, "source_file": "00001.mpls"},
+        {"track_index": 7, "duration_seconds": 6108, "chapter_count": 55, "video_width": 1920, "video_height": 1080, "source_file": "00800.mpls"},
+        {"track_index": 19, "duration_seconds": 6108, "chapter_count": 0, "video_width": 1920, "video_height": 1080, "source_file": "00010.m2ts"},
+        {"track_index": 20, "duration_seconds": 6150, "chapter_count": 0, "video_width": 1920, "video_height": 1080},
+    ]
+    dup_indices, dup_reasons, ambiguous = detect_movie_duplicate_tracks(tracks, set())
+    assert ambiguous == []
+    assert 19 in dup_indices
+    assert 20 in dup_indices
+    assert 7 not in dup_indices
+    assert 0 not in dup_indices
+    assert "raw .m2ts" in dup_reasons[19].lower() or "unchaptered raw stream" in dup_reasons[19].lower()
+    assert dup_reasons[20] == "Unchaptered raw stream duplicate of chaptered main feature"
+
+    # Standalone 0-chapter feature with no chaptered feature on the disc must NOT be skipped
+    solo_tracks = [
+        {"track_index": 0, "duration_seconds": 6108, "chapter_count": 0, "video_width": 1920, "video_height": 1080},
+    ]
+    solo_dups, solo_reasons, solo_ambig = detect_movie_duplicate_tracks(solo_tracks, set())
+    assert solo_dups == set()
+    assert solo_reasons == {}
+    assert solo_ambig == []
+
 

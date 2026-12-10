@@ -396,3 +396,112 @@ export function partitionDiscTracksByDuplicates(discTracks, duplicateMap) {
   const regularTracks = ordered.filter(t => !t?.id || !groupedIds.has(t.id));
   return { duplicateGroups, regularTracks };
 }
+
+function scoreTrackForRecommendation(track) {
+  const chCount = track?.chapter_count;
+  const hasChapters = typeof chCount === 'number'
+    ? (chCount > 0 ? 1 : -1)
+    : 0;
+  const srcLow = String(track?.source_file || '').trim().toLowerCase();
+  const mplsRank = /^0*800\.mpls$/.test(srcLow)
+    ? 2
+    : srcLow.endsWith('.mpls')
+    ? 1
+    : 0;
+  const audioChannels = Number(track?.audio_channels || 0);
+  const duration = Number(track?.duration_seconds || 0);
+  const fileSize = Number(track?.file_size_bytes || 0);
+  return {
+    hasChapters,
+    chapterCount: typeof chCount === 'number' ? chCount : -1,
+    mplsRank,
+    audioChannels,
+    duration,
+    fileSize,
+  };
+}
+
+function compareRecommendationScores(a, b) {
+  const keys = ['hasChapters', 'mplsRank', 'audioChannels', 'duration', 'fileSize'];
+  for (const k of keys) {
+    if (a[k] !== b[k]) return a[k] - b[k];
+  }
+  return 0;
+}
+
+export function analyzeDuplicateGroupRecommendations(tracks, { isMovie = false } = {}) {
+  const list = (tracks || []).filter(t => Boolean(t?.id));
+  if (list.length < 2) return {};
+
+  const scored = list.map(t => ({ track: t, score: scoreTrackForRecommendation(t) }));
+  scored.sort((a, b) => compareRecommendationScores(b.score, a.score));
+
+  const best = scored[0];
+  const hasMeaningfulEdge = scored.slice(1).some(peer => {
+    const sB = best.score;
+    const sP = peer.score;
+    if (sB.hasChapters !== sP.hasChapters) return true;
+    if (sB.mplsRank !== sP.mplsRank) return true;
+    if (sB.audioChannels !== sP.audioChannels) return true;
+    if (Math.abs(sB.duration - sP.duration) > 15) return true;
+    if (sP.fileSize > 0 && sB.fileSize > sP.fileSize * 1.05) return true;
+    return false;
+  });
+  if (!hasMeaningfulEdge) return {};
+
+  const winTraits = [];
+  if (best.score.chapterCount > 0) winTraits.push(`${best.score.chapterCount} ch`);
+  if (best.track.audio_summary) winTraits.push(best.track.audio_summary);
+  if (best.track.source_file) winTraits.push(best.track.source_file);
+
+  const result = {
+    [best.track.id]: {
+      isRecommended: true,
+      badgeLabel: isMovie ? 'Recommended Feature' : 'Recommended Copy',
+      reason: winTraits.join(' • '),
+    },
+  };
+
+  for (const peer of scored.slice(1)) {
+    const pTrack = peer.track;
+    const pScore = peer.score;
+    const reasons = [];
+
+    if (pScore.chapterCount === 0 && best.score.chapterCount > 0) {
+      reasons.push('0 chapters — raw stream duplicate');
+    } else if (best.score.mplsRank > pScore.mplsRank && pTrack.source_file) {
+      reasons.push(`Stream source (${pTrack.source_file})`);
+    }
+
+    const durDiff = best.score.duration - pScore.duration;
+    if (durDiff > 30) {
+      const pDurStr = formatTrackDuration(pScore.duration);
+      const bDurStr = formatTrackDuration(best.score.duration);
+      reasons.push(`Shorter (${pDurStr} vs ${bDurStr})`);
+    }
+
+    if (best.score.audioChannels > 0 && pScore.audioChannels > 0 && best.score.audioChannels > pScore.audioChannels) {
+      reasons.push(pTrack.audio_summary || `${pScore.audioChannels}ch audio`);
+    }
+
+    if (reasons.length === 0) {
+      if (best.score.chapterCount > pScore.chapterCount && pScore.chapterCount >= 0) {
+        reasons.push(`Fewer chapters (${pScore.chapterCount} vs ${best.score.chapterCount})`);
+      } else if (pScore.fileSize > 0 && best.score.fileSize > pScore.fileSize) {
+        reasons.push('Smaller file size');
+      }
+    }
+
+    if (isMovie && durDiff > 600 && !reasons.some(r => r.includes('raw stream'))) {
+      reasons.push('likely extra');
+    }
+
+    result[pTrack.id] = {
+      isRecommended: false,
+      badgeLabel: null,
+      reason: reasons.join(' • '),
+    };
+  }
+
+  return result;
+}

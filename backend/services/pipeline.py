@@ -1811,6 +1811,7 @@ async def process_ripped_tracks(
             actual_track_idx = int(m.group(1)) if m else idx
             track_id = f"{job_id}_t{actual_track_idx+1:02d}"
             dur = track_durations[idx]["duration_seconds"]
+            src_file = track_durations[idx].get("source_file") if idx < len(track_durations) else None
             is_salvaged_track = (raw_file.name in salvaged_set) or raw_file.name.startswith("salvaged_t")
 
             # Auto-skip redundant Play-All compilation tracks
@@ -1826,6 +1827,7 @@ async def process_ripped_tracks(
                     status="ignored",
                     canonical_title="Play All Compilation (Skipped)",
                     reasoning="Auto-detected redundant 'Play All' compilation of disc episodes",
+                    **({"source_file": src_file} if src_file else {}),
                 )
                 async with progress_lock:
                     track_progresses[idx] = 100.0
@@ -1856,6 +1858,7 @@ async def process_ripped_tracks(
                     status="ignored",
                     confidence=cat_entry.get("confidence", 0.99),
                     reasoning=cat_entry.get("reasoning") or "Duplicate DVD title cut detected; excluded in favor of primary track",
+                    **({"source_file": src_file} if src_file else {}),
                 )
                 async with progress_lock:
                     track_progresses[idx] = 100.0
@@ -1893,6 +1896,7 @@ async def process_ripped_tracks(
                     year=show_year,
                     confidence=max(triage_plan.confidence, 0.95),
                     reasoning=dup_reason,
+                    **({"source_file": src_file} if src_file else {}),
                 )
                 async with progress_lock:
                     track_progresses[idx] = 100.0
@@ -1940,6 +1944,7 @@ async def process_ripped_tracks(
                     year=show_year,
                     confidence=extra_conf,
                     reasoning=extra_reason,
+                    **({"source_file": src_file} if src_file else {}),
                 )
                 async with progress_lock:
                     track_progresses[idx] = 100.0
@@ -1964,6 +1969,8 @@ async def process_ripped_tracks(
                 return
 
             await api.job_store.add_track(track_id, job_id, actual_track_idx, dur, raw_file.name, str(raw_file))
+            if src_file:
+                await api.job_store.update_track(track_id, source_file=src_file)
 
             processed_file = raw_file
             if api.settings.transcode_enabled:

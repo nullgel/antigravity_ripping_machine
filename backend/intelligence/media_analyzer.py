@@ -8,6 +8,136 @@ from typing import Optional
 logger = logging.getLogger("agrm.media_analyzer")
 
 
+_AUDIO_CODEC_LABELS = {
+    "ac3": "AC3",
+    "eac3": "EAC3",
+    "dts": "DTS",
+    "truehd": "TrueHD",
+    "aac": "AAC",
+    "flac": "FLAC",
+    "opus": "Opus",
+    "mp2": "MP2",
+    "mp3": "MP3",
+}
+
+
+def _format_audio_codec_label(codec_name: str) -> str:
+    low = (codec_name or "").strip().lower()
+    if low in _AUDIO_CODEC_LABELS:
+        return _AUDIO_CODEC_LABELS[low]
+    if low.startswith("pcm_"):
+        return "PCM"
+    return low.upper() if low else "Audio"
+
+
+def _format_channel_label(channels: int) -> str:
+    if channels == 8:
+        return "7.1"
+    if channels == 6:
+        return "5.1"
+    if channels == 2:
+        return "2.0"
+    if channels == 1:
+        return "1.0 Mono"
+    return f"{channels}ch" if channels > 0 else "Unknown"
+
+
+def summarize_probe_metadata(probe_data: dict) -> dict:
+    """Extracts lightweight UI/preview summary fields from an `ffprobe` JSON dict."""
+    if not isinstance(probe_data, dict) or not probe_data:
+        return {}
+
+    streams = probe_data.get("streams") or []
+    chapters = probe_data.get("chapters") or []
+
+    video_resolution: Optional[str] = None
+    video_codec: Optional[str] = None
+    audio_streams: list[dict] = []
+    subtitle_streams: list[dict] = []
+
+    for st in streams:
+        if not isinstance(st, dict):
+            continue
+        ctype = (st.get("codec_type") or "").lower()
+        tags = st.get("tags") or {}
+        if not isinstance(tags, dict):
+            tags = {}
+        lang = str(tags.get("language") or tags.get("LANGUAGE") or "").strip().lower()
+        title = str(tags.get("title") or tags.get("TITLE") or "").strip()
+
+        if ctype == "video" and video_resolution is None:
+            w = int(st.get("width") or 0)
+            h = int(st.get("height") or 0)
+            video_codec = st.get("codec_name") or None
+            if h >= 2000 or w >= 3600:
+                video_resolution = "4K"
+            elif h >= 1000 or w >= 1800:
+                video_resolution = "1080p"
+            elif h >= 700 or w >= 1200:
+                video_resolution = "720p"
+            elif h >= 400:
+                video_resolution = "480p"
+            elif h > 0:
+                video_resolution = f"{h}p"
+        elif ctype == "audio":
+            channels = int(st.get("channels") or 0)
+            codec = str(st.get("codec_name") or "").strip().lower()
+            ch_lbl = _format_channel_label(channels)
+            codec_lbl = _format_audio_codec_label(codec)
+            summary = "1.0 Mono" if channels == 1 else f"{ch_lbl} {codec_lbl}".strip()
+            a_idx = len(audio_streams)
+            disp_parts = [summary]
+            if lang:
+                disp_parts.append(lang.upper())
+            if title:
+                disp_parts.append(title)
+            audio_streams.append({
+                "audio_index": a_idx,
+                "stream_index": st.get("index"),
+                "codec": codec,
+                "codec_label": codec_lbl,
+                "channels": channels,
+                "channel_layout": st.get("channel_layout") or "",
+                "language": lang or None,
+                "title": title or None,
+                "summary": summary,
+                "label": " — ".join(disp_parts),
+            })
+        elif ctype == "subtitle":
+            s_idx = len(subtitle_streams)
+            codec = str(st.get("codec_name") or "").strip().lower()
+            subtitle_streams.append({
+                "sub_index": s_idx,
+                "stream_index": st.get("index"),
+                "codec": codec,
+                "language": lang or None,
+                "title": title or None,
+            })
+
+    best_audio = None
+    if audio_streams:
+        best_audio = max(
+            audio_streams,
+            key=lambda a: (
+                int(a.get("channels") or 0),
+                1 if (a.get("language") or "") in ("eng", "en") else 0,
+                -int(a.get("audio_index") or 0),
+            ),
+        )
+
+    return {
+        "chapter_count": len(chapters),
+        "video_resolution": video_resolution,
+        "video_codec": video_codec,
+        "audio_summary": best_audio.get("summary") if best_audio else None,
+        "audio_channels": best_audio.get("channels") if best_audio else None,
+        "audio_track_count": len(audio_streams),
+        "subtitle_count": len(subtitle_streams),
+        "audio_streams": audio_streams,
+        "subtitle_streams": subtitle_streams,
+    }
+
+
 class MediaAnalyzer:
     def __init__(self, ffmpeg_bin: str = "ffmpeg", ffprobe_bin: str = "ffprobe"):
         self.ffmpeg_bin = self._resolve(ffmpeg_bin, ["/snap/bin/ffmpeg", "/usr/bin/ffmpeg"])

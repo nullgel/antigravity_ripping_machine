@@ -257,3 +257,131 @@ async def test_approve_all_exports_both_4k_and_bd_multi_version_movies(tmp_path:
             assert (media_dir / "Movies" / "Oppenheimer (2023).mkv").read_text() == "bluray encode data"
             assert (media_dir / "Movies" / "Oppenheimer (2023) - 4K.mkv").read_text() == "4k uhd remux data"
 
+
+def test_summarize_probe_metadata_formats_audio_chapters_and_resolution():
+    from backend.intelligence.media_analyzer import summarize_probe_metadata
+
+    probe_51 = {
+        "streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080},
+            {"index": 1, "codec_type": "audio", "codec_name": "ac3", "channels": 6, "channel_layout": "5.1(side)", "tags": {"language": "eng"}},
+            {"index": 2, "codec_type": "audio", "codec_name": "ac3", "channels": 2, "channel_layout": "stereo", "tags": {"language": "eng", "title": "Commentary"}},
+            {"index": 3, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "eng"}},
+            {"index": 4, "codec_type": "subtitle", "codec_name": "subrip", "tags": {"language": "spa"}},
+        ],
+        "chapters": [{"id": i} for i in range(55)],
+    }
+    summary = summarize_probe_metadata(probe_51)
+    assert summary["chapter_count"] == 55
+    assert summary["video_resolution"] == "1080p"
+    assert summary["video_codec"] == "hevc"
+    assert summary["audio_summary"] == "5.1 AC3"
+    assert summary["audio_channels"] == 6
+    assert summary["audio_track_count"] == 2
+    assert summary["subtitle_count"] == 2
+
+    probe_mono = {
+        "streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 720, "height": 480},
+            {"index": 1, "codec_type": "audio", "codec_name": "ac3", "channels": 1, "channel_layout": "mono", "tags": {"language": "eng"}},
+        ],
+        "chapters": [],
+    }
+    mono_summary = summarize_probe_metadata(probe_mono)
+    assert mono_summary["chapter_count"] == 0
+    assert mono_summary["video_resolution"] == "480p"
+    assert mono_summary["audio_summary"] == "1.0 Mono"
+    assert mono_summary["audio_channels"] == 1
+    assert mono_summary["subtitle_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_staging_media_info_and_preview_endpoints(tmp_path: Path):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from backend.api.routers import staging as staging_router
+
+    staging_router._STREAM_META_CACHE.clear()
+
+    staging_dir = tmp_path / "staging"
+    transcoded_dir = staging_dir / "transcoded"
+    transcoded_dir.mkdir(parents=True, exist_ok=True)
+    vid_file = transcoded_dir / "wiz_t07.mkv"
+    vid_file.write_bytes(b"fake-mkv-payload-for-test")
+
+    test_db = tmp_path / "test_preview.db"
+    test_job_store = JobStore(test_db)
+    await test_job_store.init_db()
+    await test_job_store.create_job("wiz1", "WIZARD_OF_OZ", "BD", "/dev/sr0")
+    await test_job_store.add_track("wiz1_t08", "wiz1", 7, 6108, "wiz_t07.mkv", str(vid_file), source_file="00800.mpls")
+    await test_job_store.update_track(
+        "wiz1_t08",
+        transcode_path=str(vid_file),
+        status="staged",
+        media_type="movie",
+        canonical_show="The Wizard of Oz",
+        canonical_title="The Wizard of Oz",
+        year=1939,
+    )
+
+    fake_probe = {
+        "streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080},
+            {"index": 1, "codec_type": "audio", "codec_name": "ac3", "channels": 6, "channel_layout": "5.1(side)", "tags": {"language": "eng"}},
+        ],
+        "chapters": [{"id": 0}, {"id": 1}, {"id": 2}],
+    }
+    fake_chapters = [
+        {"index": 1, "title": "Opening", "start_seconds": 0.0, "end_seconds": 120.0, "start_time": "00:00:00", "end_time": "00:02:00", "duration_seconds": 120.0, "duration_display": "2m 0s"},
+    ]
+
+    spawn_calls = []
+
+    async def _fake_subprocess_exec(*cmd, **kwargs):
+        spawn_calls.append(cmd)
+        out_path = Path(cmd[-1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"\x00\x00\x00\x18ftypmp42preview-bytes")
+        proc = MagicMock()
+        proc.returncode = 0
+        proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    cache_dir = tmp_path / "preview_cache"
+    with (
+        patch("backend.api.main.job_store", test_job_store),
+        patch("backend.api.main.settings.staging_dir", staging_dir),
+        patch("backend.api.main.media_analyzer.probe", new=AsyncMock(return_value=fake_probe)),
+        patch("backend.core.chapter_splitter.extract_chapters", new=AsyncMock(return_value=fake_chapters)),
+        patch.object(staging_router, "_PREVIEW_CACHE_DIR", cache_dir),
+        patch("backend.api.routers.staging.asyncio.create_subprocess_exec", side_effect=_fake_subprocess_exec),
+    ):
+        staged_res = client.get("/api/staging")
+        assert staged_res.status_code == 200
+        tracks = staged_res.json()
+        assert len(tracks) == 1
+        assert tracks[0]["chapter_count"] == 3
+        assert tracks[0]["audio_summary"] == "5.1 AC3"
+        assert tracks[0]["audio_channels"] == 6
+        assert tracks[0]["video_resolution"] == "1080p"
+        assert tracks[0]["source_file"] == "00800.mpls"
+
+        info_res = client.get("/api/staging/wiz1_t08/media-info")
+        assert info_res.status_code == 200
+        info = info_res.json()
+        assert info["chapter_count"] == 1
+        assert info["audio_summary"] == "5.1 AC3"
+        assert info["chapters"][0]["title"] == "Opening"
+
+        prev_res = client.get("/api/staging/wiz1_t08/preview?start=60&duration=10&audio_index=0")
+        assert prev_res.status_code == 200
+        assert prev_res.headers["content-type"].startswith("video/mp4")
+        assert b"ftypmp42" in prev_res.content
+        assert len(spawn_calls) == 1
+
+        # Second identical request serves cached file without invoking ffmpeg again
+        prev_res_2 = client.get("/api/staging/wiz1_t08/preview?start=60&duration=10&audio_index=0")
+        assert prev_res_2.status_code == 200
+        assert len(spawn_calls) == 1
+
+

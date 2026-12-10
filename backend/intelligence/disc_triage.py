@@ -156,13 +156,21 @@ def detect_movie_duplicate_tracks(
                 dup_reasons[tidx] = "Raw .m2ts feature segment duplicated by full .mpls playlist"
                 continue
 
-            if t_ch == 0 and any(
-                _tiers_compatible(t_tier, _resolution_tier(m))
-                and 0.55 * int(m.get("duration_seconds") or 0) <= dur <= 0.98 * int(m.get("duration_seconds") or 0)
-                for m in chaptered_features
-            ):
+            matched_chaptered = next(
+                (
+                    m for m in chaptered_features
+                    if _tiers_compatible(t_tier, _resolution_tier(m))
+                    and 0.55 * int(m.get("duration_seconds") or 0) <= dur <= 1.02 * int(m.get("duration_seconds") or 0)
+                ),
+                None,
+            )
+            if t_ch == 0 and matched_chaptered is not None:
+                m_dur = int(matched_chaptered.get("duration_seconds") or 0)
                 dup_indices.add(tidx)
-                dup_reasons[tidx] = "Unchaptered partial feature segment (0 chapters vs chaptered main feature)"
+                if dur >= 0.98 * m_dur:
+                    dup_reasons[tidx] = "Unchaptered raw stream duplicate of chaptered main feature"
+                else:
+                    dup_reasons[tidx] = "Unchaptered partial stream segment duplicated by chaptered main feature"
 
     # Pass 2: Localized seamless-branching movie clusters
     remaining = [

@@ -418,6 +418,47 @@ async def test_match_track_masks_split_placeholder_filenames_and_includes_plot_i
     assert "DO NOT reuse the claimed episode" in prompt_2
 
 
+@pytest.mark.asyncio
+async def test_match_track_and_batch_include_already_in_library_prior():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    matcher = GeminiMatcher(api_key="")
+    matcher.api_key = "test-key"
+    matcher.model_name = "gemini-4-hydrogen"
+    matcher.client = MagicMock()
+    matcher.client.models.generate_content.return_value = SimpleNamespace(
+        text='{"media_type": "tv", "show_title": "Home Movies", "season": 3, "episode": 1, '
+             '"episode_title": "Shoreleave", "confidence": 0.96, "is_multi_segment": false, '
+             '"reasoning": "Vacation trip to the shore."}'
+    )
+
+    catalog = [
+        {"season": 1, "episode": 1, "title": "Get Away from My Mom", "runtime": 22},
+        {"season": 3, "episode": 1, "title": "Shoreleave", "runtime": 22},
+    ]
+    lib_summary = [
+        "Season 01 (all 13 episodes owned: S01E01-S01E13)",
+        "Season 02 (all 13 episodes owned: S02E01-S02E13)",
+    ]
+
+    results = await matcher.match_tracks_batch(
+        show_hint="Home Movies",
+        season_hint=None,
+        tracks=[{"track_id": "hm_t01", "track_index": 0, "duration_seconds": 1350, "raw_filename": "DISC1_t00.mkv"}],
+        canonical_episodes=catalog,
+        already_in_library=lib_summary,
+    )
+
+    assert len(results) == 1
+    assert results[0].season == 3
+    sent_prompt = matcher.client.models.generate_content.call_args_list[0].kwargs["contents"][0]
+    assert "EPISODES ALREADY IN USER'S PLEX LIBRARY (NEGATIVE PRIOR):" in sent_prompt
+    assert "Season 01 (all 13 episodes owned: S01E01-S01E13)" in sent_prompt
+    assert "strongly prefer matching to an UNOWNED season/episode" in sent_prompt
+
+
+
 
 
 

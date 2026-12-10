@@ -24,12 +24,12 @@ _TRACK_COLUMNS = frozenset({
     "transcode_path", "export_path", "status", "canonical_show", "canonical_season",
     "canonical_episode", "canonical_title", "second_episode", "second_title",
     "media_type", "year", "confidence", "reasoning", "thumbnail_path", "is_salvaged",
-    "ai_matched", "created_at",
+    "ai_matched", "source_file", "created_at",
 })
 
 
 # Bump when adding a migration step in JobStore._migrate(); stored in PRAGMA user_version.
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 # Columns added after the first release: (table, column, DDL type/default).
 _LEGACY_COLUMNS = (
@@ -46,6 +46,7 @@ _LEGACY_COLUMNS = (
     ("jobs", "serial_number", "TEXT"),
     ("tracks", "is_salvaged", "INTEGER DEFAULT 0"),
     ("tracks", "ai_matched", "INTEGER DEFAULT 0"),
+    ("tracks", "source_file", "TEXT"),
 )
 
 # Every WHERE/JOIN in this module filters on one of these; without them each lookup scans the table.
@@ -147,6 +148,7 @@ class JobStore:
                         thumbnail_path TEXT,
                         is_salvaged INTEGER DEFAULT 0,
                         ai_matched INTEGER DEFAULT 0,
+                        source_file TEXT,
                         created_at TEXT,
                         FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE
                     );
@@ -257,22 +259,23 @@ class JobStore:
                 await db.execute(f"UPDATE jobs SET {fields} WHERE id = ?", values)
                 await db.commit()
 
-    async def add_track(self, track_id: str, job_id: str, track_index: int, duration_sec: int, raw_filename: str, raw_path: str, is_salvaged: bool = False) -> None:
+    async def add_track(self, track_id: str, job_id: str, track_index: int, duration_sec: int, raw_filename: str, raw_path: str, is_salvaged: bool = False, source_file: Optional[str] = None) -> None:
         now = datetime.now(timezone.utc).isoformat()
         salvaged_int = 1 if is_salvaged else 0
         async with self._write_lock:
             async with self.get_connection() as db:
                 await db.execute("""
                     INSERT INTO tracks 
-                    (id, job_id, track_index, duration_seconds, raw_filename, raw_path, status, is_salvaged, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, 'ripped', ?, ?)
+                    (id, job_id, track_index, duration_seconds, raw_filename, raw_path, status, is_salvaged, source_file, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 'ripped', ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         raw_filename = excluded.raw_filename,
                         raw_path = excluded.raw_path,
                         duration_seconds = excluded.duration_seconds,
-                        is_salvaged = excluded.is_salvaged
+                        is_salvaged = excluded.is_salvaged,
+                        source_file = COALESCE(excluded.source_file, tracks.source_file)
                     WHERE tracks.status NOT IN ('staged', 'exported', 'ignored');
-                """, (track_id, job_id, track_index, duration_sec, raw_filename, raw_path, salvaged_int, now))
+                """, (track_id, job_id, track_index, duration_sec, raw_filename, raw_path, salvaged_int, source_file, now))
                 await db.commit()
 
     async def update_track(self, track_id: str, **kwargs) -> None:

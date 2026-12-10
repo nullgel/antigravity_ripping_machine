@@ -141,6 +141,13 @@ class TrackResponse(BaseModel):
     file_size_bytes: Optional[int] = None
     is_salvaged: bool = False
     ai_matched: bool = False
+    chapter_count: Optional[int] = None
+    audio_summary: Optional[str] = None
+    audio_channels: Optional[int] = None
+    audio_track_count: Optional[int] = None
+    subtitle_count: Optional[int] = None
+    video_resolution: Optional[str] = None
+    source_file: Optional[str] = None
 
     @field_validator("is_salvaged", "ai_matched", mode="before")
     @classmethod
@@ -309,6 +316,7 @@ class ReidentifyRequest(BaseModel):
     job_id: Optional[str] = None
     use_ai: bool = False
     only_unmatched: Optional[bool] = None
+    season_override: Optional[int] = None
 
 
 class BulkAssignRequest(BaseModel):

@@ -128,6 +128,7 @@ class GeminiMatcher:
         canonical_episodes: list[dict],
         raw_filename: Optional[str] = None,
         already_claimed_episodes: Optional[list[str]] = None,
+        already_in_library: Optional[list[str]] = None,
     ) -> IdentificationResult:
         """
         Uses Gemini Vision + Text Multimodal capabilities to identify the exact episode or movie.
@@ -152,6 +153,17 @@ class GeminiMatcher:
                 f"{claimed_lines}\n"
             )
 
+        library_block = ""
+        if already_in_library:
+            lib_lines = "\n".join(f"- {item}" for item in already_in_library)
+            library_block = (
+                "\nEPISODES ALREADY IN USER'S PLEX LIBRARY (NEGATIVE PRIOR):\n"
+                f"{lib_lines}\n"
+                "The user has ALREADY ripped and exported the episodes/seasons listed above to their Plex library. "
+                "Unless the attached video frames, title cards, or subtitle dialogue UNMISTAKABLY prove this track is a re-rip "
+                "of one of those episodes, strongly prefer matching to an UNOWNED season/episode from the catalog.\n"
+            )
+
         prompt = f"""
 You are an expert media library identifier for Plex. Your job is to identify the EXACT title, media type, and episode/movie corresponding to a ripped video track.
 
@@ -164,7 +176,7 @@ CONTEXT:
 
 CANONICAL EPISODES (IF TV SERIES):
 {canon_text}
-{claimed_block}
+{claimed_block}{library_block}
 SUBTITLE DIALOGUE SAMPLE:
 \"\"\"
 {(subtitles_sample or '')[:4000] if subtitles_sample else "No text subtitles available."}
@@ -712,6 +724,7 @@ INSTRUCTIONS:
         progress_callback: Optional[Callable[[int, int, Optional[IdentificationResult]], Any]] = None,
         initial_claimed_episodes: Optional[list[str]] = None,
         catalog_resolver: Optional[Callable[[str], Any]] = None,
+        already_in_library: Optional[list[str]] = None,
     ) -> list[IdentificationResult]:
         """
         Identifies each track individually with Gemini (attaching all title-card/scene frames and
@@ -757,6 +770,7 @@ INSTRUCTIONS:
                     canonical_episodes=active_episodes,
                     raw_filename=raw_fn,
                     already_claimed_episodes=already_claimed,
+                    already_in_library=already_in_library,
                 )
                 res.track_id = tid
                 results.append(res)

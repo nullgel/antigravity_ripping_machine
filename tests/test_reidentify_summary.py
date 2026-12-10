@@ -972,4 +972,192 @@ async def test_reidentify_dynamic_catalog_fetch_snaps_first_track(tmp_path: Path
             await db.commit()
 
 
+@pytest.mark.asyncio
+async def test_reidentify_disc_tracks_passes_library_prior_and_runs_coherence_pass(tmp_path: Path):
+    from backend.api import main as api_main
+    from backend.services.reidentifier import reidentify_disc_tracks, _detect_disc_coherence_season
+
+    job_id = "job_hm_coherence"
+    t_ids = ["hm_c_t01", "hm_c_t02", "hm_c_t03", "hm_c_t04"]
+    media_dir = tmp_path / "media"
+    s1_dir = media_dir / "Television" / "Home Movies" / "Season 01"
+    s2_dir = media_dir / "Television" / "Home Movies" / "Season 02"
+    s1_dir.mkdir(parents=True)
+    s2_dir.mkdir(parents=True)
+    for ep in range(1, 5):
+        (s1_dir / f"Home Movies - S01E{ep:02d} - Ep {ep}.mkv").write_text("owned")
+        (s2_dir / f"Home Movies - S02E{ep:02d} - Ep {ep}.mkv").write_text("owned")
+
+    catalog = [
+        {"season": 1, "episode": 1, "title": "S1 Ep 1", "runtime": 22},
+        {"season": 1, "episode": 2, "title": "S1 Ep 2", "runtime": 22},
+        {"season": 2, "episode": 3, "title": "S2 Ep 3", "runtime": 22},
+        {"season": 3, "episode": 1, "title": "Shoreleave", "runtime": 22},
+        {"season": 3, "episode": 2, "title": "Breaking Up is Hard to Do", "runtime": 22},
+        {"season": 3, "episode": 3, "title": "Bad Influences", "runtime": 22},
+        {"season": 3, "episode": 4, "title": "Renaissance", "runtime": 22},
+    ]
+
+    # Unit check on pure detector
+    sample_mixed = [
+        IdentificationResult(media_type="tv", show_title="Home Movies", season=3, episode=1, episode_title="Shoreleave", confidence=0.95),
+        IdentificationResult(media_type="tv", show_title="Home Movies", season=3, episode=2, episode_title="Breaking Up is Hard to Do", confidence=0.90),
+        IdentificationResult(media_type="tv", show_title="Home Movies", season=1, episode=1, episode_title="S1 Ep 1", confidence=0.80),
+        IdentificationResult(media_type="tv", show_title="Home Movies", season=2, episode=3, episode_title="S2 Ep 3", confidence=0.82),
+    ]
+    owned_set = {(1, 1), (1, 2), (2, 3)}
+    assert _detect_disc_coherence_season(sample_mixed, owned_set, catalog, season_hint=None) == 3
+
+    await job_store.init_db()
+    files = []
+    for idx in range(4):
+        p = tmp_path / f"DISC1_t0{idx}.mkv"
+        p.write_text("v")
+        files.append(p)
+
+    try:
+        await job_store.create_job(job_id, "HOMEMOVIES_DISC1", "DVD", "/dev/sr0")
+        for idx, tid in enumerate(t_ids):
+            await job_store.add_track(tid, job_id, idx, 1350, files[idx].name, str(files[idx]))
+            await job_store.update_track(
+                tid,
+                canonical_show="Home Movies",
+                canonical_season=1,
+                canonical_episode=idx + 1,
+                canonical_title=f"Episode {idx+1}",
+                status="staged",
+            )
+
+        captured_lib = []
+        outlier_calls = []
+
+        async def _fake_batch(**kwargs):
+            captured_lib.append(kwargs.get("already_in_library"))
+            return [
+                IdentificationResult(track_id=t_ids[0], media_type="tv", show_title="Home Movies", season=3, episode=1, episode_title="Shoreleave", confidence=0.95, reasoning="S3 anchor 1"),
+                IdentificationResult(track_id=t_ids[1], media_type="tv", show_title="Home Movies", season=3, episode=2, episode_title="Breaking Up is Hard to Do", confidence=0.92, reasoning="S3 anchor 2"),
+                IdentificationResult(track_id=t_ids[2], media_type="tv", show_title="Home Movies", season=1, episode=1, episode_title="S1 Ep 1", confidence=0.80, reasoning="Drifted to S1"),
+                IdentificationResult(track_id=t_ids[3], media_type="tv", show_title="Home Movies", season=2, episode=3, episode_title="S2 Ep 3", confidence=0.80, reasoning="Drifted to S2"),
+            ]
+
+        async def _fake_single(**kwargs):
+            outlier_calls.append(kwargs)
+            t_idx = kwargs["track_index"]
+            ep_num = 3 if t_idx == 2 else 4
+            title = "Bad Influences" if ep_num == 3 else "Renaissance"
+            return IdentificationResult(
+                media_type="tv",
+                show_title="Home Movies",
+                season=3,
+                episode=ep_num,
+                episode_title=title,
+                confidence=0.91,
+                reasoning=f"Re-matched in S3 -> {title}",
+            )
+
+        with patch("backend.api.main.broadcast_ws", new=AsyncMock()), \
+             patch("backend.api.main.emit_log", new=AsyncMock()), \
+             patch.object(api_main.settings, "gemini_api_key", "mock-key"), \
+             patch.object(api_main.settings, "media_dir", media_dir), \
+             patch("backend.api.main.metadata_fetcher.boxset_registry", None), \
+             patch("backend.api.main.metadata_fetcher.clean_disc_title", return_value=("Home Movies", None, 1)), \
+             patch("backend.api.main.metadata_fetcher.get_canonical_episodes", new=AsyncMock(return_value=catalog)), \
+             patch("backend.api.main.media_analyzer.extract_thumbnail", new=AsyncMock()), \
+             patch("backend.api.main.media_analyzer.extract_title_card_frames", new=AsyncMock(return_value=[])), \
+             patch("backend.api.main.media_analyzer.extract_subtitles_sample", new=AsyncMock(return_value="")), \
+             patch.object(api_main.gemini_matcher, "api_key", "mock-key"), \
+             patch.object(api_main.gemini_matcher, "client", object()), \
+             patch.object(api_main.gemini_matcher, "match_tracks_batch", side_effect=_fake_batch), \
+             patch.object(api_main.gemini_matcher, "match_track", side_effect=_fake_single):
+
+            res = await reidentify_disc_tracks(job_id=job_id, use_ai=True, only_unmatched=False)
+            assert res["status"] == "completed"
+            assert captured_lib[0] is not None
+            assert any("Season 01" in line for line in captured_lib[0])
+            assert any("Season 02" in line for line in captured_lib[0])
+            assert len(outlier_calls) == 2
+            assert all(c["season_hint"] == 3 for c in outlier_calls)
+            assert all(all(ep["season"] == 3 for ep in c["canonical_episodes"]) for c in outlier_calls)
+            for idx, tid in enumerate(t_ids):
+                saved = await job_store.get_track(tid)
+                assert saved["canonical_season"] == 3
+                assert saved["canonical_episode"] == idx + 1
+    finally:
+        async with job_store.get_connection() as db:
+            await db.execute("DELETE FROM tracks WHERE job_id = ?", (job_id,))
+            await db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_reidentify_season_override_constrains_disc_and_single_track(tmp_path: Path):
+    from backend.api import main as api_main
+    from backend.services.reidentifier import reidentify_disc_tracks, reidentify_single_track
+
+    job_id = "job_season_override"
+    t_id = "t_so_01"
+    vid = tmp_path / "DISC1_t00.mkv"
+    vid.write_text("v")
+
+    catalog = [
+        {"season": 1, "episode": 1, "title": "S1 Ep", "runtime": 22},
+        {"season": 3, "episode": 5, "title": "The Wizard's Baker", "runtime": 22},
+    ]
+
+    await job_store.init_db()
+    try:
+        await job_store.create_job(job_id, "HOMEMOVIES_DISC1", "DVD", "/dev/sr0")
+        await job_store.add_track(t_id, job_id, 0, 1350, vid.name, str(vid))
+        await job_store.update_track(t_id, canonical_show="Home Movies", canonical_season=1, canonical_episode=1, status="staged")
+
+        seen_batch_kwargs = []
+        seen_single_kwargs = []
+
+        async def _fake_batch(**kwargs):
+            seen_batch_kwargs.append(kwargs)
+            return [
+                IdentificationResult(track_id=t_id, media_type="tv", show_title="Home Movies", season=1, episode=5, episode_title="The Wizard's Baker", confidence=0.95, reasoning="Matched"),
+            ]
+
+        async def _fake_single(**kwargs):
+            seen_single_kwargs.append(kwargs)
+            return IdentificationResult(
+                media_type="tv", show_title="Home Movies", season=1, episode=5, episode_title="The Wizard's Baker", confidence=0.95, reasoning="Matched single"
+            )
+
+        with patch("backend.api.main.broadcast_ws", new=AsyncMock()), \
+             patch("backend.api.main.emit_log", new=AsyncMock()), \
+             patch.object(api_main.settings, "gemini_api_key", "mock-key"), \
+             patch("backend.api.main.metadata_fetcher.boxset_registry", None), \
+             patch("backend.api.main.metadata_fetcher.clean_disc_title", return_value=("Home Movies", None, 1)), \
+             patch("backend.api.main.metadata_fetcher.get_canonical_episodes", new=AsyncMock(return_value=catalog)), \
+             patch("backend.api.main.media_analyzer.extract_thumbnail", new=AsyncMock()), \
+             patch("backend.api.main.media_analyzer.extract_title_card_frames", new=AsyncMock(return_value=[])), \
+             patch("backend.api.main.media_analyzer.extract_subtitles_sample", new=AsyncMock(return_value="")), \
+             patch.object(api_main.gemini_matcher, "api_key", "mock-key"), \
+             patch.object(api_main.gemini_matcher, "client", object()), \
+             patch.object(api_main.gemini_matcher, "match_tracks_batch", side_effect=_fake_batch), \
+             patch.object(api_main.gemini_matcher, "match_track", side_effect=_fake_single):
+
+            res = await reidentify_disc_tracks(job_id=job_id, use_ai=True, only_unmatched=False, season_override=3)
+            assert res["status"] == "completed"
+            assert seen_batch_kwargs[0]["season_hint"] == 3
+            assert all(ep["season"] == 3 for ep in seen_batch_kwargs[0]["canonical_episodes"])
+            saved = await job_store.get_track(t_id)
+            assert (saved["canonical_season"], saved["canonical_episode"]) == (3, 5)
+
+            res2 = await reidentify_single_track(t_id, use_ai=True, season_override=3)
+            assert res2["status"] == "completed"
+            assert seen_single_kwargs[0]["season_hint"] == 3
+            assert all(ep["season"] == 3 for ep in seen_single_kwargs[0]["canonical_episodes"])
+            saved2 = await job_store.get_track(t_id)
+            assert (saved2["canonical_season"], saved2["canonical_episode"]) == (3, 5)
+    finally:
+        async with job_store.get_connection() as db:
+            await db.execute("DELETE FROM tracks WHERE job_id = ?", (job_id,))
+            await db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+            await db.commit()
+
+
+
 

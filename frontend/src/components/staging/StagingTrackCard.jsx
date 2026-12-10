@@ -1,6 +1,6 @@
 import React from 'react';
 import {
-  Sparkles, Check, Edit2, HelpCircle, ListOrdered, Trash2, Clapperboard, Tv, Folder, Save, X, AlertTriangle, Copy
+  Sparkles, Check, Edit2, HelpCircle, ListOrdered, Trash2, Clapperboard, Tv, Folder, Save, X, AlertTriangle, Copy, Play
 } from 'lucide-react';
 import FilmCutIcon from '../icons/FilmCutIcon';
 import ThumbnailScrubber from '../ThumbnailScrubber';
@@ -66,6 +66,8 @@ export default function StagingTrackCard({
   onOpenSplitModal,
   duplicateInfo,
   onKeepOnlyTrack,
+  recommendation,
+  onOpenPreviewModal,
 }) {
   const isMovieTrack = (track.media_type || '').toLowerCase() === 'movie';
   const matchesTrackReidentify = Boolean(
@@ -163,6 +165,15 @@ export default function StagingTrackCard({
                     </span>
                   </>
                 )}
+                {recommendation?.isRecommended && (
+                  <span
+                    className="inline-flex items-center space-x-1 px-2.5 py-0.5 text-[11px] font-mono font-semibold rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 shrink-0"
+                    title={recommendation.reason ? `Highest-scoring candidate (${recommendation.reason})` : 'Recommended primary version'}
+                  >
+                    <Check className="w-3 h-3 shrink-0" />
+                    <span>{recommendation.badgeLabel || 'Recommended'}</span>
+                  </span>
+                )}
               </div>
               {getConfidenceBadge(track.confidence, isMulti)}
             </div>
@@ -225,6 +236,61 @@ export default function StagingTrackCard({
                   >
                     <AlertTriangle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <span>Handbrake fallback</span>
+                  </div>
+                )}
+                {(trackDurStr || track.chapter_count !== null && track.chapter_count !== undefined || track.audio_summary || track.subtitle_count !== null && track.subtitle_count !== undefined || track.video_resolution || track.source_file) && (
+                  <div className="mt-1.5 flex items-center flex-wrap gap-1.5">
+                    {!duplicateInfo && trackDurStr && (
+                      <span className="inline-flex items-center px-2 py-0.5 text-[10px] font-mono font-medium rounded-md bg-slate-900/90 text-slate-300 border border-slate-800">
+                        {trackDurStr}
+                      </span>
+                    )}
+                    {track.chapter_count !== null && track.chapter_count !== undefined && (
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 text-[10px] font-mono font-semibold rounded-md border ${
+                          track.chapter_count === 0
+                            ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                            : 'bg-slate-900/90 text-slate-300 border-slate-800'
+                        }`}
+                        title={
+                          track.chapter_count === 0
+                            ? '0 chapters — often a raw .m2ts stream duplicate without menu/chapter markers'
+                            : `${track.chapter_count} embedded chapter markers`
+                        }
+                      >
+                        {track.chapter_count} ch
+                      </span>
+                    )}
+                    {track.audio_summary && (
+                      <span
+                        className="inline-flex items-center px-2 py-0.5 text-[10px] font-mono font-medium rounded-md bg-slate-900/90 text-slate-300 border border-slate-800"
+                        title={
+                          track.audio_track_count > 1
+                            ? `Primary audio: ${track.audio_summary} (${track.audio_track_count} audio tracks)`
+                            : `Primary audio: ${track.audio_summary}`
+                        }
+                      >
+                        {track.audio_summary}
+                      </span>
+                    )}
+                    {typeof track.subtitle_count === 'number' && track.subtitle_count > 0 && (
+                      <span className="inline-flex items-center px-2 py-0.5 text-[10px] font-mono font-medium rounded-md bg-slate-900/90 text-slate-300 border border-slate-800">
+                        {track.subtitle_count} {track.subtitle_count === 1 ? 'sub' : 'subs'}
+                      </span>
+                    )}
+                    {track.video_resolution && (
+                      <span className="inline-flex items-center px-2 py-0.5 text-[10px] font-mono font-medium rounded-md bg-slate-900/90 text-slate-400 border border-slate-800">
+                        {track.video_resolution}
+                      </span>
+                    )}
+                    {track.source_file && (
+                      <span
+                        className="inline-flex items-center px-2 py-0.5 text-[10px] font-mono font-medium rounded-md bg-slate-900/90 text-slate-400 border border-slate-800"
+                        title={`Disc playlist / stream source: ${track.source_file}`}
+                      >
+                        {track.source_file}
+                      </span>
+                    )}
                   </div>
                 )}
               </div>
@@ -418,16 +484,23 @@ export default function StagingTrackCard({
 
         {duplicateInfo && !isEditing && (
           <div className="mt-2.5 flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px]">
-            <div className="min-w-0 text-amber-200/90 leading-snug">
-              <span className="font-semibold text-amber-300">{duplicateInfo.collisionLabels.join(', ')}</span>
-              <span className="text-amber-200/80"> also on </span>
-              <span className="font-mono text-amber-100">
-                {duplicateInfo.peers.map(p => {
-                  const pDur = formatTrackDuration(p.duration_seconds);
-                  const crossDisc = p.disc_label && p.disc_label !== track.disc_label ? ` (${p.disc_label})` : '';
-                  return `Track #${(p.track_index || 0) + 1}${crossDisc}${pDur ? ` ${pDur}` : ''}`;
-                }).join(', ')}
-              </span>
+            <div className="min-w-0 text-amber-200/90 leading-snug space-y-0.5">
+              <div>
+                <span className="font-semibold text-amber-300">{duplicateInfo.collisionLabels.join(', ')}</span>
+                <span className="text-amber-200/80"> also on </span>
+                <span className="font-mono text-amber-100">
+                  {duplicateInfo.peers.map(p => {
+                    const pDur = formatTrackDuration(p.duration_seconds);
+                    const crossDisc = p.disc_label && p.disc_label !== track.disc_label ? ` (${p.disc_label})` : '';
+                    return `Track #${(p.track_index || 0) + 1}${crossDisc}${pDur ? ` ${pDur}` : ''}`;
+                  }).join(', ')}
+                </span>
+              </div>
+              {recommendation && !recommendation.isRecommended && recommendation.reason && (
+                <div className="text-[11px] text-amber-300/90 font-medium">
+                  {recommendation.reason}
+                </div>
+              )}
             </div>
             {canDiscard && onKeepOnlyTrack && (
               <button
@@ -440,6 +513,12 @@ export default function StagingTrackCard({
                 Keep This
               </button>
             )}
+          </div>
+        )}
+
+        {!duplicateInfo && !isEditing && recommendation && !recommendation.isRecommended && recommendation.reason && (
+          <div className="mt-2 text-[11px] text-slate-400 bg-slate-900/80 border border-slate-800 rounded-md px-2.5 py-1">
+            {recommendation.reason}
           </div>
         )}
 
@@ -488,6 +567,17 @@ export default function StagingTrackCard({
         </div>
 
         <div className="flex items-center space-x-2">
+          {onOpenPreviewModal && !isEditing && (
+            <button
+              type="button"
+              disabled={!fileSizeBytes || isQueueBusy || isTrackExporting}
+              onClick={onOpenPreviewModal}
+              className="p-1.5 text-slate-400 hover:text-sky-400 rounded hover:bg-slate-800 transition disabled:opacity-40 disabled:cursor-not-allowed"
+              title={!fileSizeBytes ? "Source file is missing from staging disk" : "Preview video/audio snippet & inspect chapters/streams"}
+            >
+              <Play className="w-4 h-4" />
+            </button>
+          )}
           {onOpenSplitModal && !isEditing && (
             <button
               type="button"
