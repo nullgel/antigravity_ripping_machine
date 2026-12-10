@@ -1159,5 +1159,114 @@ async def test_reidentify_season_override_constrains_disc_and_single_track(tmp_p
             await db.commit()
 
 
+@pytest.mark.asyncio
+async def test_explicit_season_helper_and_synthesized_default_season_coherence(tmp_path: Path):
+    from backend.api import main as api_main
+    from backend.services.reidentifier import _has_explicit_season_in_label, reidentify_disc_tracks
+
+    assert _has_explicit_season_in_label("HOMEMOVIES_DISC1") is False
+    assert _has_explicit_season_in_label("STNGD3") is False
+    assert _has_explicit_season_in_label("AB_D2") is False
+    assert _has_explicit_season_in_label("DS9D1") is False
+    assert _has_explicit_season_in_label("DS9_S6D7") is True
+    assert _has_explicit_season_in_label("DS9S6D7") is True
+    assert _has_explicit_season_in_label("STAR_TREK_VOY_S3D2") is True
+    assert _has_explicit_season_in_label("ROCKO_SEASON_4_DISC_1") is True
+    assert _has_explicit_season_in_label("AVATAR_BK1_VOL3") is True
+
+    job_id = "job_hm_synth_season"
+    t_ids = ["hm_syn_t01", "hm_syn_t02", "hm_syn_t03", "hm_syn_t04"]
+    media_dir = tmp_path / "media"
+    s2_dir = media_dir / "Television" / "Home Movies (1999)" / "Season 02"
+    s2_dir.mkdir(parents=True)
+    for ep in range(1, 14):
+        (s2_dir / f"Home Movies - S02E{ep:02d} - Ep {ep}.mkv").write_text("owned")
+
+    catalog = [
+        {"season": 2, "episode": 6, "title": "Impressions", "runtime": 22},
+        {"season": 3, "episode": 1, "title": "Shore Leave", "runtime": 22},
+        {"season": 3, "episode": 2, "title": "Breaking Up is Hard to Do", "runtime": 22},
+        {"season": 3, "episode": 3, "title": "Bad Influences", "runtime": 22},
+        {"season": 3, "episode": 4, "title": "Improving Your Life Through Improv", "runtime": 22},
+        {"season": 4, "episode": 3, "title": "Bye, Bye, Greasy", "runtime": 22},
+    ]
+
+    await job_store.init_db()
+    files = []
+    for idx in range(4):
+        p = tmp_path / f"HOMEMOVIES_DISC1_t0{idx}.mkv"
+        p.write_text("v")
+        files.append(p)
+
+    try:
+        await job_store.create_job(job_id, "HOMEMOVIES_DISC1", "DVD", "/dev/sr0")
+        for idx, tid in enumerate(t_ids):
+            await job_store.add_track(tid, job_id, idx, 1350, files[idx].name, str(files[idx]))
+            await job_store.update_track(
+                tid,
+                canonical_show="Home Movies",
+                canonical_season=1,
+                canonical_episode=idx + 1,
+                canonical_title=f"Episode {idx+1}",
+                status="staged",
+            )
+
+        batch_season_hints = []
+        coherence_calls = []
+
+        async def _fake_batch(**kwargs):
+            batch_season_hints.append(kwargs.get("season_hint"))
+            return [
+                IdentificationResult(track_id=t_ids[0], media_type="tv", show_title="Home Movies", season=3, episode=1, episode_title="Shore Leave", confidence=1.0, reasoning="S3"),
+                IdentificationResult(track_id=t_ids[1], media_type="tv", show_title="Home Movies", season=3, episode=2, episode_title="Breaking Up is Hard to Do", confidence=0.98, reasoning="S3"),
+                IdentificationResult(track_id=t_ids[2], media_type="tv", show_title="Home Movies", season=4, episode=3, episode_title="Bye, Bye, Greasy", confidence=0.98, reasoning="Outlier S4"),
+                IdentificationResult(track_id=t_ids[3], media_type="tv", show_title="Home Movies", season=2, episode=6, episode_title="Impressions", confidence=0.98, reasoning="Outlier S2"),
+            ]
+
+        async def _fake_single(**kwargs):
+            coherence_calls.append(kwargs)
+            t_idx = kwargs["track_index"]
+            ep_num = 3 if t_idx == 2 else 4
+            title = "Bad Influences" if ep_num == 3 else "Improving Your Life Through Improv"
+            return IdentificationResult(
+                media_type="tv",
+                show_title="Home Movies",
+                season=3,
+                episode=ep_num,
+                episode_title=title,
+                confidence=0.96,
+                reasoning=f"Locked S3E{ep_num:02d}",
+            )
+
+        with patch("backend.api.main.broadcast_ws", new=AsyncMock()), \
+             patch("backend.api.main.emit_log", new=AsyncMock()), \
+             patch.object(api_main.settings, "gemini_api_key", "mock-key"), \
+             patch.object(api_main.settings, "media_dir", media_dir), \
+             patch("backend.api.main.metadata_fetcher.boxset_registry", None), \
+             patch("backend.api.main.metadata_fetcher.get_canonical_episodes", new=AsyncMock(return_value=catalog)), \
+             patch("backend.api.main.media_analyzer.extract_thumbnail", new=AsyncMock()), \
+             patch("backend.api.main.media_analyzer.extract_title_card_frames", new=AsyncMock(return_value=[])), \
+             patch("backend.api.main.media_analyzer.extract_subtitles_sample", new=AsyncMock(return_value="")), \
+             patch.object(api_main.gemini_matcher, "api_key", "mock-key"), \
+             patch.object(api_main.gemini_matcher, "client", object()), \
+             patch.object(api_main.gemini_matcher, "match_tracks_batch", side_effect=_fake_batch), \
+             patch.object(api_main.gemini_matcher, "match_track", side_effect=_fake_single):
+
+            # clean_disc_title("HOMEMOVIES_DISC1") synthesizes season=1; AI path must treat season_hint as None
+            res = await reidentify_disc_tracks(job_id=job_id, use_ai=True, only_unmatched=False)
+            assert res["status"] == "completed"
+            assert batch_season_hints == [None]
+            assert len(coherence_calls) == 2
+            assert all(c["season_hint"] == 3 for c in coherence_calls)
+            for idx, tid in enumerate(t_ids):
+                saved = await job_store.get_track(tid)
+                assert (saved["canonical_season"], saved["canonical_episode"]) == (3, idx + 1)
+    finally:
+        async with job_store.get_connection() as db:
+            await db.execute("DELETE FROM tracks WHERE job_id = ?", (job_id,))
+            await db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+            await db.commit()
+
+
 
 

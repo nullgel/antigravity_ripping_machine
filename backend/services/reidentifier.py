@@ -561,6 +561,24 @@ async def _apply_catalog_match(
     return new_data
 
 
+_DIGIT_ALIAS_PREFIX_RE = re.compile(
+    r'^(?:DS9|B5|SG1)(?:$|[\s_\-]+|(?=(?:S(?:EASON)?|B(?:OOK)?|BK|SERIES|VOL(?:UME)?|DISC|D|V|PT|PART)\s*\d))',
+    re.IGNORECASE,
+)
+_EXPLICIT_SEASON_TOKEN_RE = re.compile(
+    r'(?:\b|(?<=[A-Za-z]))(?:S(?:EASON)?|B(?:OOK)?|BK|SERIES|VOL(?:UME)?)[\s_]*\d+(?:\b|(?=[A-Za-z]))',
+    re.IGNORECASE,
+)
+
+
+def _has_explicit_season_in_label(disc_label: str) -> bool:
+    """Returns True only when `disc_label` explicitly encodes a season/book/series/volume number."""
+    cleaned = re.sub(r'(\(.*?\))[\s\-_]+[A-Za-z]\d*$', r'\1', (disc_label or "")).strip()
+    cleaned = cleaned.replace("_", " ").strip()
+    cleaned = _DIGIT_ALIAS_PREFIX_RE.sub("", cleaned).strip()
+    return bool(_EXPLICIT_SEASON_TOKEN_RE.search(cleaned))
+
+
 def _filter_catalog_for_season_override(
     canonical_eps: list[dict],
     season_override: Optional[int],
@@ -995,6 +1013,11 @@ async def reidentify_single_track(
 
     disc_label = track.get("disc_label") or "Unknown"
     show_hint, season_hint, disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
+    ai_season_hint = (
+        season_override
+        if season_override is not None
+        else (season_hint if _has_explicit_season_in_label(disc_label) else None)
+    )
     if season_override is not None:
         season_hint = season_override
     sibling_tracks = _exclude_split_parent_tracks(await api.job_store.get_tracks_for_job(track["job_id"]))
@@ -1048,7 +1071,7 @@ async def reidentify_single_track(
                 already_claimed = [
                     claimed
                     for tr in identified_siblings
-                    if (claimed := _format_claimed_episode(tr, season_hint))
+                    if (claimed := _format_claimed_episode(tr, ai_season_hint))
                 ]
                 eff_show_hint = show_hint
                 if not canonical_eps:
@@ -1069,7 +1092,7 @@ async def reidentify_single_track(
                 )
                 track_kwargs: dict[str, Any] = dict(
                     show_hint=eff_show_hint,
-                    season_hint=season_hint,
+                    season_hint=ai_season_hint,
                     track_index=track["track_index"],
                     duration_seconds=track["duration_seconds"],
                     subtitles_sample=subtitles,
@@ -1081,7 +1104,7 @@ async def reidentify_single_track(
                 if library_summary and _callable_accepts_kwarg(api.gemini_matcher.match_track, "already_in_library"):
                     track_kwargs["already_in_library"] = library_summary
                 match = await api.gemini_matcher.match_track(**track_kwargs)
-                classified = api._resolve_ai_match_classification(match, season_hint, api.settings.exclude_extras)
+                classified = api._resolve_ai_match_classification(match, ai_season_hint, api.settings.exclude_extras)
                 if not canonical_eps and match.media_type == "tv" and match.show_title and len(match.show_title.strip()) >= 3:
                     canonical_eps = await api.metadata_fetcher.get_canonical_episodes(match.show_title.strip(), None)
                     canonical_eps = _filter_catalog_for_season_override(canonical_eps, season_override)
@@ -1226,6 +1249,11 @@ async def reidentify_disc_tracks(
         )
 
     show_hint, season_hint, disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
+    ai_season_hint = (
+        season_override
+        if season_override is not None
+        else (season_hint if _has_explicit_season_in_label(disc_label) else None)
+    )
     if season_override is not None:
         season_hint = season_override
     show_hint, canonical_eps = await _resolve_canonical_episodes_for_disc(show_hint, tracks)
@@ -1262,7 +1290,7 @@ async def reidentify_disc_tracks(
             ai_eval_tracks, initial_claimed, eff_show_hint = _select_disc_ai_eval_tracks(
                 all_candidate_tracks,
                 show_hint,
-                season_hint,
+                ai_season_hint,
                 canonical_eps=canonical_eps,
                 only_unmatched=only_unmatched,
             )
@@ -1320,7 +1348,7 @@ async def reidentify_disc_tracks(
                     owned_eps, library_summary = await _load_owned_library_context(show_names, canonical_eps)
                     match_kwargs = dict(
                         show_hint=eff_show_hint,
-                        season_hint=season_hint,
+                        season_hint=ai_season_hint,
                         tracks=batch_inputs,
                         canonical_episodes=canonical_eps,
                         progress_callback=_on_disc_track_progress,
@@ -1346,10 +1374,10 @@ async def reidentify_disc_tracks(
                         canonical_eps=canonical_eps,
                         owned_eps=owned_eps,
                         library_summary=library_summary,
-                        season_hint=season_hint,
+                        season_hint=ai_season_hint,
                     )
                     forced_s = season_override if season_override is not None else (
-                        effective_season_hint if effective_season_hint != season_hint else None
+                        effective_season_hint if effective_season_hint != ai_season_hint else None
                     )
                     await _apply_validated_ai_results(
                         ai_eval_tracks,
@@ -1566,12 +1594,13 @@ async def reidentify_all_staged_tracks(
                     for _disc_idx, (jid, job_tracks) in enumerate(remaining_by_job.items()):
                         disc_label = job_tracks[0].get("disc_label") or "Unknown"
                         show_hint, season_hint, _disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
+                        ai_season_hint = season_hint if _has_explicit_season_in_label(disc_label) else None
                         show_hint, canonical_eps = await _resolve_canonical_episodes_for_disc(show_hint, job_tracks)
                         all_disc_candidates = [t for t in job_tracks if not _is_skipped_playall_or_unlinked_dup(t)]
                         ai_eval_tracks, initial_claimed, eff_show_hint = _select_disc_ai_eval_tracks(
                             all_disc_candidates,
                             show_hint,
-                            season_hint,
+                            ai_season_hint,
                             canonical_eps=canonical_eps,
                             only_unmatched=only_unmatched,
                         )
@@ -1621,7 +1650,7 @@ async def reidentify_all_staged_tracks(
                             owned_eps, library_summary = await _load_owned_library_context(show_names, canonical_eps)
                             match_kwargs = dict(
                                 show_hint=eff_show_hint,
-                                season_hint=season_hint,
+                                season_hint=ai_season_hint,
                                 tracks=batch_inputs,
                                 canonical_episodes=canonical_eps,
                                 progress_callback=_on_all_track_progress,
@@ -1647,9 +1676,9 @@ async def reidentify_all_staged_tracks(
                                 canonical_eps=canonical_eps,
                                 owned_eps=owned_eps,
                                 library_summary=library_summary,
-                                season_hint=season_hint,
+                                season_hint=ai_season_hint,
                             )
-                            forced_s = effective_season_hint if effective_season_hint != season_hint else None
+                            forced_s = effective_season_hint if effective_season_hint != ai_season_hint else None
                             await _apply_validated_ai_results(
                                 ai_eval_tracks,
                                 ai_results,
