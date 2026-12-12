@@ -311,3 +311,41 @@ def test_tmdb_api_key_masking_and_settings_propagation(tmp_path):
         api_main.metadata_fetcher.set_tmdb_api_key(old_key)
         api_main.file_organizer = old_file_organizer
 
+
+def test_tmdb_test_endpoint_handles_unsaved_masked_and_empty_keys():
+    from unittest.mock import AsyncMock, patch
+    from backend.api import main as api_main
+
+    c = TestClient(api_main.app)
+    old_key = getattr(api_main.settings, "tmdb_api_key", "")
+    seen_keys = []
+
+    async def fake_validate(key=None):
+        seen_keys.append(key)
+        if not (key or "").strip():
+            return {"valid": False, "auth_type": None, "message": "Enter a TMDB API key or Read Access Token to test."}
+        return {"valid": True, "auth_type": "v3_api_key", "message": "TMDB v3 API Key verified."}
+
+    try:
+        api_main.settings.tmdb_api_key = "saved-tmdb-key"
+        with patch.object(api_main.metadata_fetcher, "validate_tmdb_api_key", side_effect=fake_validate):
+            # 1. Unsaved pasted key is tested directly
+            r1 = c.post("/api/tmdb/test", json={"api_key": "unsaved-pasted-key"})
+            assert r1.status_code == 200
+            assert r1.json()["valid"] is True
+
+            # 2. Masked placeholder falls back to saved key
+            r2 = c.post("/api/tmdb/test", json={"api_key": MASK})
+            assert r2.status_code == 200
+            assert r2.json()["valid"] is True
+
+            # 3. Empty key falls back to saved key if set, or reports invalid when none saved
+            api_main.settings.tmdb_api_key = ""
+            r3 = c.post("/api/tmdb/test", json={"api_key": ""})
+            assert r3.status_code == 200
+            assert r3.json()["valid"] is False
+
+        assert seen_keys == ["unsaved-pasted-key", "saved-tmdb-key", ""]
+    finally:
+        api_main.settings.tmdb_api_key = old_key
+

@@ -14,6 +14,8 @@ from backend.api.schemas import (
     ResetSeriesHistoryRequest,
     RippedSeriesInfo,
     SettingsUpdateRequest,
+    TmdbKeyTestRequest,
+    TmdbKeyTestResponse,
     TrackResponse,
 )
 from backend.api.security import is_masked, mask_settings, sanitize_settings_update
@@ -73,6 +75,19 @@ async def get_gemini_models(api_key: Optional[str] = None, force_refresh: bool =
     effective_key = api_key or getattr(api.settings, "gemini_api_key", None)
     models = await asyncio.to_thread(fetch_available_gemini_models, effective_key, force_refresh)
     return [GeminiModelItem(**m) for m in models]
+
+
+@router.post("/api/tmdb/test", response_model=TmdbKeyTestResponse)
+async def test_tmdb_api_key(req: Optional[TmdbKeyTestRequest] = None):
+    """Validates an unsaved pasted TMDB key or the saved TMDB key against TMDB `/3/authentication`."""
+    api = _api()
+    raw_key = req.api_key if req else None
+    if is_masked(raw_key) or not (raw_key or "").strip():
+        effective_key = getattr(api.settings, "tmdb_api_key", "")
+    else:
+        effective_key = raw_key
+    result = await api.metadata_fetcher.validate_tmdb_api_key(effective_key)
+    return TmdbKeyTestResponse(**result)
 
 
 @router.get("/api/settings")

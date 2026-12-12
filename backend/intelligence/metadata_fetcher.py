@@ -66,6 +66,55 @@ class MetadataFetcher:
             return None
         return res.json()
 
+    async def validate_tmdb_api_key(self, api_key: Optional[str] = None) -> dict:
+        """Validates a TMDB v3 API key or v4 Bearer Read Access Token via `/3/authentication`."""
+        key = (api_key if api_key is not None else self.tmdb_api_key or "").strip()
+        if not key:
+            return {
+                "valid": False,
+                "auth_type": None,
+                "message": "Enter a TMDB API key or Read Access Token to test.",
+            }
+
+        is_v4 = key.startswith("eyJ") and "." in key
+        auth_type = "v4_bearer" if is_v4 else "v3_api_key"
+        headers = {"Authorization": f"Bearer {key}"} if is_v4 else None
+        url = (
+            "https://api.themoviedb.org/3/authentication"
+            if is_v4
+            else f"https://api.themoviedb.org/3/authentication?api_key={quote(key, safe='')}"
+        )
+        try:
+            res = await self.client.get(url, headers=headers, timeout=8.0)
+            payload: dict = {}
+            try:
+                parsed = res.json()
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except Exception:
+                payload = {}
+
+            if res.status_code == 200 and payload.get("success") is not False:
+                msg = (
+                    "TMDB v4 Read Access Token verified."
+                    if is_v4
+                    else "TMDB v3 API Key verified."
+                )
+                return {"valid": True, "auth_type": auth_type, "message": msg}
+
+            status_msg = str(payload.get("status_message") or "").strip()
+            return {
+                "valid": False,
+                "auth_type": auth_type,
+                "message": status_msg or f"TMDB rejected key (HTTP {res.status_code}).",
+            }
+        except Exception as exc:
+            return {
+                "valid": False,
+                "auth_type": auth_type,
+                "message": f"Could not reach TMDB: {exc}",
+            }
+
     def set_log_callback(self, callback: Optional[Callable[[str, str], Any]]) -> None:
         """Sets an optional callback(text, level) for UI activity logging during AI lookups."""
         self._log_callback = callback

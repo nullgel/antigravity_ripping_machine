@@ -481,6 +481,16 @@ class ClusterNodeToggleRequest(BaseModel):
     enabled: bool
 
 
+class TmdbKeyTestRequest(BaseModel):
+    api_key: Optional[str] = None
+
+
+class TmdbKeyTestResponse(BaseModel):
+    valid: bool
+    auth_type: Optional[str] = None
+    message: str
+
+
 
 
 

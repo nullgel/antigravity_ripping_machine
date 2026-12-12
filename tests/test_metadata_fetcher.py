@@ -1101,6 +1101,51 @@ async def test_tmdb_primary_tv_catalog_and_movie_search_v3_and_v4_bearer(monkeyp
         await fetcher.close()
 
 
+@pytest.mark.asyncio
+async def test_validate_tmdb_api_key_supports_v3_v4_invalid_and_empty(monkeypatch):
+    class FakeResponse:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    calls = []
+
+    async def fake_get(url, *args, **kwargs):
+        calls.append((url, kwargs.get("headers") or {}))
+        if "api_key=good-v3-key" in url:
+            return FakeResponse(200, {"success": True, "status_code": 1})
+        if (kwargs.get("headers") or {}).get("Authorization") == "Bearer eyJ.good.v4":
+            return FakeResponse(200, {"success": True, "status_code": 1})
+        return FakeResponse(401, {"success": False, "status_code": 7, "status_message": "Invalid API key: You must be granted a valid key."})
+
+    fetcher = MetadataFetcher()
+    monkeypatch.setattr(fetcher.client, "get", fake_get)
+    try:
+        empty_res = await fetcher.validate_tmdb_api_key("")
+        assert empty_res["valid"] is False
+        assert empty_res["auth_type"] is None
+
+        v3_res = await fetcher.validate_tmdb_api_key("good-v3-key")
+        assert v3_res["valid"] is True
+        assert v3_res["auth_type"] == "v3_api_key"
+        assert "v3 API Key verified" in v3_res["message"]
+
+        v4_res = await fetcher.validate_tmdb_api_key("eyJ.good.v4")
+        assert v4_res["valid"] is True
+        assert v4_res["auth_type"] == "v4_bearer"
+        assert "v4 Read Access Token verified" in v4_res["message"]
+
+        bad_res = await fetcher.validate_tmdb_api_key("bad-key")
+        assert bad_res["valid"] is False
+        assert bad_res["auth_type"] == "v3_api_key"
+        assert "Invalid API key" in bad_res["message"]
+    finally:
+        await fetcher.close()
+
+
 
 
 

@@ -1,5 +1,5 @@
-import React from 'react';
-import { Key, ShieldCheck, Sparkles, RotateCw, Server, Tv, Check, Copy, Clapperboard } from 'lucide-react';
+import React, { useState } from 'react';
+import { Key, ShieldCheck, Sparkles, RotateCw, Server, Tv, Check, Copy, Clapperboard, AlertCircle } from 'lucide-react';
 import Switch from './Switch';
 import { getToken, copyTextToClipboard } from '../../authToken';
 
@@ -12,6 +12,31 @@ export default function IntegrationsTab({
   copiedTvLink,
   onCopiedTvLink,
 }) {
+  const [tmdbTest, setTmdbTest] = useState({ loading: false, valid: null, message: '' });
+
+  const handleTestTmdbKey = async () => {
+    setTmdbTest({ loading: true, valid: null, message: '' });
+    try {
+      const res = await fetch('/api/tmdb/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ api_key: formData.tmdb_api_key || '' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && typeof data.valid === 'boolean') {
+        setTmdbTest({ loading: false, valid: data.valid, message: data.message || '' });
+      } else {
+        setTmdbTest({
+          loading: false,
+          valid: false,
+          message: data.detail || `TMDB test failed (HTTP ${res.status}).`,
+        });
+      }
+    } catch (err) {
+      setTmdbTest({ loading: false, valid: false, message: `Request failed: ${err}` });
+    }
+  };
+
   return (
     <div className="space-y-4 animate-in fade-in duration-150">
       <div>
@@ -128,13 +153,44 @@ export default function IntegrationsTab({
             </span>
           )}
         </div>
-        <input
-          type="password"
-          value={formData.tmdb_api_key || ''}
-          onChange={e => onChange('tmdb_api_key', e.target.value)}
-          placeholder="TMDB v3 API Key or v4 Read Access Token"
-          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-brand-500 font-mono"
-        />
+        <div className="flex items-center space-x-2">
+          <input
+            type="password"
+            value={formData.tmdb_api_key || ''}
+            onChange={e => {
+              onChange('tmdb_api_key', e.target.value);
+              if (tmdbTest.message || tmdbTest.valid !== null) {
+                setTmdbTest({ loading: false, valid: null, message: '' });
+              }
+            }}
+            placeholder="TMDB v3 API Key or v4 Read Access Token"
+            className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-brand-500 font-mono"
+          />
+          <button
+            type="button"
+            onClick={handleTestTmdbKey}
+            disabled={tmdbTest.loading || (!formData.tmdb_api_key && !formData.tmdb_api_key_set)}
+            className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg border border-slate-700 transition flex items-center space-x-1.5 shrink-0 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+            title="Test whether this TMDB API key or Read Access Token authenticates with TMDB"
+          >
+            <RotateCw className={`w-3.5 h-3.5 ${tmdbTest.loading ? 'animate-spin text-brand-400' : 'text-slate-400'}`} />
+            <span>{tmdbTest.loading ? 'Testing...' : 'Test Key'}</span>
+          </button>
+        </div>
+        {tmdbTest.message && (
+          <div
+            className={`flex items-center space-x-1.5 text-xs font-medium ${
+              tmdbTest.valid ? 'text-emerald-400' : 'text-rose-400'
+            }`}
+          >
+            {tmdbTest.valid ? (
+              <Check className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>{tmdbTest.message}</span>
+          </div>
+        )}
         <p className="text-[11px] text-slate-500">
           Matches Plex&apos;s TMDB episode ordering, provides full episode plot summaries, and verifies movie release years &amp; runtimes during disc triage. Leave blank to keep TVMaze + Wikipedia fallback. Create a free key at{' '}
           <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noreferrer" className="text-brand-400 hover:underline">
