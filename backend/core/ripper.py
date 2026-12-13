@@ -60,6 +60,10 @@ class MakeMKVRipper:
         """Clears cancellation flag for device once handled or before a new rip."""
         self._cancelled_devices.discard(device)
 
+    def has_active_process(self, device: str) -> bool:
+        """Returns True if MakeMKV currently has an active subprocess for device."""
+        return device in self._active_processes
+
     def set_sdf_stop(self, sdf_stop: Optional[str]) -> None:
         """Updates the MakeMKV SDF_STOP drive identifier string used when launching makemkvcon."""
         self.sdf_stop = (sdf_stop or "").strip().strip('"').strip("'")

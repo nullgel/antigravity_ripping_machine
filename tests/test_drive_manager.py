@@ -557,10 +557,12 @@ def test_eject_cancels_ripper_and_is_drive_ejected_detects_open_or_cooldown():
     import time
     from unittest.mock import AsyncMock
     from fastapi.testclient import TestClient
+    from backend.api import main as api_main
     from backend.api.main import app, drive_manager, ripper, _is_drive_ejected
 
     client = TestClient(app)
-    with patch.object(drive_manager, "clear_drive_error") as mock_clear, \
+    with patch.object(api_main, "active_pipeline_drives", {"/dev/sr7"}), \
+         patch.object(drive_manager, "clear_drive_error") as mock_clear, \
          patch.object(ripper, "cancel", new=AsyncMock()) as mock_cancel, \
          patch.object(drive_manager, "unlock_and_eject", return_value=True) as mock_eject:
         res = client.post("/api/drive/eject", json={"device_path": "/dev/sr7"})
@@ -835,6 +837,95 @@ def test_identify_and_confirm_drive_title_prefers_movie_on_standalone_bluray():
         assert drv_tv.active_profile == "bluray_animation"
         assert drv_tv.profile_confirmed is True
         mv_mock.assert_not_awaited()
+
+
+def test_idle_eject_close_and_pipeline_clear_stale_cancel_flag(tmp_path):
+    import asyncio
+    from contextlib import ExitStack
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from backend.api import main as api_main
+    from backend.api.routers.drives import close_drive, eject_drive
+    from backend.api.schemas import DriveActionRequest, DriveInfo
+    from backend.core.ripper import MakeMKVRipper
+    from backend.services.pipeline import run_disc_pipeline
+
+    dev = "/dev/sr7"
+    ripper = MakeMKVRipper()
+    drv = DriveInfo(
+        device_path=dev,
+        state=DriveState.EMPTY.value,
+        disc_label="LEGEND_OF_ZORRO",
+        disc_type="BD",
+    )
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(api_main, "ripper", ripper))
+        stack.enter_context(patch.object(api_main, "active_pipeline_drives", set()))
+        stack.enter_context(patch.object(api_main.drive_manager, "_drives", {dev: drv}))
+        stack.enter_context(patch.object(api_main.drive_manager, "unlock_and_eject", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "close_tray", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "clear_drive_error"))
+        stack.enter_context(patch.object(api_main, "broadcast_ws", new=AsyncMock()))
+
+        # 1. Idle eject must NOT leave a stale cancel flag behind
+        ripper._cancelled_devices.add(dev)
+        asyncio.run(eject_drive(DriveActionRequest(device_path=dev)))
+        assert ripper.is_cancelled(dev) is False
+
+        # 2. Eject while pipeline is active DOES mark device cancelled
+        api_main.active_pipeline_drives.add(dev)
+        asyncio.run(eject_drive(DriveActionRequest(device_path=dev)))
+        assert ripper.is_cancelled(dev) is True
+        api_main.active_pipeline_drives.clear()
+
+        # 3. Close tray clears any leftover cancel flag
+        ripper._cancelled_devices.add(dev)
+        asyncio.run(close_drive(DriveActionRequest(device_path=dev)))
+        assert ripper.is_cancelled(dev) is False
+
+        # 4. Eject with an active ripper subprocess also marks device cancelled
+        ripper._active_processes[dev] = MagicMock()
+        cancel_spy = AsyncMock(side_effect=lambda d=None: ripper._cancelled_devices.add(d))
+        with patch.object(ripper, "cancel", new=cancel_spy):
+            asyncio.run(eject_drive(DriveActionRequest(device_path=dev)))
+            cancel_spy.assert_awaited_once_with(dev)
+            assert ripper.is_cancelled(dev) is True
+        ripper._active_processes.clear()
+
+    # 5. run_disc_pipeline clears any pre-existing stale cancel flag before attempt 1
+    ripper._cancelled_devices.add(dev)
+    mock_mkv = tmp_path / "title_t00.mkv"
+    mock_mkv.write_bytes(b"\x00" * 1024)
+    rip_disc_mock = AsyncMock(return_value=[mock_mkv])
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(api_main, "ripper", ripper))
+        stack.enter_context(patch.object(api_main, "active_pipeline_drives", set()))
+        stack.enter_context(patch.object(api_main, "_is_drive_ejected", return_value=False))
+        stack.enter_context(patch.object(api_main.settings, "staging_dir", tmp_path))
+        stack.enter_context(patch.object(api_main.drive_manager, "_drives", {dev: drv}))
+        stack.enter_context(patch.object(api_main.drive_manager, "get_disc_fingerprint", return_value="fp-zorro"))
+        stack.enter_context(patch.object(api_main.drive_manager, "lock_tray", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "unlock_tray", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "set_drive_busy"))
+        stack.enter_context(patch.object(api_main.drive_manager, "set_drive_read_speed", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "record_completed_disc"))
+        stack.enter_context(patch.object(api_main.drive_manager, "unlock_and_eject", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "clear_drive_error"))
+        stack.enter_context(patch.object(api_main.metadata_fetcher, "clean_disc_title", return_value=("Legend of Zorro", None, None)))
+        stack.enter_context(patch("backend.services.pipeline._check_pre_rip_animated", new=AsyncMock(return_value=False)))
+        stack.enter_context(patch.object(api_main.job_store, "create_job", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "update_job", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "record_drive_rip_result", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "get_staged_tracks", new=AsyncMock(return_value=[])))
+        stack.enter_context(patch.object(api_main, "emit_log", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main, "broadcast_ws", new=AsyncMock()))
+        stack.enter_context(patch.object(ripper, "rip_disc", new=rip_disc_mock))
+        stack.enter_context(patch("backend.services.pipeline.spawn", side_effect=lambda coro, **kw: coro.close() if hasattr(coro, "close") else None))
+        asyncio.run(run_disc_pipeline("LEGEND_OF_ZORRO", "BD", dev))
+
+    rip_disc_mock.assert_awaited_once()
+    assert ripper.is_cancelled(dev) is False
 
 
 

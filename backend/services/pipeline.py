@@ -461,6 +461,7 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
         return
 
     api.active_pipeline_drives.add(dev)
+    api.ripper.clear_cancelled(dev)
     job_id = str(uuid.uuid4())[:8]
     disc_fingerprint = api.drive_manager.get_disc_fingerprint(dev, disc_label)
 

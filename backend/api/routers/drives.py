@@ -220,7 +220,10 @@ async def eject_drive(req: Optional[DriveActionRequest] = None):
     api = _api()
     dev = req.device_path if req and req.device_path else api.drive_manager.device_path
     api.drive_manager.clear_drive_error(dev)
-    await api.ripper.cancel(dev)
+    if dev in api.active_pipeline_drives or api.ripper.has_active_process(dev):
+        await api.ripper.cancel(dev)
+    else:
+        api.ripper.clear_cancelled(dev)
     success = api.drive_manager.unlock_and_eject(dev)
     await api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()])
     return {"success": success, "device_path": dev}
@@ -230,6 +233,7 @@ async def eject_drive(req: Optional[DriveActionRequest] = None):
 async def close_drive(req: Optional[DriveActionRequest] = None):
     api = _api()
     dev = req.device_path if req and req.device_path else api.drive_manager.device_path
+    api.ripper.clear_cancelled(dev)
     success = api.drive_manager.close_tray(dev)
     await api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()])
     return {"success": success, "device_path": dev}
