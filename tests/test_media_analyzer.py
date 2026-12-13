@@ -133,7 +133,7 @@ async def test_extract_subtitles_sample_skips_srt_when_bitmap_only_and_uses_clea
     assert not any("-f" in cmd and "srt" in cmd for cmd in seen_cmds)
 
     ffprobe_cmds = [c for c in seen_cmds if "ffprobe" in os.path.basename(c[0])]
-    assert len(ffprobe_cmds) == 1
+    # With < 10 packets on s:1, probes s:0 as fallback check but keeps highest-ranked tie winner s:1
     assert ffprobe_cmds[0][ffprobe_cmds[0].index("-select_streams") + 1] == "s:1"
 
     ffmpeg_cmds = [c for c in seen_cmds if "ffmpeg" in os.path.basename(c[0])]
@@ -148,3 +148,65 @@ async def test_extract_subtitles_sample_skips_srt_when_bitmap_only_and_uses_clea
     assert len(tesseract_cmds) == 6
     assert all("--psm" in c and "6" in c for c in tesseract_cmds)
     assert len(text.splitlines()) == 6
+
+
+@pytest.mark.asyncio
+async def test_extract_bitmap_subtitles_skips_forced_track_and_selects_full_dialogue(tmp_path):
+    ma = MediaAnalyzer()
+    ma.has_tesseract = True
+    vid = tmp_path / "forced_first.mkv"
+    vid.write_bytes(b"0")
+
+    probe_data = {
+        "format": {"duration": "1710.0"},
+        "streams": [
+            {
+                "index": 2,
+                "codec_type": "subtitle",
+                "codec_name": "dvd_subtitle",
+                "tags": {"language": "eng"},
+                "disposition": {"forced": 1},
+            },
+            {
+                "index": 3,
+                "codec_type": "subtitle",
+                "codec_name": "dvd_subtitle",
+                "tags": {"language": "eng"},
+                "disposition": {"forced": 0},
+            },
+        ],
+    }
+
+    forced_pkts = b"1707.9,1.8\n"
+    full_pkts = "\n".join(f"{65.0 + i * 25.0:.1f},2.0" for i in range(20)).encode("utf-8")
+    seen_probe_streams = []
+    seen_ffmpeg_cmds = []
+
+    async def _fake_exec(*cmd, **kwargs):
+        proc = MagicMock()
+        proc.returncode = 0
+        exe = os.path.basename(cmd[0])
+        if "ffprobe" in exe:
+            sel = cmd[cmd.index("-select_streams") + 1]
+            seen_probe_streams.append(sel)
+            proc.communicate = AsyncMock(return_value=(forced_pkts if sel == "s:0" else full_pkts, b""))
+        elif "tesseract" in exe:
+            img_name = os.path.basename(cmd[1])
+            proc.communicate = AsyncMock(return_value=(f"Dialogue {img_name}".encode("utf-8"), b""))
+        else:
+            seen_ffmpeg_cmds.append(list(cmd))
+            out_img = cmd[-1]
+            with open(out_img, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + b"0" * 300)
+            proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    with patch.object(ma, "probe", new=AsyncMock(return_value=probe_data)), \
+         patch("asyncio.create_subprocess_exec", side_effect=_fake_exec):
+        text = await ma.extract_subtitles_sample(vid, max_duration_sec=300)
+
+    # Non-forced English track (s:1 / index=3) ranked first and selected immediately
+    assert seen_probe_streams == ["s:1"]
+    assert len(seen_ffmpeg_cmds) == 14
+    assert all("[0:3]overlay=eof_action=pass" in " ".join(c) for c in seen_ffmpeg_cmds)
+    assert len(text.splitlines()) == 14

@@ -443,25 +443,36 @@ class MediaAnalyzer:
             return []
 
     @staticmethod
-    def _pick_preferred_subtitle_stream(sub_streams: list[dict]) -> Optional[dict]:
-        """Selects the preferred English/undetermined stream from a candidate subtitle stream list."""
+    def _sort_preferred_subtitle_streams(sub_streams: list[dict]) -> list[dict]:
+        """Sorts candidate subtitle streams preferring non-forced English/undetermined tracks."""
         if not sub_streams:
-            return None
+            return []
 
-        def _lang_rank(s: dict) -> tuple[int, int]:
+        def _stream_rank(s: dict) -> tuple[int, int, int]:
             tags = s.get("tags") or {}
             if not isinstance(tags, dict):
                 tags = {}
+            disp = s.get("disposition") or {}
+            if not isinstance(disp, dict):
+                disp = {}
+            title_low = str(tags.get("title") or tags.get("TITLE") or "").strip().lower()
+            is_non_forced = 0 if (disp.get("forced") == 1 or "forced" in title_low) else 1
             lang = str(tags.get("language") or tags.get("LANGUAGE") or "").strip().lower()
             if lang in ("eng", "en"):
-                pref = 2
+                lang_pref = 2
             elif not lang or lang == "und":
-                pref = 1
+                lang_pref = 1
             else:
-                pref = 0
-            return (pref, -int(s.get("index") or 0))
+                lang_pref = 0
+            return (is_non_forced, lang_pref, -int(s.get("index") or 0))
 
-        return max(sub_streams, key=_lang_rank)
+        return sorted(sub_streams, key=_stream_rank, reverse=True)
+
+    @classmethod
+    def _pick_preferred_subtitle_stream(cls, sub_streams: list[dict]) -> Optional[dict]:
+        """Selects the preferred non-forced English/undetermined stream from a candidate subtitle list."""
+        ordered = cls._sort_preferred_subtitle_streams(sub_streams)
+        return ordered[0] if ordered else None
 
     async def extract_subtitles_sample(self, video_path: Path, max_duration_sec: int = 300) -> str:
         """
@@ -558,18 +569,81 @@ class MediaAnalyzer:
             s for s in all_sub_streams
             if str(s.get("codec_name") or "").lower() in bitmap_codecs
         ]
-        chosen_bmp = self._pick_preferred_subtitle_stream(bitmap_streams)
+        ordered_candidates = self._sort_preferred_subtitle_streams(bitmap_streams)
+        if not ordered_candidates and all_sub_streams:
+            ordered_candidates = [all_sub_streams[0]]
 
-        stream_idx: Optional[int] = chosen_bmp.get("index") if chosen_bmp else None
-        s_rel_idx = 0
-        if chosen_bmp is not None:
-            for ord_idx, s in enumerate(all_sub_streams):
-                if s is chosen_bmp or s.get("index") == stream_idx:
-                    s_rel_idx = ord_idx
-                    break
-        elif all_sub_streams and "index" in all_sub_streams[0]:
-            stream_idx = all_sub_streams[0]["index"]
+        if not duration_sec or duration_sec <= 0:
+            raw_dur = ((probe_info or {}).get("format") or {}).get("duration")
+            if raw_dur:
+                try:
+                    duration_sec = int(float(raw_dur))
+                except (TypeError, ValueError):
+                    duration_sec = 0
 
+        async def _probe_stream_packets(rel_idx: int) -> list[tuple[float, float]]:
+            proc_probe: Optional[asyncio.subprocess.Process] = None
+            try:
+                cmd_probe = [
+                    self.ffprobe_bin,
+                    "-v", "error",
+                    "-select_streams", f"s:{rel_idx}",
+                    "-show_entries", "packet=pts_time,duration_time",
+                    "-of", "csv=p=0",
+                    str(video_path),
+                ]
+                proc_probe = await asyncio.create_subprocess_exec(
+                    *cmd_probe, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                )
+                stdout, _ = await asyncio.wait_for(proc_probe.communicate(), timeout=6.0)
+                packet_lines = [l.strip() for l in stdout.decode("utf-8", errors="ignore").splitlines() if l.strip()]
+            except Exception as e:
+                logger.debug("Bitmap subtitle packet probe failed or timed out: %s", e)
+                if proc_probe is not None and proc_probe.returncode is None:
+                    try:
+                        proc_probe.kill()
+                        await proc_probe.wait()
+                    except Exception:
+                        pass
+                return []
+
+            pkts: list[tuple[float, float]] = []
+            for line in packet_lines:
+                parts = line.split(",")
+                if len(parts) < 2:
+                    continue
+                try:
+                    pts = float(parts[0])
+                except ValueError:
+                    continue
+                try:
+                    dur = float(parts[1])
+                except ValueError:
+                    dur = 1.5
+                if dur >= 0.8:
+                    pkts.append((pts, dur))
+            return pkts
+
+        candidates_to_probe: list[Optional[dict]] = list(ordered_candidates) if ordered_candidates else [None]
+        best_choice: Optional[tuple[Optional[dict], int, Optional[int], list[tuple[float, float]]]] = None
+        for cand in candidates_to_probe:
+            c_idx: Optional[int] = cand.get("index") if cand else None
+            c_rel_idx = 0
+            if cand is not None:
+                for ord_idx, s in enumerate(all_sub_streams):
+                    if s is cand or (c_idx is not None and s.get("index") == c_idx):
+                        c_rel_idx = ord_idx
+                        break
+            c_packets = await _probe_stream_packets(c_rel_idx)
+            if best_choice is None or len(c_packets) > len(best_choice[3]):
+                best_choice = (cand, c_rel_idx, c_idx, c_packets)
+            if len(c_packets) >= 10:
+                break
+
+        if best_choice is None or not best_choice[3]:
+            return ""
+
+        chosen_bmp, s_rel_idx, stream_idx, raw_packets = best_choice
         stream_spec = f"0:{stream_idx}" if stream_idx is not None else f"0:s:{s_rel_idx}"
         codec_low = str((chosen_bmp or {}).get("codec_name") or "").lower()
         try:
@@ -583,58 +657,6 @@ class MediaAnalyzer:
             canvas_w, canvas_h = 1920, 1080
         else:
             canvas_w, canvas_h = 720, 480
-
-        if not duration_sec or duration_sec <= 0:
-            raw_dur = ((probe_info or {}).get("format") or {}).get("duration")
-            if raw_dur:
-                try:
-                    duration_sec = int(float(raw_dur))
-                except (TypeError, ValueError):
-                    duration_sec = 0
-
-        proc_probe: Optional[asyncio.subprocess.Process] = None
-        try:
-            cmd_probe = [
-                self.ffprobe_bin,
-                "-v", "error",
-                "-select_streams", f"s:{s_rel_idx}",
-                "-show_entries", "packet=pts_time,duration_time",
-                "-of", "csv=p=0",
-                str(video_path),
-            ]
-            proc_probe = await asyncio.create_subprocess_exec(
-                *cmd_probe, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-            )
-            stdout, _ = await asyncio.wait_for(proc_probe.communicate(), timeout=6.0)
-            packet_lines = [l.strip() for l in stdout.decode("utf-8", errors="ignore").splitlines() if l.strip()]
-        except Exception as e:
-            logger.debug("Bitmap subtitle packet probe failed or timed out: %s", e)
-            if proc_probe is not None and proc_probe.returncode is None:
-                try:
-                    proc_probe.kill()
-                    await proc_probe.wait()
-                except Exception:
-                    pass
-            return ""
-
-        raw_packets: list[tuple[float, float]] = []
-        for line in packet_lines:
-            parts = line.split(",")
-            if len(parts) < 2:
-                continue
-            try:
-                pts = float(parts[0])
-            except ValueError:
-                continue
-            try:
-                dur = float(parts[1])
-            except ValueError:
-                dur = 1.5
-            if dur >= 0.8:
-                raw_packets.append((pts, dur))
-
-        if not raw_packets:
-            return ""
 
         upper_cap = max(1200.0, duration_sec * 0.80) if duration_sec > 0 else 1e9
         preferred = [(pts, dur) for pts, dur in raw_packets if 60.0 <= pts <= upper_cap]
