@@ -966,13 +966,45 @@ class MetadataFetcher:
 
         return None
 
-    async def is_show_animated(self, show_name: str) -> bool:
-        """Returns True if local catalog, TVMaze, or Gemini mark this show as Animation/Anime."""
+    _TV_DISC_TOKEN_RE = re.compile(
+        r'(?:'
+        r'\b(?:SEASON|SERIES|EPISODE|EPISODES|EPS)\b'
+        r'|\bCOMPLETE\s+SERIES\b'
+        r'|\b(?:DISC|DISK)\s*\d+\b'
+        r'|\bS\d{1,2}(?:\s*D\d{1,2}|E\d{1,3})?\b'
+        r'|(?<=[A-Z0-9])S\d{1,2}D\d{1,2}\b'
+        r'|\bD\d{1,2}\b'
+        r'|\b(?:VOL|VOLUME|BOOK|BK|PART|PT)\s*\d+\b'
+        r')',
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def has_explicit_tv_disc_tokens(cls, disc_label: Optional[str]) -> bool:
+        """Returns True when `disc_label` contains explicit TV/multi-disc markers (e.g. S01, DISC1, D4, BOOK 2)."""
+        if not disc_label:
+            return False
+        norm = re.sub(r'[_\-\.]+', ' ', str(disc_label)).strip()
+        return bool(cls._TV_DISC_TOKEN_RE.search(norm))
+
+    async def is_show_animated(self, show_name: str, *, prefer_movie: bool = False) -> bool:
+        """Returns True if TMDB Movie (when prefer_movie=True), local catalog, TVMaze, or Gemini mark this title as Animation/Anime."""
         if not show_name:
             return False
-        cache_anim_key = f"is_anim_{show_name.lower().strip()}"
+        norm_name = show_name.lower().strip()
+        cache_anim_key = f"is_anim_movie_{norm_name}" if prefer_movie else f"is_anim_{norm_name}"
         if cache_anim_key in self._cache:
             return bool(self._cache[cache_anim_key].get("is_animated"))
+
+        if prefer_movie:
+            try:
+                movie = await self.search_movie(show_name)
+                if isinstance(movie, dict) and movie.get("title"):
+                    is_mov_anim = bool(movie.get("is_animated"))
+                    self._cache[cache_anim_key] = {"is_animated": is_mov_anim}
+                    return is_mov_anim
+            except Exception as e:
+                logger.debug("Error checking movie animation status for '%s': %s", show_name, e)
 
         from backend.core.quality_profiles import is_series_animated
         if is_series_animated(show_name):

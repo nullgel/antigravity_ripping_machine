@@ -1146,6 +1146,48 @@ async def test_validate_tmdb_api_key_supports_v3_v4_invalid_and_empty(monkeypatc
         await fetcher.close()
 
 
+@pytest.mark.asyncio
+async def test_has_explicit_tv_disc_tokens_and_is_show_animated_prefer_movie(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    assert MetadataFetcher.has_explicit_tv_disc_tokens("THE_MUMMY") is False
+    assert MetadataFetcher.has_explicit_tv_disc_tokens("THE_LORAX") is False
+    assert MetadataFetcher.has_explicit_tv_disc_tokens("DAY_EARTH_STILL") is False
+    assert MetadataFetcher.has_explicit_tv_disc_tokens("MUMMY_3") is False
+    assert MetadataFetcher.has_explicit_tv_disc_tokens("HOMEMOVIES_DISC1") is True
+    assert MetadataFetcher.has_explicit_tv_disc_tokens("SILICON_VALLEY_S4_DISC1") is True
+    assert MetadataFetcher.has_explicit_tv_disc_tokens("SILICON_VALLEY_SEASON_6") is True
+    assert MetadataFetcher.has_explicit_tv_disc_tokens("DS9S1D1") is True
+    assert MetadataFetcher.has_explicit_tv_disc_tokens("AB_D4") is True
+
+    fetcher = MetadataFetcher(tmdb_api_key="test-key")
+    try:
+        async def fake_search_movie(query, year=None):
+            if "lorax" in query.lower():
+                return {"title": "The Lorax", "year": 2012, "is_animated": True}
+            if "mummy" in query.lower():
+                return {"title": "The Mummy", "year": 1999, "is_animated": False}
+            return None
+
+        tv_search_mock = AsyncMock(return_value={"name": "The Mummy", "is_animated": True, "episodes": []})
+        monkeypatch.setattr(fetcher, "search_movie", fake_search_movie)
+        monkeypatch.setattr(fetcher, "search_show", tv_search_mock)
+
+        # Standalone BD movie prefers TMDB movie -> False (live-action 1999 film), skipping TV lookup
+        assert await fetcher.is_show_animated("The Mummy", prefer_movie=True) is False
+        tv_search_mock.assert_not_awaited()
+
+        # Animated BD movie still returns True via TMDB movie
+        assert await fetcher.is_show_animated("The Lorax", prefer_movie=True) is True
+        tv_search_mock.assert_not_awaited()
+
+        # TV query (prefer_movie=False) uses separate cache key and detects the 2001 animated TV series
+        assert await fetcher.is_show_animated("The Mummy", prefer_movie=False) is True
+        tv_search_mock.assert_awaited_once_with("The Mummy")
+    finally:
+        await fetcher.close()
+
+
 
 
 

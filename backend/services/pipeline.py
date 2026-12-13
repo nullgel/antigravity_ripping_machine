@@ -38,6 +38,36 @@ def on_drive_changed(drive: DriveInfo, old_state: DriveState, new_state: DriveSt
         spawn(handle_disc_inserted(drive), name=f"disc_inserted:{drive.device_path}")
 
 
+def _should_prefer_movie_lookup(disc_label: Optional[str], disc_type: Optional[str]) -> bool:
+    """Returns True for Blu-ray/4K discs without explicit TV series or multi-disc numbering tokens."""
+    dtype = (disc_type or "").strip().upper()
+    if not any(tok in dtype for tok in ("BD", "4K", "UHD", "BLURAY")):
+        return False
+    from backend.intelligence.metadata_fetcher import MetadataFetcher
+    return not MetadataFetcher.has_explicit_tv_disc_tokens(disc_label)
+
+
+async def _check_pre_rip_animated(
+    api: Any,
+    show_hint: str,
+    disc_label: str,
+    disc_type: Optional[str],
+) -> bool:
+    """Checks animation status pre-rip, preferring TMDB Movie lookup on standalone BD/4K discs."""
+    fn = api.metadata_fetcher.is_show_animated
+    prefer_movie = _should_prefer_movie_lookup(disc_label, disc_type)
+    try:
+        sig = inspect.signature(fn)
+        accepts_kw = "prefer_movie" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_kw = False
+    if accepts_kw:
+        return bool(await fn(show_hint, prefer_movie=prefer_movie))
+    return bool(await fn(show_hint))
+
+
 async def _identify_and_confirm_drive_title(
     dev: str,
     disc_label: str,
@@ -46,20 +76,38 @@ async def _identify_and_confirm_drive_title(
     job_id: Optional[str] = None,
     emit_unconfirmed_warning: bool = False,
 ) -> None:
-    """Runs async metadata lookup (TVMaze/Gemini) to detect animation & confirm disc title."""
+    """Runs async metadata lookup (TMDB Movie on standalone BD/4K, else TV/Gemini) to detect animation & confirm title."""
     api = _api()
     show_hint, _, _ = api.metadata_fetcher.clean_disc_title(disc_label)
     if not show_hint:
         return
     try:
-        is_anim = await api.metadata_fetcher.is_show_animated(show_hint)
-        show_data = await api.metadata_fetcher.search_show(show_hint)
-        cache = getattr(api.metadata_fetcher, "_cache", None)
-        if isinstance(cache, dict):
-            if is_anim:
-                cache[f"is_anim_{show_hint.lower().strip()}"] = {"is_animated": True}
-            elif show_data:
-                cache[f"is_anim_{show_hint.lower().strip()}"] = {"is_animated": bool(show_data.get("is_animated"))}
+        prefer_movie = _should_prefer_movie_lookup(disc_label, disc_type)
+        movie_confirmed = False
+        show_data = None
+        is_anim = False
+
+        search_movie_fn = getattr(api.metadata_fetcher, "search_movie", None)
+        if prefer_movie and callable(search_movie_fn):
+            movie_data = await search_movie_fn(show_hint)
+            if isinstance(movie_data, dict) and movie_data.get("title"):
+                is_anim = bool(movie_data.get("is_animated"))
+                movie_confirmed = True
+                cache = getattr(api.metadata_fetcher, "_cache", None)
+                if isinstance(cache, dict):
+                    cache[f"is_anim_movie_{show_hint.lower().strip()}"] = {"is_animated": is_anim}
+
+        if not movie_confirmed:
+            is_anim = await _check_pre_rip_animated(api, show_hint, disc_label, disc_type)
+            show_data = await api.metadata_fetcher.search_show(show_hint)
+            cache = getattr(api.metadata_fetcher, "_cache", None)
+            if isinstance(cache, dict):
+                anim_prefix = "is_anim_movie_" if prefer_movie else "is_anim_"
+                if is_anim:
+                    cache[f"{anim_prefix}{show_hint.lower().strip()}"] = {"is_animated": True}
+                elif show_data:
+                    cache[f"{anim_prefix}{show_hint.lower().strip()}"] = {"is_animated": bool(show_data.get("is_animated"))}
+
         real_drv = api.drive_manager.get_drive(dev)
         if real_drv and real_drv.profile_override:
             return
@@ -77,7 +125,7 @@ async def _identify_and_confirm_drive_title(
                 await api.job_store.update_job(job_id, active_profile=anim_prof)
             await api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()])
             await api.emit_log(f"[{dev}] Identified '{show_hint}' as Animation -> Auto-selected '{anim_prof}'", "ai")
-        elif show_data or api.is_title_confirmed(disc_label, disc_type):
+        elif movie_confirmed or show_data or api.is_title_confirmed(disc_label, disc_type):
             if drive:
                 drive.profile_confirmed = True
             if real_drv:
@@ -424,7 +472,7 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
     drv = api.drive_manager.get_drive(dev)
     if show_hint and not (drv and (drv.profile_override or drv.profile_confirmed)):
         try:
-            is_anim = await api.metadata_fetcher.is_show_animated(show_hint)
+            is_anim = await _check_pre_rip_animated(api, show_hint, disc_label, disc_type)
             if is_anim and drv and not drv.profile_override:
                 anim_prof = "bluray_animation" if "BD" in (disc_type or "").upper() else "dvd_animation"
                 drv.active_profile = anim_prof
@@ -537,7 +585,11 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
         async def _resolve_extraction_profile() -> tuple[Any, str]:
             from backend.core.quality_profiles import resolve_quality_profile
             show_hint_prof, _, _ = api.metadata_fetcher.clean_disc_title(disc_label)
-            is_anim_prof = await api.metadata_fetcher.is_show_animated(show_hint_prof) if show_hint_prof else False
+            is_anim_prof = (
+                await _check_pre_rip_animated(api, show_hint_prof, disc_label, disc_type)
+                if show_hint_prof
+                else False
+            )
             override_prof = api.drive_manager.get_profile_override(dev)
             prof = resolve_quality_profile(
                 requested_profile=override_prof or getattr(api.settings, "quality_profile", "auto"),

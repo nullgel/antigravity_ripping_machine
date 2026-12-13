@@ -779,6 +779,64 @@ def test_fetch_drive_serials_uses_noscan():
     assert serials.get("/dev/sr0") == "ABC12345"
 
 
+def test_identify_and_confirm_drive_title_prefers_movie_on_standalone_bluray():
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+    from backend.api.main import drive_manager, job_store, metadata_fetcher
+    from backend.api.schemas import DriveInfo
+    from backend.services.pipeline import _identify_and_confirm_drive_title
+
+    # 1. Standalone BD 'THE_MUMMY' matches live-action TMDB movie and does NOT mark bluray_animation
+    drv_mv = DriveInfo(
+        device_path="/dev/sr7",
+        state=DriveState.BUSY.value,
+        disc_label="THE_MUMMY",
+        disc_type="BD",
+        active_job_id="job-mummy-bd",
+        active_profile="bluray_live_action",
+        profile_confirmed=False,
+    )
+    tv_search = AsyncMock(return_value={"name": "The Mummy", "is_animated": True, "episodes": []})
+    tv_anim = AsyncMock(return_value=True)
+    with patch.object(drive_manager, "_drives", {"/dev/sr7": drv_mv}), \
+         patch.object(drive_manager, "_profile_overrides", {}), \
+         patch.dict(metadata_fetcher._cache, {}, clear=False), \
+         patch.object(metadata_fetcher, "search_movie", new=AsyncMock(return_value={"title": "The Mummy", "year": 1999, "is_animated": False})), \
+         patch.object(metadata_fetcher, "is_show_animated", new=tv_anim), \
+         patch.object(metadata_fetcher, "search_show", new=tv_search), \
+         patch("backend.api.main.broadcast_ws", new=AsyncMock()), \
+         patch.object(job_store, "update_job", new=AsyncMock()):
+        asyncio.run(_identify_and_confirm_drive_title("/dev/sr7", "THE_MUMMY", "BD", drive=drv_mv, job_id="job-mummy-bd"))
+        assert drv_mv.active_profile == "bluray_live_action"
+        assert drv_mv.profile_confirmed is True
+        tv_search.assert_not_awaited()
+        tv_anim.assert_not_awaited()
+
+    # 2. TV BD 'THE_MUMMY_S1_DISC1' still checks TV catalog and selects bluray_animation
+    drv_tv = DriveInfo(
+        device_path="/dev/sr6",
+        state=DriveState.BUSY.value,
+        disc_label="THE_MUMMY_S1_DISC1",
+        disc_type="BD",
+        active_job_id="job-mummy-tv",
+        active_profile="bluray_live_action",
+        profile_confirmed=False,
+    )
+    with patch.object(drive_manager, "_drives", {"/dev/sr6": drv_tv}), \
+         patch.object(drive_manager, "_profile_overrides", {}), \
+         patch.dict(metadata_fetcher._cache, {}, clear=False), \
+         patch.object(metadata_fetcher, "search_movie", new=AsyncMock(return_value={"title": "The Mummy", "year": 1999, "is_animated": False})) as mv_mock, \
+         patch.object(metadata_fetcher, "is_show_animated", new=AsyncMock(return_value=True)), \
+         patch.object(metadata_fetcher, "search_show", new=AsyncMock(return_value={"name": "The Mummy", "is_animated": True, "episodes": []})), \
+         patch("backend.api.main.broadcast_ws", new=AsyncMock()), \
+         patch("backend.api.main.emit_log", new=AsyncMock()), \
+         patch.object(job_store, "update_job", new=AsyncMock()):
+        asyncio.run(_identify_and_confirm_drive_title("/dev/sr6", "THE_MUMMY_S1_DISC1", "BD", drive=drv_tv, job_id="job-mummy-tv"))
+        assert drv_tv.active_profile == "bluray_animation"
+        assert drv_tv.profile_confirmed is True
+        mv_mock.assert_not_awaited()
+
+
 
 
 

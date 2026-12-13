@@ -121,17 +121,30 @@ def is_generic_disc_label(label: Optional[str]) -> bool:
     return cleaned in GENERIC_DISC_LABELS or len(cleaned) <= 3
 
 
-def get_cached_is_animated(show_name: str, disc_label: Optional[str] = None) -> Optional[bool]:
+def get_cached_is_animated(
+    show_name: str,
+    disc_label: Optional[str] = None,
+    *,
+    prefer_movie: bool = False,
+) -> Optional[bool]:
     """Synchronously checks offline catalog, aliases, or memory cache for animation status."""
     if not show_name and not disc_label:
         return None
+    cache = getattr(metadata_fetcher, "_cache", {})
+    if prefer_movie:
+        for term in (show_name, disc_label):
+            if not term:
+                continue
+            movie_key = f"is_anim_movie_{term.lower().strip()}"
+            if movie_key in cache:
+                return bool(cache[movie_key].get("is_animated"))
+
     from backend.core.quality_profiles import is_series_animated
     if show_name and is_series_animated(show_name):
         return True
     if disc_label and is_series_animated(disc_label):
         return True
 
-    cache = getattr(metadata_fetcher, "_cache", {})
     for term in (show_name, disc_label):
         if not term:
             continue
@@ -148,9 +161,11 @@ def resolve_drive_active_profile(disc_type: Optional[str], disc_label: Optional[
     if not disc_label:
         return None
     from backend.core.quality_profiles import resolve_quality_profile
+    from backend.services.pipeline import _should_prefer_movie_lookup
     show_hint, _, _ = metadata_fetcher.clean_disc_title(disc_label)
+    prefer_movie = _should_prefer_movie_lookup(disc_label, disc_type)
 
-    cached_anim = get_cached_is_animated(show_hint, disc_label)
+    cached_anim = get_cached_is_animated(show_hint, disc_label, prefer_movie=prefer_movie)
 
     prof = resolve_quality_profile(
         requested_profile=getattr(settings, "quality_profile", "auto"),
@@ -188,11 +203,15 @@ def is_title_confirmed(disc_label: Optional[str], disc_type: Optional[str] = Non
     if (show_hint and is_series_animated(show_hint)) or is_series_animated(disc_label):
         return True
 
+    from backend.services.pipeline import _should_prefer_movie_lookup
+    prefer_movie = _should_prefer_movie_lookup(disc_label, disc_type)
     cache = getattr(metadata_fetcher, "_cache", {})
     for term in (show_hint, disc_label):
         if not term:
             continue
         s_norm = term.lower().strip()
+        if prefer_movie and f"is_anim_movie_{s_norm}" in cache:
+            return True
         if f"is_anim_{s_norm}" in cache:
             return True
         if s_norm in cache and cache[s_norm] is not None:
