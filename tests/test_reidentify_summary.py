@@ -1268,5 +1268,131 @@ async def test_explicit_season_helper_and_synthesized_default_season_coherence(t
             await db.commit()
 
 
+def test_detect_disc_assignment_anomalies_cases():
+    from backend.intelligence.gemini_matcher import IdentificationResult
+    from backend.services.reidentifier import _detect_disc_assignment_anomalies
+
+    catalog = [{"season": 5, "episode": e, "title": f"Ep {e}", "runtime": 30} for e in range(1, 9)]
+    tracks = [
+        {"id": f"t{i}", "track_index": i - 1, "raw_filename": f"B{i}_t0{i-1}.mkv", "duration_seconds": 1750}
+        for i in range(1, 9)
+    ]
+
+    # 1. Clean 1-to-1 disc produces zero anomalies
+    clean = [
+        IdentificationResult(track_id=f"t{i}", show_title="Silicon Valley", season=5, episode=i, episode_title=f"Ep {i}", confidence=0.98)
+        for i in range(1, 9)
+    ]
+    assert _detect_disc_assignment_anomalies(clean, tracks, catalog, 5) == []
+
+    # 2. Cascade collision [1,2,3,4,5,5,6,7] triggers anomaly (no inversion needed)
+    cascade = [
+        IdentificationResult(
+            track_id=f"t{i}", show_title="Silicon Valley", season=5,
+            episode=min(i, 5) if i <= 6 else i - 1, episode_title="Ep", confidence=0.95
+        )
+        for i in range(1, 9)
+    ]
+    anomalies_cascade = _detect_disc_assignment_anomalies(cascade, tracks, catalog, 5)
+    assert any("Duplicate assignment for S05E05" in a and "E08" in a for a in anomalies_cascade)
+
+    # 3. Genuine Producer's Cut (>180s diff) does NOT trigger a false collision anomaly
+    prod_tracks = [
+        {"id": "p1", "track_index": 0, "raw_filename": "A.mkv", "duration_seconds": 2600},
+        {"id": "p2", "track_index": 1, "raw_filename": "B.mkv", "duration_seconds": 2950},
+    ]
+    prod_res = [
+        IdentificationResult(track_id="p1", show_title="Show", season=1, episode=1, episode_title="Pilot", confidence=0.98),
+        IdentificationResult(track_id="p2", show_title="Show", season=1, episode=1, episode_title="Pilot", confidence=0.98),
+    ]
+    assert _detect_disc_assignment_anomalies(prod_res, prod_tracks, [{"season": 1, "episode": 1, "title": "Pilot"}], 1) == []
+
+
+@pytest.mark.asyncio
+async def test_disc_collision_reconciliation_and_explicit_season_scoping(tmp_path: Path):
+    from backend.api import main as api_main
+    from backend.api.main import reidentify_disc_tracks
+    from backend.intelligence.gemini_matcher import IdentificationResult
+
+    await job_store.init_db()
+    job_id = "job_sv_s4_scope"
+    t_ids = [f"{job_id}_t{i:02d}" for i in range(1, 6)]
+    files = [tmp_path / f"C1_t{i:02d}.mkv" for i in range(5)]
+    for f in files:
+        f.write_text("video")
+
+    multi_catalog = [
+        {"season": 1, "episode": e, "title": f"S1 Ep {e}", "runtime": 30} for e in range(1, 9)
+    ] + [
+        {"season": 4, "episode": e, "title": title, "runtime": 30}
+        for e, title in [
+            (1, "Success Failure"),
+            (2, "Terms of Service"),
+            (3, "Intellectual Property"),
+            (4, "Teambuilding Exercise"),
+            (5, "The Blood Boy"),
+        ]
+    ]
+
+    try:
+        await job_store.create_job(job_id, "SILICON_VALLEY_S4_DISC1", "DVD", "/dev/sr5")
+        for idx, tid in enumerate(t_ids):
+            await job_store.add_track(tid, job_id, idx, 1740, files[idx].name, str(files[idx]))
+            await job_store.update_track(
+                tid, canonical_show="Silicon Valley", canonical_season=4,
+                canonical_episode=idx + 1, canonical_title=f"Ep {idx+1}", status="staged",
+            )
+
+        seen_batch_seasons = []
+        seen_reconcile = []
+
+        async def _fake_batch(**kwargs):
+            seen_batch_seasons.append(sorted({ep["season"] for ep in kwargs["canonical_episodes"]}))
+            # Deliberate collision on E04 + missing E03
+            return [
+                IdentificationResult(track_id=t_ids[0], show_title="Silicon Valley", season=4, episode=1, episode_title="Success Failure", confidence=0.98),
+                IdentificationResult(track_id=t_ids[1], show_title="Silicon Valley", season=4, episode=2, episode_title="Terms of Service", confidence=0.98),
+                IdentificationResult(track_id=t_ids[2], show_title="Silicon Valley", season=4, episode=4, episode_title="Teambuilding Exercise", confidence=0.95),
+                IdentificationResult(track_id=t_ids[3], show_title="Silicon Valley", season=4, episode=4, episode_title="Teambuilding Exercise", confidence=0.98),
+                IdentificationResult(track_id=t_ids[4], show_title="Silicon Valley", season=4, episode=5, episode_title="The Blood Boy", confidence=0.99),
+            ]
+
+        async def _fake_reconcile(**kwargs):
+            seen_reconcile.append(kwargs)
+            return [
+                IdentificationResult(track_id=t_ids[0], show_title="Silicon Valley", season=4, episode=1, episode_title="Success Failure", confidence=0.98, reasoning="E01"),
+                IdentificationResult(track_id=t_ids[1], show_title="Silicon Valley", season=4, episode=2, episode_title="Terms of Service", confidence=0.98, reasoning="E02"),
+                IdentificationResult(track_id=t_ids[2], show_title="Silicon Valley", season=4, episode=3, episode_title="Intellectual Property", confidence=0.97, reasoning="Fixed E03 [Disc Reconciliation]"),
+                IdentificationResult(track_id=t_ids[3], show_title="Silicon Valley", season=4, episode=4, episode_title="Teambuilding Exercise", confidence=0.98, reasoning="E04"),
+                IdentificationResult(track_id=t_ids[4], show_title="Silicon Valley", season=4, episode=5, episode_title="The Blood Boy", confidence=0.99, reasoning="E05"),
+            ]
+
+        with patch("backend.api.main.broadcast_ws", new=AsyncMock()), \
+             patch("backend.api.main.emit_log", new=AsyncMock()), \
+             patch.object(api_main.settings, "gemini_api_key", "mock-key"), \
+             patch("backend.api.main.metadata_fetcher.boxset_registry", None), \
+             patch("backend.api.main.metadata_fetcher.get_canonical_episodes", new=AsyncMock(return_value=multi_catalog)), \
+             patch("backend.api.main.media_analyzer.extract_thumbnail", new=AsyncMock()), \
+             patch("backend.api.main.media_analyzer.extract_title_card_frames", new=AsyncMock(return_value=[])), \
+             patch("backend.api.main.media_analyzer.extract_subtitles_sample", new=AsyncMock(return_value="")), \
+             patch.object(api_main.gemini_matcher, "api_key", "mock-key"), \
+             patch.object(api_main.gemini_matcher, "client", object()), \
+             patch.object(api_main.gemini_matcher, "match_tracks_batch", side_effect=_fake_batch), \
+             patch.object(api_main.gemini_matcher, "reconcile_disc_assignments", side_effect=_fake_reconcile):
+
+            res = await reidentify_disc_tracks(job_id=job_id, use_ai=True, only_unmatched=False)
+            assert res["status"] == "completed"
+            assert seen_batch_seasons == [[4]]
+            assert len(seen_reconcile) == 1
+            for idx, tid in enumerate(t_ids):
+                saved = await job_store.get_track(tid)
+                assert (saved["canonical_season"], saved["canonical_episode"]) == (4, idx + 1)
+    finally:
+        async with job_store.get_connection() as db:
+            await db.execute("DELETE FROM tracks WHERE job_id = ?", (job_id,))
+            await db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+            await db.commit()
+
+
 
 

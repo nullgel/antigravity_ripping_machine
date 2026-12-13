@@ -785,6 +785,185 @@ async def _run_disc_season_coherence_pass(
     return updated_results, target_s
 
 
+def _is_full_vs_half_duration(longer_dur: int, shorter_dur: int) -> bool:
+    return longer_dur >= 1150 and 0 < shorter_dur < 850 and longer_dur >= shorter_dur * 1.6
+
+
+def _detect_disc_assignment_anomalies(
+    ai_results: list[Any],
+    ai_eval_tracks: list[dict],
+    canonical_eps: list[dict],
+    season_hint: Optional[int],
+) -> list[str]:
+    """
+    Detects disc-level matching anomalies (same-duration episode collisions, sequence inversions,
+    or interior gaps in a single-season track list) so Gemini can reconcile the disc holistically.
+    Returns an empty list on clean discs.
+    """
+    if len(ai_results) < 2:
+        return []
+
+    tracks_by_id = {
+        str(t.get("id") or t.get("track_id")): t
+        for t in ai_eval_tracks
+        if (t.get("id") or t.get("track_id"))
+    }
+
+    tv_entries: list[dict] = []
+    for idx, res in enumerate(ai_results):
+        if getattr(res, "media_type", "tv") == "movie" or getattr(res, "episode", None) is None:
+            continue
+        tid = getattr(res, "track_id", None)
+        t_orig = tracks_by_id.get(str(tid)) if tid else None
+        if t_orig is None and idx < len(ai_eval_tracks):
+            t_orig = ai_eval_tracks[idx]
+        t_orig = t_orig or {}
+        t_idx = int(t_orig.get("track_index", idx))
+        dur = int(t_orig.get("duration_seconds") or 0)
+        s_num = int(getattr(res, "season", None) or season_hint or 1)
+        ep_num = int(res.episode)
+        sec_ep = int(res.second_episode) if getattr(res, "second_episode", None) is not None else None
+        tv_entries.append({
+            "track_index": t_idx,
+            "raw_filename": t_orig.get("raw_filename") or f"Track #{t_idx + 1}",
+            "dur": dur,
+            "season": s_num,
+            "episode": ep_num,
+            "second_episode": sec_ep,
+            "title": str(getattr(res, "episode_title", "") or ""),
+        })
+
+    if len(tv_entries) < 2:
+        return []
+
+    anomalies: list[str] = []
+    by_ep: dict[tuple[int, int], list[dict]] = {}
+    for entry in tv_entries:
+        by_ep.setdefault((entry["season"], entry["episode"]), []).append(entry)
+
+    catalog_eps_by_season: dict[int, set[int]] = {}
+    for ep in canonical_eps or []:
+        if ep.get("season") is not None and ep.get("episode") is not None:
+            catalog_eps_by_season.setdefault(int(ep["season"]), set()).add(int(ep["episode"]))
+
+    has_collision = False
+    for (s_num, ep_num), group in sorted(by_ep.items()):
+        if len(group) < 2:
+            continue
+        comparable_pair = False
+        for i in range(len(group)):
+            for j in range(i + 1, len(group)):
+                d1, d2 = group[i]["dur"], group[j]["dur"]
+                hi, lo = max(d1, d2), min(d1, d2)
+                if abs(d1 - d2) <= 180 and not _is_full_vs_half_duration(hi, lo):
+                    comparable_pair = True
+                    break
+            if comparable_pair:
+                break
+        if comparable_pair:
+            has_collision = True
+            track_labels = ", ".join(
+                f"Track #{item['track_index'] + 1} ({item['raw_filename']})"
+                for item in sorted(group, key=lambda x: x["track_index"])
+            )
+            claimed_in_s = {e["episode"] for e in tv_entries if e["season"] == s_num}
+            claimed_in_s.update(e["second_episode"] for e in tv_entries if e["season"] == s_num and e["second_episode"] is not None)
+            missing_in_s = sorted(catalog_eps_by_season.get(s_num, set()) - claimed_in_s)
+            miss_hint = (
+                f" (unclaimed catalog episodes in S{s_num:02d}: " + ", ".join(f"E{e:02d}" for e in missing_in_s) + ")"
+                if missing_in_s
+                else ""
+            )
+            anomalies.append(f"Duplicate assignment for S{s_num:02d}E{ep_num:02d} across {track_labels}{miss_hint}")
+
+    matched_seasons = {e["season"] for e in tv_entries}
+    if len(matched_seasons) == 1 and len(tv_entries) >= 3:
+        s_only = next(iter(matched_seasons))
+        ordered = sorted(tv_entries, key=lambda x: x["track_index"])
+        has_inversion = False
+        for a, b in zip(ordered, ordered[1:]):
+            if a["episode"] > b["episode"]:
+                has_inversion = True
+                anomalies.append(
+                    f"Episode order inversion: Track #{a['track_index'] + 1} (S{s_only:02d}E{a['episode']:02d}) "
+                    f"precedes Track #{b['track_index'] + 1} (S{s_only:02d}E{b['episode']:02d})"
+                )
+
+        assigned_set = {e["episode"] for e in ordered}
+        assigned_set.update(e["second_episode"] for e in ordered if e["second_episode"] is not None)
+        cat_set = catalog_eps_by_season.get(s_only, set())
+        if assigned_set and cat_set:
+            min_ep, max_ep = min(assigned_set), max(assigned_set)
+            interior_span_count = sum(1 for e in cat_set if min_ep <= e <= max_ep)
+            interior_gaps = [e for e in sorted(cat_set) if min_ep < e < max_ep and e not in assigned_set]
+            if interior_gaps and (has_collision or has_inversion or len(ordered) >= interior_span_count):
+                gap_str = ", ".join(f"S{s_only:02d}E{e:02d}" for e in interior_gaps)
+                anomalies.append(
+                    f"Interior gap between S{s_only:02d}E{min_ep:02d} and S{s_only:02d}E{max_ep:02d}: missing {gap_str}"
+                )
+
+    return anomalies
+
+
+async def _run_disc_collision_reconciliation_pass(
+    *,
+    disc_label: str,
+    show_hint: str,
+    ai_eval_tracks: list[dict],
+    batch_inputs: list[dict],
+    ai_results: list[Any],
+    canonical_eps: list[dict],
+    library_summary: list[str],
+    season_hint: Optional[int],
+) -> list[Any]:
+    """Runs one holistic Gemini reconciliation pass when a disc exhibits collisions, gaps, or inversions."""
+    api = _api()
+    anomalies = _detect_disc_assignment_anomalies(ai_results, ai_eval_tracks, canonical_eps, season_hint)
+    if not anomalies:
+        return ai_results
+
+    reconcile_fn = getattr(api.gemini_matcher, "reconcile_disc_assignments", None)
+    if not callable(reconcile_fn):
+        return ai_results
+
+    target_season = season_hint
+    if target_season is None:
+        tv_seasons = {
+            int(r.season)
+            for r in ai_results
+            if getattr(r, "media_type", "tv") != "movie" and getattr(r, "season", None) is not None and getattr(r, "episode", None) is not None
+        }
+        if len(tv_seasons) == 1:
+            target_season = next(iter(tv_seasons))
+
+    scoped_catalog = _filter_catalog_for_season_override(canonical_eps, target_season)
+    await api.emit_log(
+        f"Disc reconciliation pass for '{disc_label}': {'; '.join(anomalies[:3])}...",
+        "ai",
+    )
+
+    try:
+        reconciled = await reconcile_fn(
+            show_hint=show_hint,
+            season_hint=target_season,
+            disc_label=disc_label,
+            tracks=batch_inputs,
+            initial_results=ai_results,
+            canonical_episodes=scoped_catalog,
+            anomalies=anomalies,
+            already_in_library=library_summary,
+        )
+        if (
+            isinstance(reconciled, list)
+            and len(reconciled) == len(ai_results)
+            and all(hasattr(item, "episode") and hasattr(item, "confidence") for item in reconciled)
+        ):
+            return reconciled
+    except Exception as err:
+        logger.warning("Disc collision reconciliation failed for '%s' (%s); keeping initial matches.", disc_label, err)
+    return ai_results
+
+
 def _make_dynamic_catalog_resolver(canonical_eps: list[dict]):
     """Builds a callback that dynamically populates `canonical_eps` once Gemini identifies the show."""
     api = _api()
@@ -1022,7 +1201,8 @@ async def reidentify_single_track(
         season_hint = season_override
     sibling_tracks = _exclude_split_parent_tracks(await api.job_store.get_tracks_for_job(track["job_id"]))
     show_hint, canonical_eps = await _resolve_canonical_episodes_for_disc(show_hint, sibling_tracks or [track])
-    canonical_eps = _filter_catalog_for_season_override(canonical_eps, season_override)
+    effective_catalog_season = season_override if season_override is not None else (ai_season_hint if use_ai else None)
+    canonical_eps = _filter_catalog_for_season_override(canonical_eps, effective_catalog_season)
 
     changes: list[dict] = []
 
@@ -1257,7 +1437,8 @@ async def reidentify_disc_tracks(
     if season_override is not None:
         season_hint = season_override
     show_hint, canonical_eps = await _resolve_canonical_episodes_for_disc(show_hint, tracks)
-    canonical_eps = _filter_catalog_for_season_override(canonical_eps, season_override)
+    effective_catalog_season = season_override if season_override is not None else (ai_season_hint if use_ai else None)
+    canonical_eps = _filter_catalog_for_season_override(canonical_eps, effective_catalog_season)
     eff_job_id = job_id or (tracks[0].get("job_id") if tracks else None)
 
     changes: list[dict] = []
@@ -1375,6 +1556,16 @@ async def reidentify_disc_tracks(
                         owned_eps=owned_eps,
                         library_summary=library_summary,
                         season_hint=ai_season_hint,
+                    )
+                    ai_results = await _run_disc_collision_reconciliation_pass(
+                        disc_label=disc_label,
+                        show_hint=eff_show_hint,
+                        ai_eval_tracks=ai_eval_tracks,
+                        batch_inputs=batch_inputs,
+                        ai_results=ai_results,
+                        canonical_eps=canonical_eps,
+                        library_summary=library_summary,
+                        season_hint=effective_season_hint,
                     )
                     forced_s = season_override if season_override is not None else (
                         effective_season_hint if effective_season_hint != ai_season_hint else None
@@ -1596,6 +1787,7 @@ async def reidentify_all_staged_tracks(
                         show_hint, season_hint, _disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
                         ai_season_hint = season_hint if _has_explicit_season_in_label(disc_label) else None
                         show_hint, canonical_eps = await _resolve_canonical_episodes_for_disc(show_hint, job_tracks)
+                        canonical_eps = _filter_catalog_for_season_override(canonical_eps, ai_season_hint)
                         all_disc_candidates = [t for t in job_tracks if not _is_skipped_playall_or_unlinked_dup(t)]
                         ai_eval_tracks, initial_claimed, eff_show_hint = _select_disc_ai_eval_tracks(
                             all_disc_candidates,
@@ -1677,6 +1869,16 @@ async def reidentify_all_staged_tracks(
                                 owned_eps=owned_eps,
                                 library_summary=library_summary,
                                 season_hint=ai_season_hint,
+                            )
+                            ai_results = await _run_disc_collision_reconciliation_pass(
+                                disc_label=disc_label,
+                                show_hint=eff_show_hint,
+                                ai_eval_tracks=ai_eval_tracks,
+                                batch_inputs=batch_inputs,
+                                ai_results=ai_results,
+                                canonical_eps=canonical_eps,
+                                library_summary=library_summary,
+                                season_hint=effective_season_hint,
                             )
                             forced_s = effective_season_hint if effective_season_hint != ai_season_hint else None
                             await _apply_validated_ai_results(

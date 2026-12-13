@@ -203,22 +203,28 @@ class MediaAnalyzer:
 
     async def extract_title_card_frames(self, video_path: Path, output_dir: Path) -> list[Path]:
         """
-        Extracts candidate frames around typical title card & main-body timestamps.
-        - For 45-60 min dramas (>= 2200s): samples at [60, 180, 300, 600, 900]
-        - For 16-36 min episodes (960-2199s): skips 0-35s opening recap territory and samples at [45, 75, 120, 240, 420]
+        Extracts candidate frames past opening "Previously on..." recaps across the episode body.
+        - For 45-60 min dramas (>= 2200s): samples at [90, 300, 720, 1320, 1920]
+        - For 16-36 min episodes (960-2199s): samples at [90, 240, 540, 900, 1260]
         - For 6-15 min shorts/cartoons (< 960s): captures both Part-2 immediate title cards (8s/20s)
           and Part-1 post-theme title cards (42s/60s) plus main-body scenes at [8, 20, 42, 60, 150, 320]
         """
         output_dir.mkdir(parents=True, exist_ok=True)
         dur = await self.get_duration(video_path)
         if dur >= 2200:
-            timestamps = [60, 180, 300, 600, 900]
+            timestamps = [90, 300, 720, 1320, 1920]
         elif dur >= 960:
-            timestamps = [45, 75, 120, 240, 420]
+            timestamps = [90, 240, 540, 900, 1260]
         else:
             timestamps = [8, 20, 42, 60, 150, 320]
         if dur > 0:
-            timestamps = [ts for ts in timestamps if ts < dur - 2] or [max(1, dur // 3)]
+            filtered = [ts for ts in timestamps if ts < dur - 5]
+            if len(filtered) >= 3:
+                timestamps = filtered
+            elif dur >= 120:
+                timestamps = [max(1, int(dur * f)) for f in (0.08, 0.22, 0.42, 0.62, 0.78)]
+            else:
+                timestamps = filtered or [max(1, dur // 3)]
 
         extracted_images = []
 
@@ -391,58 +397,134 @@ class MediaAnalyzer:
             if (output_dir / f"{track_id}_{i}.jpg").exists()
         ]
 
-    async def extract_subtitles_sample(self, video_path: Path, max_duration_sec: int = 300) -> str:
-        """
-        Extracts the first few minutes of text subtitles (SRT/ASS/subrip/mov_text) to string.
-        Probes streams to find the best text subtitle stream instead of blindly assuming 0:s:0.
-        """
-        target_map = "0:s:0"
-        try:
-            probe_info = await self.probe(video_path)
-            sub_streams = [
-                s for s in probe_info.get("streams", [])
-                if s.get("codec_type") == "subtitle"
-            ]
-            text_codecs = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"}
-            for s in sub_streams:
-                codec = s.get("codec_name", "").lower()
-                if codec in text_codecs:
-                    target_map = f"0:{s.get('index')}"
-                    break
-        except Exception as e:
-            logger.debug("Failed to probe subtitle streams: %s", e)
+    async def _extract_text_subtitle_window(
+        self,
+        video_path: Path,
+        target_map: str,
+        start_sec: int,
+        duration_sec: int,
+        max_lines: int,
+    ) -> list[str]:
+        """Extracts cleaned dialogue lines from a text subtitle stream within `[start_sec, start_sec + duration_sec]`."""
+        import re
 
         cmd = [
             self.ffmpeg_bin,
             "-y",
-            "-ss", "0",
-            "-t", str(max_duration_sec),
+            "-ss", str(max(0, int(start_sec))),
+            "-t", str(max(1, int(duration_sec))),
             "-i", str(video_path),
             "-map", target_map,
             "-f", "srt",
-            "-"
+            "-",
         ]
+        proc: Optional[asyncio.subprocess.Process] = None
         try:
-            proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-            stdout, _ = await proc.communicate()
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
             raw_srt = stdout.decode("utf-8", errors="ignore")
-            # Strip timestamps, formatting tags, and index lines to produce clean text lines
-            import re
             lines = []
             for line in raw_srt.splitlines():
-                line = re.sub(r"<[^>]+>", "", line).strip()
-                if not line or line.isdigit() or "-->" in line:
+                cleaned = re.sub(r"<[^>]+>", "", line).strip()
+                if not cleaned or cleaned.isdigit() or "-->" in cleaned:
                     continue
-                lines.append(line)
-            if lines:
-                return "\n".join(lines[:120])
+                lines.append(cleaned)
+            return lines[:max_lines]
         except Exception as e:
-            logger.debug("Subtitle text extraction failed: %s", e)
+            logger.debug("Subtitle text window extraction (%ss+%ss) failed: %s", start_sec, duration_sec, e)
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            return []
 
-        # Fallback to OCR on bitmap subtitles (dvd_subtitle, pgs) if text subtitles yielded nothing
+    @staticmethod
+    def _pick_preferred_subtitle_stream(sub_streams: list[dict]) -> Optional[dict]:
+        """Selects the preferred English/undetermined stream from a candidate subtitle stream list."""
+        if not sub_streams:
+            return None
+
+        def _lang_rank(s: dict) -> tuple[int, int]:
+            tags = s.get("tags") or {}
+            if not isinstance(tags, dict):
+                tags = {}
+            lang = str(tags.get("language") or tags.get("LANGUAGE") or "").strip().lower()
+            if lang in ("eng", "en"):
+                pref = 2
+            elif not lang or lang == "und":
+                pref = 1
+            else:
+                pref = 0
+            return (pref, -int(s.get("index") or 0))
+
+        return max(sub_streams, key=_lang_rank)
+
+    async def extract_subtitles_sample(self, video_path: Path, max_duration_sec: int = 300) -> str:
+        """
+        Extracts dialogue samples from text subtitles (skipping early recaps and covering
+        early + mid-episode windows on full episodes) or falls back to clean-canvas OCR
+        for bitmap subtitles (dvd_subtitle, hdmv_pgs_subtitle).
+        """
+        text_codecs = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"}
+        probe_info: dict = {}
+        dur = 0
+        try:
+            probe_info = await self.probe(video_path)
+            raw_dur = (probe_info.get("format") or {}).get("duration")
+            if raw_dur:
+                dur = int(float(raw_dur))
+        except Exception as e:
+            logger.debug("Failed to probe subtitle streams: %s", e)
+
+        if dur <= 0:
+            dur = await self.get_duration(video_path)
+
+        all_sub_streams = [
+            s for s in (probe_info.get("streams") or [])
+            if isinstance(s, dict) and s.get("codec_type") == "subtitle"
+        ]
+        text_streams = [
+            s for s in all_sub_streams
+            if str(s.get("codec_name") or "").lower() in text_codecs
+        ]
+        chosen_text = self._pick_preferred_subtitle_stream(text_streams)
+
+        if chosen_text is not None or not all_sub_streams:
+            target_map = f"0:{chosen_text['index']}" if chosen_text and "index" in chosen_text else "0:s:0"
+            if dur >= 960 and max_duration_sec >= 240:
+                mid_start = max(360, int(dur * 0.45))
+                early_lines = await self._extract_text_subtitle_window(video_path, target_map, 60, 240, 75)
+                mid_lines = await self._extract_text_subtitle_window(video_path, target_map, mid_start, 240, 55)
+                if early_lines and mid_lines:
+                    return "\n...\n".join(["\n".join(early_lines), "\n".join(mid_lines)])
+                combined = early_lines or mid_lines
+                if combined:
+                    return "\n".join(combined)
+                fallback = await self._extract_text_subtitle_window(video_path, target_map, 0, max_duration_sec, 120)
+                if fallback:
+                    return "\n".join(fallback)
+            else:
+                start_at = 60 if dur >= 960 else 0
+                lines = await self._extract_text_subtitle_window(video_path, target_map, start_at, max_duration_sec, 100)
+                if not lines and start_at > 0:
+                    lines = await self._extract_text_subtitle_window(video_path, target_map, 0, max_duration_sec, 100)
+                if lines:
+                    return "\n".join(lines)
+
+        # Fallback to clean-canvas OCR on bitmap subtitles (dvd_subtitle, pgs) if text subtitles yielded nothing
         if getattr(self, "has_tesseract", False):
             try:
-                ocr_text = await self._extract_bitmap_subtitles_sample(video_path)
+                sample_cap = 6 if max_duration_sec < 240 else 14
+                ocr_text = await self._extract_bitmap_subtitles_sample(
+                    video_path,
+                    max_samples=sample_cap,
+                    probe_info=probe_info,
+                    duration_sec=dur,
+                )
                 if ocr_text:
                     return ocr_text
             except Exception as e_ocr:
@@ -450,85 +532,197 @@ class MediaAnalyzer:
 
         return ""
 
-    async def _extract_bitmap_subtitles_sample(self, video_path: Path, max_samples: int = 2) -> str:
+    async def _extract_bitmap_subtitles_sample(
+        self,
+        video_path: Path,
+        max_samples: int = 14,
+        probe_info: Optional[dict] = None,
+        duration_sec: int = 0,
+    ) -> str:
         """
-        Extracts sample dialogue lines from bitmap subtitle streams (dvd_subtitle, pgs)
-        by overlaying subtitle frames onto video and OCR'ing with tesseract.
+        Extracts dialogue lines from bitmap subtitle streams (dvd_subtitle, PGS, DVB) by
+        rendering isolated subtitle bitmaps onto a solid black synthetic canvas (`-vn -an`)
+        and running Tesseract OCR across early + mid-episode windows.
         """
-        import tempfile
         import re
+        import tempfile
 
+        bitmap_codecs = {"dvd_subtitle", "hdmv_pgs_subtitle", "pgssub", "dvb_subtitle"}
+        if not probe_info:
+            probe_info = await self.probe(video_path)
+        all_sub_streams = [
+            s for s in (probe_info.get("streams") or [])
+            if isinstance(s, dict) and s.get("codec_type") == "subtitle"
+        ]
+        bitmap_streams = [
+            s for s in all_sub_streams
+            if str(s.get("codec_name") or "").lower() in bitmap_codecs
+        ]
+        chosen_bmp = self._pick_preferred_subtitle_stream(bitmap_streams)
+
+        stream_idx: Optional[int] = chosen_bmp.get("index") if chosen_bmp else None
+        s_rel_idx = 0
+        if chosen_bmp is not None:
+            for ord_idx, s in enumerate(all_sub_streams):
+                if s is chosen_bmp or s.get("index") == stream_idx:
+                    s_rel_idx = ord_idx
+                    break
+        elif all_sub_streams and "index" in all_sub_streams[0]:
+            stream_idx = all_sub_streams[0]["index"]
+
+        stream_spec = f"0:{stream_idx}" if stream_idx is not None else f"0:s:{s_rel_idx}"
+        codec_low = str((chosen_bmp or {}).get("codec_name") or "").lower()
+        try:
+            raw_w = int((chosen_bmp or {}).get("width") or 0)
+            raw_h = int((chosen_bmp or {}).get("height") or 0)
+        except (TypeError, ValueError):
+            raw_w, raw_h = 0, 0
+        if raw_w > 0 and raw_h > 0:
+            canvas_w, canvas_h = raw_w, raw_h
+        elif "pgs" in codec_low:
+            canvas_w, canvas_h = 1920, 1080
+        else:
+            canvas_w, canvas_h = 720, 480
+
+        if not duration_sec or duration_sec <= 0:
+            raw_dur = ((probe_info or {}).get("format") or {}).get("duration")
+            if raw_dur:
+                try:
+                    duration_sec = int(float(raw_dur))
+                except (TypeError, ValueError):
+                    duration_sec = 0
+
+        proc_probe: Optional[asyncio.subprocess.Process] = None
         try:
             cmd_probe = [
                 self.ffprobe_bin,
                 "-v", "error",
-                "-select_streams", "s:0",
+                "-select_streams", f"s:{s_rel_idx}",
                 "-show_entries", "packet=pts_time,duration_time",
                 "-of", "csv=p=0",
-                str(video_path)
+                str(video_path),
             ]
-            proc = await asyncio.create_subprocess_exec(
+            proc_probe = await asyncio.create_subprocess_exec(
                 *cmd_probe, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
             )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=4.0)
+            stdout, _ = await asyncio.wait_for(proc_probe.communicate(), timeout=6.0)
             packet_lines = [l.strip() for l in stdout.decode("utf-8", errors="ignore").splitlines() if l.strip()]
-
-            dialogue_lines = []
-            for line in packet_lines:
-                parts = line.split(",")
-                if len(parts) < 2:
-                    continue
+        except Exception as e:
+            logger.debug("Bitmap subtitle packet probe failed or timed out: %s", e)
+            if proc_probe is not None and proc_probe.returncode is None:
                 try:
-                    pts = float(parts[0])
-                    dur = float(parts[1])
-                except ValueError:
-                    continue
+                    proc_probe.kill()
+                    await proc_probe.wait()
+                except Exception:
+                    pass
+            return ""
 
-                if pts < 2.0 or dur < 0.8:
-                    continue
-                if pts > 45.0 or len(dialogue_lines) >= max_samples:
-                    break
+        raw_packets: list[tuple[float, float]] = []
+        for line in packet_lines:
+            parts = line.split(",")
+            if len(parts) < 2:
+                continue
+            try:
+                pts = float(parts[0])
+            except ValueError:
+                continue
+            try:
+                dur = float(parts[1])
+            except ValueError:
+                dur = 1.5
+            if dur >= 0.8:
+                raw_packets.append((pts, dur))
 
-                sample_time = pts + min(1.0, dur / 2.0)
-                with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
-                    tmp_img = tmp.name
+        if not raw_packets:
+            return ""
 
+        upper_cap = max(1200.0, duration_sec * 0.80) if duration_sec > 0 else 1e9
+        preferred = [(pts, dur) for pts, dur in raw_packets if 60.0 <= pts <= upper_cap]
+        if duration_sec >= 600 and len(preferred) >= 4:
+            pool = preferred
+        else:
+            pool = [(pts, dur) for pts, dur in raw_packets if pts >= 10.0] or raw_packets
+
+        spaced: list[tuple[float, float]] = []
+        last_pts = -999.0
+        for pts, dur in pool:
+            if pts - last_pts >= 2.5:
+                spaced.append((pts, dur))
+                last_pts = pts
+
+        if len(spaced) > max_samples > 0:
+            idxs = [int(i * (len(spaced) - 1) / max(1, max_samples - 1)) for i in range(max_samples)]
+            # Preserve sorted order while deduplicating any repeated index
+            chosen = [spaced[idx] for idx in dict.fromkeys(idxs)]
+        else:
+            chosen = spaced
+
+        sem = asyncio.Semaphore(4)
+
+        async def _ocr_single(pts: float, dur: float, out_dir: str, idx: int) -> Optional[tuple[float, str]]:
+            async with sem:
+                tmp_img = os.path.join(out_dir, f"sub_{idx}.png")
+                start = max(0.0, pts - 1.0)
+                sample_t = pts + min(0.35, dur / 2.0)
+                cmd_frame = [
+                    self.ffmpeg_bin,
+                    "-y",
+                    "-vn",
+                    "-an",
+                    "-copyts",
+                    "-ss", f"{start:.3f}",
+                    "-i", str(video_path),
+                    "-f", "lavfi",
+                    "-i", f"color=c=black:s={canvas_w}x{canvas_h}:r=5:d=3",
+                    "-filter_complex",
+                    f"[1:v]setpts=PTS+{start:.3f}/TB[bg];[bg][{stream_spec}]overlay=eof_action=pass,trim=start={sample_t:.3f},negate,format=gray",
+                    "-frames:v", "1",
+                    tmp_img,
+                ]
+                pf: Optional[asyncio.subprocess.Process] = None
+                po: Optional[asyncio.subprocess.Process] = None
                 try:
-                    cmd_frame = [
-                        self.ffmpeg_bin,
-                        "-y",
-                        "-i", str(video_path),
-                        "-ss", f"{sample_time:.3f}",
-                        "-filter_complex", "[0:v][0:s:0]overlay",
-                        "-frames:v", "1",
-                        "-update", "1",
-                        tmp_img
-                    ]
                     pf = await asyncio.create_subprocess_exec(
                         *cmd_frame, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
                     )
-                    await asyncio.wait_for(pf.communicate(), timeout=4.0)
+                    await asyncio.wait_for(pf.communicate(), timeout=6.0)
+                    if not (os.path.exists(tmp_img) and os.path.getsize(tmp_img) > 100):
+                        return None
 
-                    if os.path.exists(tmp_img) and os.path.getsize(tmp_img) > 1000:
-                        po = await asyncio.create_subprocess_exec(
-                            self.tesseract_bin, tmp_img, "stdout",
-                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-                        )
-                        out, _ = await asyncio.wait_for(po.communicate(), timeout=3.0)
-                        txt = re.sub(r"\s+", " ", out.decode("utf-8", errors="ignore").strip())
-                        if len(txt) > 4:
-                            dialogue_lines.append(txt)
-                finally:
-                    if os.path.exists(tmp_img):
-                        try:
-                            os.unlink(tmp_img)
-                        except OSError:
-                            pass
+                    po = await asyncio.create_subprocess_exec(
+                        self.tesseract_bin, tmp_img, "stdout", "--psm", "6",
+                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    )
+                    out, _ = await asyncio.wait_for(po.communicate(), timeout=4.0)
+                    txt = re.sub(r"\s+", " ", out.decode("utf-8", errors="ignore").strip())
+                    if len(txt) >= 3 and sum(ch.isalnum() for ch in txt) >= 2:
+                        return (pts, txt)
+                except Exception as err:
+                    logger.debug("Bitmap subtitle OCR step at %.2fs failed: %s", pts, err)
+                    for proc_ref in (pf, po):
+                        if proc_ref is not None and proc_ref.returncode is None:
+                            try:
+                                proc_ref.kill()
+                                await proc_ref.wait()
+                            except Exception:
+                                pass
+                return None
 
-            if dialogue_lines:
-                return "\n".join(dialogue_lines)
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                ocr_results = await asyncio.gather(
+                    *(_ocr_single(pts, dur, tmp_dir, idx) for idx, (pts, dur) in enumerate(chosen))
+                )
         except Exception as e:
-            logger.debug("Bitmap subtitle OCR fallback failed or timed out: %s", e)
+            logger.debug("Bitmap subtitle OCR fallback failed: %s", e)
+            return ""
+
+        dialogue_lines: list[str] = []
+        for item in sorted((r for r in ocr_results if r is not None), key=lambda x: x[0]):
+            _, txt = item
+            if not dialogue_lines or dialogue_lines[-1] != txt:
+                dialogue_lines.append(txt)
+        return "\n".join(dialogue_lines)
 
     async def extract_frame_at(self, video_path: Path, output_path: Path, timestamp_sec: int) -> Optional[Path]:
         """Extracts a single JPEG preview frame at timestamp_sec for visual title-card comparison."""
@@ -561,5 +755,3 @@ class MediaAnalyzer:
                 except Exception:
                     pass
         return None
-
-        return ""

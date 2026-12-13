@@ -828,6 +828,228 @@ INSTRUCTIONS:
         logger.info("Gemini per-track matched %d/%d track(s) for '%s'.", len(results), total_tracks, show_hint)
         return results
 
+    async def reconcile_disc_assignments(
+        self,
+        show_hint: str,
+        season_hint: Optional[int],
+        disc_label: str,
+        tracks: list[dict],
+        initial_results: list[IdentificationResult],
+        canonical_episodes: list[dict],
+        anomalies: Optional[list[str]] = None,
+        already_in_library: Optional[list[str]] = None,
+    ) -> list[IdentificationResult]:
+        """
+        Reviews all initial per-track matches on a TV disc holistically against the episode
+        catalog to resolve duplicate collisions, arc confusion, and off-by-one cascades.
+        """
+        if not initial_results or not self.api_key or (not self.client and not hasattr(self, "legacy_model")):
+            return initial_results
+
+        track_by_id = {
+            (t.get("track_id") or t.get("id")): t
+            for t in tracks
+            if (t.get("track_id") or t.get("id"))
+        }
+
+        paired: list[tuple[int, dict, IdentificationResult]] = []
+        for pos, res in enumerate(initial_results):
+            tid = getattr(res, "track_id", None)
+            t_in = track_by_id.get(tid) if tid else None
+            if t_in is None and pos < len(tracks):
+                t_in = tracks[pos]
+            t_in = t_in or {}
+            tidx = int(t_in.get("track_index", pos))
+            paired.append((tidx, t_in, res))
+
+        paired.sort(key=lambda item: item[0])
+
+        track_blocks = []
+        for tidx, t_in, res in paired:
+            tid = getattr(res, "track_id", None) or t_in.get("track_id") or t_in.get("id") or f"idx_{tidx}"
+            dur = int(t_in.get("duration_seconds") or 0)
+            raw_fn = self._sanitize_raw_filename_for_prompt(t_in.get("raw_filename"))
+            if getattr(res, "media_type", "tv") == "movie":
+                cur_tag = "Movie"
+            elif getattr(res, "episode", None) is not None:
+                s_num = int(getattr(res, "season", None) or season_hint or 1)
+                cur_tag = f"S{s_num:02d}E{int(res.episode):02d}"
+                if getattr(res, "second_episode", None) is not None:
+                    cur_tag += f"-E{int(res.second_episode):02d}"
+            else:
+                cur_tag = "Extra / Unassigned"
+            conf = float(getattr(res, "confidence", 0.0) or 0.0)
+            reason = re.sub(r"\s+", " ", str(getattr(res, "reasoning", "") or "")).strip()[:220]
+            subs = re.sub(r"\s+", " ", str(t_in.get("subtitles_sample") or "")).strip()[:900]
+            track_blocks.append(
+                f"- track_id='{tid}' | Track #{tidx + 1} | file='{raw_fn}' | duration={dur // 60}m {dur % 60}s ({dur}s)\n"
+                f"  Initial Match: {cur_tag} '{getattr(res, 'episode_title', '')}' (conf={conf:.2f})\n"
+                f"  Initial Reasoning: {reason or 'None'}\n"
+                f"  Dialogue Excerpt: {subs or 'No dialogue available.'}"
+            )
+
+        canon_text = self._format_canonical_episodes(canonical_episodes, season_hint)
+        anomaly_block = ""
+        if anomalies:
+            anomaly_lines = "\n".join(f"- {a}" for a in anomalies)
+            anomaly_block = f"\nDETECTED ANOMALIES TO RESOLVE:\n{anomaly_lines}\n"
+
+        library_block = ""
+        if already_in_library:
+            lib_lines = "\n".join(f"- {item}" for item in already_in_library)
+            library_block = f"\nEPISODES ALREADY IN USER'S PLEX LIBRARY:\n{lib_lines}\n"
+
+        prompt = f"""
+You are auditing and reconciling ALL ripped tracks on a single TV DVD/Blu-ray disc as a complete set for Plex.
+
+DISC CONTEXT:
+- Series: {show_hint}
+- Disc Label: {disc_label}
+- Season Hint: {season_hint if season_hint is not None else 'Auto / Unknown'}
+{anomaly_block}{library_block}
+CANONICAL EPISODE CATALOG:
+{canon_text}
+
+ALL TRACKS ON THIS DISC (in physical disc track order):
+{chr(10).join(track_blocks)}
+
+RECONCILIATION INSTRUCTIONS:
+1. Review all tracks together against the Canonical Episode Catalog. Commercial TV DVDs almost always store distinct consecutive episodes in order on each disc.
+2. When two equal-length tracks with different dialogue/scenes were initially assigned the same `SxxEyy` while an adjacent episode in the season sequence is missing, resolve the collision into an accurate 1-to-1 assignment (ONLY keep duplicate `SxxEyy` if two tracks genuinely depict the exact same episode/cut).
+3. Watch carefully for:
+   - Serialized arc overlap where Episode k introduces/pitches an event or visits a location that gives Episode k+1 its title (check which track matches the full plot of Episode k vs Episode k+1).
+   - Off-by-one cascades where one early collision shifted subsequent tracks by +1 or -1.
+   - Clues in the track's dialogue excerpt AND initial reasoning (visual frame descriptions from per-track matching are summarized there!).
+4. Preserve tracks that are already correct, genuine extras (`"episode": null`), or movies unchanged. Return an assignment entry for EVERY `track_id` listed above.
+5. Output ONLY valid JSON matching this schema:
+{{
+  "assignments": [
+    {{
+      "track_id": "<exact track_id>",
+      "season": <int or null>,
+      "episode": <int or null>,
+      "episode_title": "<canonical title>",
+      "second_episode": <int or null>,
+      "second_title": "<string or null>",
+      "confidence": <float 0.0 to 1.0>,
+      "reasoning": "<concise holistic explanation>"
+    }}
+  ]
+}}
+"""
+
+        try:
+            response_text = ""
+            if self.client:
+                models_to_try = [self.model_name]
+                alt_model = "gemini-3.8-flash" if "3.8" not in self.model_name else "gemini-3.6-flash"
+                if alt_model not in models_to_try:
+                    models_to_try.append(alt_model)
+
+                last_err: Optional[Exception] = None
+                for mod in models_to_try:
+                    try:
+                        res = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                self.client.models.generate_content,
+                                model=mod,
+                                contents=[prompt],
+                                config={
+                                    "response_mime_type": "application/json",
+                                    "thinking_config": {"thinking_budget": 2048},
+                                },
+                            ),
+                            timeout=45.0,
+                        )
+                        response_text = (getattr(res, "text", None) or "").strip()
+                        if response_text:
+                            break
+                        raise ValueError("Empty response text returned from Gemini")
+                    except Exception as err:
+                        last_err = err
+                        logger.warning("Gemini disc reconciliation failed on %s: %s", mod, err)
+                        await asyncio.sleep(1.0)
+                else:
+                    raise last_err or RuntimeError("All Gemini models failed during disc reconciliation")
+            elif hasattr(self, "legacy_model"):
+                res = await asyncio.wait_for(
+                    asyncio.to_thread(self.legacy_model.generate_content, [prompt]),
+                    timeout=45.0,
+                )
+                response_text = (getattr(res, "text", None) or "").strip()
+            else:
+                return initial_results
+
+            if not response_text:
+                return initial_results
+
+            payload = json.loads(self._strip_markdown_json_fences(response_text))
+            if isinstance(payload, list):
+                assignments = payload
+            elif isinstance(payload, dict):
+                assignments = payload.get("assignments") or payload.get("tracks") or []
+            else:
+                return initial_results
+
+            updates_by_tid = {
+                str(item.get("track_id")): item
+                for item in assignments
+                if isinstance(item, dict) and item.get("track_id")
+            }
+            if not updates_by_tid:
+                return initial_results
+
+            reconciled: list[IdentificationResult] = []
+            for res in initial_results:
+                tid = getattr(res, "track_id", None)
+                upd = updates_by_tid.get(str(tid)) if tid else None
+                if upd is None or getattr(res, "media_type", "tv") == "movie":
+                    reconciled.append(res)
+                    continue
+
+                new_season = upd.get("season", res.season)
+                new_episode = upd.get("episode", res.episode)
+                new_sec_ep = upd.get("second_episode", res.second_episode)
+                old_key = (res.season, res.episode, res.second_episode)
+                new_key = (new_season, new_episode, new_sec_ep)
+
+                new_res = res.model_copy()
+                if upd.get("season") is not None:
+                    new_res.season = int(upd["season"])
+                new_res.episode = int(new_episode) if new_episode is not None else None
+                if new_episode is None:
+                    new_res.second_episode = None
+                    new_res.second_title = None
+                    new_res.is_multi_segment = False
+                elif "second_episode" in upd:
+                    new_res.second_episode = int(new_sec_ep) if new_sec_ep is not None else None
+                    new_res.second_title = upd.get("second_title")
+                    new_res.is_multi_segment = new_res.second_episode is not None
+
+                if upd.get("episode_title"):
+                    new_res.episode_title = str(upd["episode_title"]).strip()
+                if upd.get("confidence") is not None:
+                    try:
+                        new_res.confidence = max(0.0, min(1.0, float(upd["confidence"])))
+                    except (TypeError, ValueError):
+                        pass
+
+                upd_reason = str(upd.get("reasoning") or "").strip()
+                if old_key != new_key:
+                    base_reason = upd_reason or str(res.reasoning or "").strip()
+                    if "[Disc Reconciliation]" not in base_reason:
+                        base_reason = f"{base_reason} [Disc Reconciliation]".strip()
+                    new_res.reasoning = base_reason
+                elif upd_reason:
+                    new_res.reasoning = upd_reason
+
+                reconciled.append(new_res)
+
+            return reconciled
+        except Exception as err:
+            logger.warning("Disc reconciliation pass failed for '%s' (%s); keeping initial matches.", disc_label, err)
+            return initial_results
+
 import time
 
 _MODEL_CACHE: dict[str, tuple[float, list[dict]]] = {}

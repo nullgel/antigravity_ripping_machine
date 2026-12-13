@@ -287,12 +287,12 @@ async def test_extract_title_card_frames_duration_tiers(tmp_path):
         with patch.object(ma, "get_duration", new=AsyncMock(return_value=1320)):
             seen_ss.clear()
             await ma.extract_title_card_frames(vid, tmp_path / "out2")
-            assert seen_ss == [45, 75, 120, 240, 420]
+            assert seen_ss == [90, 240, 540, 900, 1260]
 
         with patch.object(ma, "get_duration", new=AsyncMock(return_value=2700)):
             seen_ss.clear()
             await ma.extract_title_card_frames(vid, tmp_path / "out3")
-            assert seen_ss == [60, 180, 300, 600, 900]
+            assert seen_ss == [90, 300, 720, 1320, 1920]
 
 
 def test_format_canonical_episodes_keeps_all_episodes_over_120():
@@ -456,6 +456,79 @@ async def test_match_track_and_batch_include_already_in_library_prior():
     assert "EPISODES ALREADY IN USER'S PLEX LIBRARY (NEGATIVE PRIOR):" in sent_prompt
     assert "Season 01 (all 13 episodes owned: S01E01-S01E13)" in sent_prompt
     assert "strongly prefer matching to an UNOWNED season/episode" in sent_prompt
+
+
+@pytest.mark.asyncio
+async def test_reconcile_disc_assignments_resolves_collision_and_handles_failure():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    matcher = GeminiMatcher(api_key="")
+    matcher.api_key = "test-key"
+    matcher.model_name = "gemini-4-hydrogen"
+    matcher.client = MagicMock()
+
+    matcher.client.models.generate_content.return_value = SimpleNamespace(
+        text=(
+            '{"assignments": ['
+            '{"track_id": "t1", "season": 3, "episode": 1, "episode_title": "Founder Friendly", "confidence": 1.0, "reasoning": "Verified S03E01"},'
+            '{"track_id": "t2", "season": 3, "episode": 2, "episode_title": "Two in the Box", "confidence": 0.99, "reasoning": "Verified S03E02"},'
+            '{"track_id": "t3", "season": 3, "episode": 3, "episode_title": "Meinertzhagen\'s Haversack", "confidence": 0.97, "reasoning": "Dialogue about touring Maleant while plotting skunkworks matches E03."},'
+            '{"track_id": "t4", "season": 3, "episode": 4, "episode_title": "Maleant Data Systems Solutions", "confidence": 0.99, "reasoning": "Confrontation over skunkworks matches E04."},'
+            '{"track_id": "t5", "season": 3, "episode": 5, "episode_title": "The Empty Chair", "confidence": 0.99, "reasoning": "Verified S03E05"}'
+            ']}'
+        )
+    )
+
+    tracks_in = [
+        {"track_id": "t1", "track_index": 0, "duration_seconds": 1734, "raw_filename": "C1_t00.mkv", "subtitles_sample": "Founder Friendly"},
+        {"track_id": "t2", "track_index": 1, "duration_seconds": 1708, "raw_filename": "D1_t01.mkv", "subtitles_sample": "Two in the Box"},
+        {"track_id": "t3", "track_index": 2, "duration_seconds": 1696, "raw_filename": "E1_t02.mkv", "subtitles_sample": "Touring Maleant"},
+        {"track_id": "t4", "track_index": 3, "duration_seconds": 1739, "raw_filename": "F1_t03.mkv", "subtitles_sample": "Jack Barker confronts Richard"},
+        {"track_id": "t5", "track_index": 4, "duration_seconds": 1707, "raw_filename": "G1_t04.mkv", "subtitles_sample": "Empty chair"},
+    ]
+    initial = [
+        IdentificationResult(track_id="t1", show_title="Silicon Valley", season=3, episode=1, episode_title="Founder Friendly", confidence=1.0, reasoning="E01"),
+        IdentificationResult(track_id="t2", show_title="Silicon Valley", season=3, episode=2, episode_title="Two in the Box", confidence=0.99, reasoning="E02"),
+        IdentificationResult(track_id="t3", show_title="Silicon Valley", season=3, episode=4, episode_title="Maleant Data Systems Solutions", confidence=0.99, reasoning="Collided on Maleant"),
+        IdentificationResult(track_id="t4", show_title="Silicon Valley", season=3, episode=4, episode_title="Maleant Data Systems Solutions", confidence=0.99, reasoning="Actual E04"),
+        IdentificationResult(track_id="t5", show_title="Silicon Valley", season=3, episode=5, episode_title="The Empty Chair", confidence=0.99, reasoning="E05"),
+    ]
+    catalog = [
+        {"season": 3, "episode": e, "title": t, "runtime": 30}
+        for e, t in [
+            (1, "Founder Friendly"),
+            (2, "Two in the Box"),
+            (3, "Meinertzhagen's Haversack"),
+            (4, "Maleant Data Systems Solutions"),
+            (5, "The Empty Chair"),
+        ]
+    ]
+
+    reconciled = await matcher.reconcile_disc_assignments(
+        show_hint="Silicon Valley",
+        season_hint=3,
+        disc_label="SILICON_VALLEY_S3_DISC1",
+        tracks=tracks_in,
+        initial_results=initial,
+        canonical_episodes=catalog,
+        anomalies=["Duplicate assignment for S03E04"],
+    )
+    assert [r.episode for r in reconciled] == [1, 2, 3, 4, 5]
+    assert "[Disc Reconciliation]" in reconciled[2].reasoning
+    assert "[Disc Reconciliation]" not in reconciled[0].reasoning
+
+    # Invalid JSON or exception falls back cleanly to initial results
+    matcher.client.models.generate_content.return_value = SimpleNamespace(text="not-json")
+    fallback = await matcher.reconcile_disc_assignments(
+        show_hint="Silicon Valley",
+        season_hint=3,
+        disc_label="SILICON_VALLEY_S3_DISC1",
+        tracks=tracks_in,
+        initial_results=initial,
+        canonical_episodes=catalog,
+    )
+    assert [r.episode for r in fallback] == [1, 2, 4, 4, 5]
 
 
 
