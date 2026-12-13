@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import signal
+import subprocess
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -836,6 +837,169 @@ class HandBrakeTranscoder:
                 return c
         return self.handbrake_bin
 
+    _COMMENTARY_AUDIO_KEYWORDS: tuple[str, ...] = (
+        "commentary",
+        "comment",
+        "director",
+        "cast",
+        "crew",
+        "audio description",
+        "descriptive",
+        "visually impaired",
+        "dvs",
+        "isolated score",
+        "music only",
+        "trivia",
+    )
+
+    @staticmethod
+    def probe_audio_streams(input_file: Path) -> list[dict]:
+        """Probes audio tracks in an input MKV using ffprobe, returning normalized track metadata."""
+        if not input_file or not input_file.exists() or not input_file.is_file():
+            return []
+        cmd = [
+            "ffprobe",
+            "-v", "error",
+            "-select_streams", "a",
+            "-show_entries",
+            "stream=index,codec_name,channels,channel_layout,bit_rate:"
+            "stream_tags=language,title:"
+            "stream_disposition=default,comment,visual_impaired,hearing_impaired,descriptions",
+            "-of", "json",
+            str(input_file),
+        ]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            if res.returncode != 0 or not res.stdout:
+                return []
+            payload = json.loads(res.stdout)
+            raw_streams = payload.get("streams") or []
+        except Exception as e:
+            logger.debug("Audio ffprobe failed for %s: %s", input_file, e)
+            return []
+
+        normalized: list[dict] = []
+        for idx, s in enumerate(raw_streams, start=1):
+            tags = s.get("tags") or {}
+            disp = s.get("disposition") or {}
+            try:
+                channels = int(s.get("channels") or 0)
+            except (TypeError, ValueError):
+                channels = 0
+            try:
+                bit_rate = int(s.get("bit_rate") or 0)
+            except (TypeError, ValueError):
+                bit_rate = 0
+            lang = str(tags.get("language") or "und").strip().lower() or "und"
+            title = str(tags.get("title") or "").strip()
+            normalized.append({
+                "hb_track": idx,
+                "codec_name": str(s.get("codec_name") or "").strip().lower(),
+                "channels": channels,
+                "channel_layout": str(s.get("channel_layout") or "").strip().lower(),
+                "bit_rate": bit_rate,
+                "language": lang,
+                "title": title,
+                "disposition": disp if isinstance(disp, dict) else {},
+            })
+        return normalized
+
+    @classmethod
+    def score_audio_stream(cls, stream: dict) -> int:
+        """Scores an audio stream so main English surround tracks outrank commentary/descriptive tracks."""
+        lang = (stream.get("language") or "und").strip().lower()
+        title_l = (stream.get("title") or "").strip().lower()
+        codec = (stream.get("codec_name") or "").strip().lower()
+        channels = int(stream.get("channels") or 0)
+        bit_rate = int(stream.get("bit_rate") or 0)
+        disp = stream.get("disposition") or {}
+        hb_track = int(stream.get("hb_track") or 1)
+
+        if lang in ("eng", "en"):
+            score = 1000
+        elif lang in ("und", ""):
+            score = 500
+        else:
+            score = 0
+
+        is_commentary = (
+            disp.get("comment") == 1
+            or disp.get("visual_impaired") == 1
+            or disp.get("descriptions") == 1
+            or any(kw in title_l for kw in cls._COMMENTARY_AUDIO_KEYWORDS)
+        )
+        if is_commentary:
+            score -= 600
+
+        if channels >= 8:
+            score += 300
+        elif channels >= 6:
+            score += 260
+        elif channels >= 3:
+            score += 160
+        elif channels == 2:
+            score += 60
+        elif channels == 1:
+            score += 20
+
+        if codec in ("truehd", "mlp", "flac") or codec.startswith("pcm_"):
+            score += 120
+        elif codec == "dts":
+            score += 110
+        elif codec == "eac3":
+            score += 90
+        elif codec == "ac3":
+            score += 70
+        elif codec in ("aac", "opus"):
+            score += 50
+        elif codec in ("mp2", "mp3"):
+            score += 30
+
+        if bit_rate >= 1_000_000:
+            score += 40
+        elif bit_rate >= 384_000:
+            score += 25
+        elif bit_rate >= 256_000:
+            score += 10
+        elif 0 < bit_rate <= 224_000 and channels <= 2:
+            score -= 20
+
+        score -= hb_track
+        return score
+
+    @classmethod
+    def _mixdown_for_channels(cls, channels: int) -> str:
+        if channels <= 0 or channels >= 6:
+            return "5point1"
+        if channels >= 2:
+            return "stereo"
+        return "mono"
+
+    @classmethod
+    def select_audio_plan(cls, input_file: Path, include_commentary: bool = False) -> Optional[dict]:
+        """Selects HandBrake --audio track order and per-track --mixdown targets for input_file."""
+        streams = cls.probe_audio_streams(input_file)
+        if not streams:
+            return None
+
+        ranked = sorted(streams, key=cls.score_audio_stream, reverse=True)
+        primary = ranked[0]
+
+        if not include_commentary:
+            chosen = [primary]
+        else:
+            eng_or_und = [s for s in streams if s.get("language") in ("eng", "en", "und", "")]
+            pool = eng_or_und if eng_or_und else streams
+            rest = [s for s in pool if s["hb_track"] != primary["hb_track"]]
+            chosen = [primary] + rest
+
+        return {
+            "tracks": [str(s["hb_track"]) for s in chosen],
+            "mixdowns": [cls._mixdown_for_channels(int(s.get("channels") or 0)) for s in chosen],
+            "primary_stream": primary,
+            "total_streams": len(streams),
+        }
+
     def build_command(
         self,
         input_file: Path,
@@ -850,6 +1014,7 @@ class HandBrakeTranscoder:
         encopts: Optional[str] = None,
         binary_override: Optional[str] = None,
         x265_threads: Optional[int] = None,
+        probe_input_file: Optional[Path] = None,
     ) -> list[str]:
         binary = binary_override or self._resolve_binary()
 
@@ -922,25 +1087,42 @@ class HandBrakeTranscoder:
             else:
                 cmd.append("--decomb")
 
-        # Audio handling: prefer English, undetermined, or any language fallback instead of blindly picking track 1
-        if not include_commentary:
+        # Audio handling: rank streams via ffprobe so commentary tracks never beat main surround audio
+        audio_plan = self.select_audio_plan(probe_input_file or input_file, include_commentary=include_commentary)
+        if audio_plan:
+            cmd.extend(["--audio", ",".join(audio_plan["tracks"])])
+            primary = audio_plan["primary_stream"]
+            if audio_plan["total_streams"] > 1 and str(primary.get("hb_track")) != "1":
+                logger.info(
+                    "Selected primary audio track #%s (%s %dch '%s') over earlier track(s) for %s",
+                    primary.get("hb_track"),
+                    primary.get("codec_name") or "unknown",
+                    primary.get("channels") or 0,
+                    primary.get("title") or primary.get("language") or "und",
+                    (probe_input_file or input_file).name,
+                )
+        elif not include_commentary:
             cmd.extend(["--audio-lang-list", "eng,und,any", "--first-audio"])
         else:
             cmd.extend(["--audio-lang-list", "eng,und,any", "--all-audio"])
 
         if getattr(self, "audio_passthrough", True):
+            n_tracks = len(audio_plan["tracks"]) if audio_plan else 1
+            mixdowns = audio_plan["mixdowns"] if audio_plan else ["5point1"]
             if audio_mode == "ac3_640k":
                 cmd.extend([
-                    "--aencoder", "copy",
+                    "--aencoder", ",".join(["copy"] * n_tracks),
                     "--audio-copy-mask", "ac3,eac3,dts",
                     "--audio-fallback", "ac3",
-                    "--ab", "640"
+                    "--mixdown", ",".join(mixdowns),
+                    "--ab", ",".join(["640"] * n_tracks),
                 ])
             else:
                 cmd.extend([
-                    "--aencoder", "copy",
+                    "--aencoder", ",".join(["copy"] * n_tracks),
                     "--audio-copy-mask", "aac,ac3,eac3,truehd,dts,dtshd,mp2,mp3,flac,opus",
-                    "--audio-fallback", "ac3"
+                    "--audio-fallback", "ac3",
+                    "--mixdown", ",".join(mixdowns),
                 ])
 
         cmd.extend(["--all-subtitles", "--subtitle-burned=none", "--subtitle-default=none"])
@@ -1440,6 +1622,7 @@ class HandBrakeTranscoder:
             encopts=slot.get("encopts"),
             binary_override="HandBrakeCLI",
             x265_threads=slot.get("x265_threads"),
+            probe_input_file=input_file,
         )
         quoted_hb = " ".join(shlex.quote(arg) for arg in hb_cmd)
         nice_level = self._normalize_nice_level(slot.get("nice_level"))

@@ -1567,6 +1567,117 @@ async def test_remote_docker_ssh_serialized_per_host_and_uses_15s_timeout():
     assert "docker update --cpus 6" in observed_cmds[1]
 
 
+def test_smart_audio_selection_avoids_commentary_and_preserves_51_mixdown(tmp_path):
+    from unittest.mock import MagicMock
+    from backend.core.quality_profiles import PROFILES as QUALITY_PROFILES
+
+    tx = HandBrakeTranscoder()
+    in_mkv = tmp_path / "The_Legend_of_Zorro.mkv"
+    in_mkv.write_bytes(b"\x00" * 128)
+    out_mkv = tmp_path / "out.mkv"
+    bd_profile = QUALITY_PROFILES["bluray_live_action"]
+
+    # Case 1: Sony Blu-ray commentary-first (Track 1 is 2.0 192k Stereo commentary, Track 2 is TrueHD 5.1)
+    zorro_probe = {
+        "streams": [
+            {
+                "index": 1,
+                "codec_name": "ac3",
+                "channels": 2,
+                "channel_layout": "stereo",
+                "bit_rate": "192000",
+                "tags": {"language": "eng", "title": "Stereo"},
+                "disposition": {"default": 1, "comment": 0, "visual_impaired": 0, "descriptions": 0},
+            },
+            {
+                "index": 2,
+                "codec_name": "truehd",
+                "channels": 6,
+                "channel_layout": "5.1(side)",
+                "bit_rate": "0",
+                "tags": {"language": "eng", "title": "Surround 5.1"},
+                "disposition": {"default": 0, "comment": 0, "visual_impaired": 0, "descriptions": 0},
+            },
+        ]
+    }
+    with patch("backend.core.transcoder.subprocess.run", return_value=MagicMock(returncode=0, stdout=json.dumps(zorro_probe))):
+        cmd = tx.build_command(in_mkv, out_mkv, profile=bd_profile)
+
+    assert cmd[cmd.index("--audio") + 1] == "2"
+    assert "--first-audio" not in cmd
+    assert cmd[cmd.index("--mixdown") + 1] == "5point1"
+    assert cmd[cmd.index("--audio-fallback") + 1] == "ac3"
+    assert cmd[cmd.index("--ab") + 1] == "640"
+
+    # Case 2: Commentary flagged via title / disposition even when 5.1 vs 2.0 stereo main movie
+    commentary_probe = {
+        "streams": [
+            {
+                "index": 1,
+                "codec_name": "ac3",
+                "channels": 6,
+                "bit_rate": "448000",
+                "tags": {"language": "eng", "title": "Director's Commentary"},
+                "disposition": {"default": 1, "comment": 1, "visual_impaired": 0, "descriptions": 0},
+            },
+            {
+                "index": 2,
+                "codec_name": "ac3",
+                "channels": 2,
+                "bit_rate": "384000",
+                "tags": {"language": "eng", "title": "Stereo"},
+                "disposition": {"default": 0, "comment": 0, "visual_impaired": 0, "descriptions": 0},
+            },
+        ]
+    }
+    with patch("backend.core.transcoder.subprocess.run", return_value=MagicMock(returncode=0, stdout=json.dumps(commentary_probe))):
+        cmd_comm_flag = tx.build_command(in_mkv, out_mkv, profile=QUALITY_PROFILES["dvd_live_action"])
+
+    assert cmd_comm_flag[cmd_comm_flag.index("--audio") + 1] == "2"
+    assert cmd_comm_flag[cmd_comm_flag.index("--mixdown") + 1] == "stereo"
+
+    # Case 3: include_commentary=True places main movie track first and commentary second
+    with patch("backend.core.transcoder.subprocess.run", return_value=MagicMock(returncode=0, stdout=json.dumps(zorro_probe))):
+        cmd_inc = tx.build_command(in_mkv, out_mkv, profile=bd_profile, include_commentary=True)
+
+    assert cmd_inc[cmd_inc.index("--audio") + 1] == "2,1"
+    assert cmd_inc[cmd_inc.index("--aencoder") + 1] == "copy,copy"
+    assert cmd_inc[cmd_inc.index("--mixdown") + 1] == "5point1,stereo"
+    assert cmd_inc[cmd_inc.index("--ab") + 1] == "640,640"
+
+    # Case 4: Mono source gets mono mixdown; unprobed fallback still enforces 5point1
+    mono_probe = {
+        "streams": [
+            {
+                "index": 1,
+                "codec_name": "pcm_s16le",
+                "channels": 1,
+                "bit_rate": "768000",
+                "tags": {"language": "eng", "title": "Mono"},
+                "disposition": {},
+            }
+        ]
+    }
+    with patch("backend.core.transcoder.subprocess.run", return_value=MagicMock(returncode=0, stdout=json.dumps(mono_probe))):
+        cmd_mono = tx.build_command(in_mkv, out_mkv, profile=bd_profile)
+    assert cmd_mono[cmd_mono.index("--mixdown") + 1] == "mono"
+
+    cmd_unprobed = tx.build_command(tmp_path / "does_not_exist.mkv", out_mkv, profile=bd_profile)
+    assert cmd_unprobed[cmd_unprobed.index("--first-audio") - 1] == "eng,und,any"
+    assert cmd_unprobed[cmd_unprobed.index("--mixdown") + 1] == "5point1"
+
+    # Case 5: Remote worker build_command probes local file via probe_input_file
+    with patch("backend.core.transcoder.subprocess.run", return_value=MagicMock(returncode=0, stdout=json.dumps(zorro_probe))):
+        cmd_remote = tx.build_command(
+            tmp_path / "remote_work" / "container_in.mkv",
+            tmp_path / "remote_work" / "container_out.mkv",
+            profile=bd_profile,
+            probe_input_file=in_mkv,
+        )
+    assert cmd_remote[cmd_remote.index("--audio") + 1] == "2"
+    assert cmd_remote[cmd_remote.index("--mixdown") + 1] == "5point1"
+
+
 
 
 
