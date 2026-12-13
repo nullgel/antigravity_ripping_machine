@@ -489,13 +489,15 @@ async def scan_drive_titles(device_path: Optional[str] = None):
             })
     else:
         backend = "handbrake"
-        api.drive_manager.ensure_dvd_region(dev, 1)
-        scanned = await api.transcoder.scan_dvd_titles(
-            dev,
-            min_duration_sec=min_sec,
-            force_no_dvdnav=True,
-            disc_type=dtype,
-        )
+        scanned = await api.transcoder.scan_dvd_titles_fast(dev, min_duration_sec=min_sec)
+        if not scanned:
+            api.drive_manager.ensure_dvd_region(dev, 1)
+            scanned = await api.transcoder.scan_dvd_titles(
+                dev,
+                min_duration_sec=min_sec,
+                force_no_dvdnav=True,
+                disc_type=dtype,
+            )
         for t in scanned:
             if t.get("index") is None:
                 continue

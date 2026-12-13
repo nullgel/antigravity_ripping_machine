@@ -1043,17 +1043,33 @@ def test_scan_drive_titles_endpoint_for_dvd_and_bluray():
         {"index": 13, "name": "Title 13", "duration_seconds": 680, "chapters": 3, "no_dvdnav": True},
         {"index": 17, "name": "Title 17", "duration_seconds": 478, "chapters": 1, "no_dvdnav": True},
     ]
+    slow_scan = AsyncMock(return_value=scanned_dvd)
     with patch.object(api_main, "active_pipeline_drives", set()), \
          patch.object(drive_manager, "_drives", {"/dev/sr3": dvd_drv}), \
-         patch.object(drive_manager, "ensure_dvd_region", return_value=True), \
-         patch.object(transcoder, "scan_dvd_titles", new=AsyncMock(return_value=scanned_dvd)):
+         patch.object(drive_manager, "ensure_dvd_region", return_value=True) as mock_region, \
+         patch.object(transcoder, "scan_dvd_titles_fast", new=AsyncMock(return_value=scanned_dvd)), \
+         patch.object(transcoder, "scan_dvd_titles", new=slow_scan):
         res = client.get("/api/drive/titles?device_path=/dev/sr3")
 
     assert res.status_code == 200
+    slow_scan.assert_not_awaited()
+    mock_region.assert_not_called()
     body = res.json()
     assert body["backend"] == "handbrake"
     assert body["titles"][0]["is_play_all"] is True
     assert all(t["is_play_all"] is False for t in body["titles"][1:])
+
+    # 1b. DVD falls back to scan_dvd_titles if scan_dvd_titles_fast returns empty
+    with patch.object(api_main, "active_pipeline_drives", set()), \
+         patch.object(drive_manager, "_drives", {"/dev/sr3": dvd_drv}), \
+         patch.object(drive_manager, "ensure_dvd_region", return_value=True) as mock_region_fb, \
+         patch.object(transcoder, "scan_dvd_titles_fast", new=AsyncMock(return_value=[])), \
+         patch.object(transcoder, "scan_dvd_titles", new=AsyncMock(return_value=scanned_dvd)) as slow_fb:
+        res_fb = client.get("/api/drive/titles?device_path=/dev/sr3")
+
+    assert res_fb.status_code == 200
+    mock_region_fb.assert_called_once_with("/dev/sr3", 1)
+    slow_fb.assert_awaited_once()
 
     # 2. Blu-ray uses MakeMKV get_disc_info
     bd_drv = DriveInfo(

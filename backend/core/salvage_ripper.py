@@ -21,6 +21,73 @@ class HandBrakeSalvageRipper:
     def _is_bluray_disc(disc_type: Optional[str]) -> bool:
         return (disc_type or "").strip().upper() in {"BD", "BLURAY", "UHD", "4K"}
 
+    async def scan_dvd_titles_fast(
+        self,
+        device: str,
+        min_duration_sec: int = 120,
+    ) -> list[dict]:
+        """Lists DVD titles quickly from unencrypted .IFO tables via lsdvd (zero CSS sector reads)."""
+        lsdvd_bin = shutil.which("lsdvd")
+        if not lsdvd_bin:
+            return []
+
+        cmd = [lsdvd_bin, "-Oh", "-q", device]
+        logger.info("Fast-scanning DVD titles via lsdvd on %s: %s", device, " ".join(cmd))
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+        except asyncio.TimeoutError:
+            logger.warning("lsdvd fast scan timed out after 30s on %s", device)
+            return []
+        except asyncio.CancelledError:
+            logger.info("lsdvd fast scan cancelled on %s", device)
+            raise
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+        if proc.returncode != 0:
+            err_snip = stderr.decode("utf-8", errors="ignore").strip()
+            logger.warning("lsdvd exited with code %s on %s (%s)", proc.returncode, device, err_snip[:200])
+            return []
+
+        titles: list[dict] = []
+        pattern = re.compile(
+            r"Title:\s*(\d+),\s*Length:\s*(\d+):(\d+):(\d+)(?:\.\d+)?\s+Chapters:\s*(\d+)"
+            r"(?:.*?Audio streams:\s*(\d+))?(?:.*?Subpictures:\s*(\d+))?",
+            re.IGNORECASE,
+        )
+        for raw_line in stdout.decode("utf-8", errors="ignore").splitlines():
+            m = pattern.search(raw_line)
+            if not m:
+                continue
+            t_idx = int(m.group(1))
+            hrs = int(m.group(2))
+            mins = int(m.group(3))
+            secs = int(m.group(4))
+            chapters = int(m.group(5))
+            audio_cnt = int(m.group(6)) if m.group(6) is not None else 0
+            sub_cnt = int(m.group(7)) if m.group(7) is not None else 0
+            dur_sec = hrs * 3600 + mins * 60 + secs
+            if dur_sec >= min_duration_sec:
+                titles.append({
+                    "index": t_idx,
+                    "name": f"Title {t_idx}",
+                    "duration_seconds": dur_sec,
+                    "chapters": chapters,
+                    "audio_tracks": audio_cnt,
+                    "subtitle_tracks": sub_cnt,
+                    "no_dvdnav": True,
+                })
+        return titles
+
     async def scan_dvd_titles(
         self,
         device: str,
@@ -54,11 +121,15 @@ class HandBrakeSalvageRipper:
             try:
                 stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=600.0)
             except asyncio.TimeoutError:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
                 return [], "Timeout"
+            except asyncio.CancelledError:
+                raise
+            finally:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
 
             stdout_text = stdout.decode("utf-8", errors="ignore")
             stderr_text = stderr.decode("utf-8", errors="ignore")

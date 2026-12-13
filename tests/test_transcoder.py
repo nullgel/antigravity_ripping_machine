@@ -1711,6 +1711,52 @@ async def test_salvage_ripper_unlinks_unreadable_na_duration_file(tmp_path):
     assert not target_mkv.exists()
 
 
+@pytest.mark.asyncio
+async def test_scan_dvd_titles_fast_parses_lsdvd_and_handles_timeout():
+    tx = HandBrakeTranscoder()
+    lsdvd_out = (
+        b"Disc Title: REGULAR_SHOW_S1D1\n"
+        b"Title: 01, Length: 02:16:03.000 Chapters: 12, Cells: 24, Audio streams: 02, Subpictures: 01\n"
+        b"Title: 04, Length: 00:11:21.500 Chapters: 03, Cells: 03, Audio streams: 01, Subpictures: 02\n"
+        b"Title: 09, Length: 00:00:45.000 Chapters: 01, Cells: 01, Audio streams: 01, Subpictures: 00\n"
+    )
+    proc_ok = AsyncMock()
+    proc_ok.returncode = 0
+    proc_ok.communicate = AsyncMock(return_value=(lsdvd_out, b""))
+
+    with patch("backend.core.salvage_ripper.shutil.which", return_value="/usr/bin/lsdvd"), \
+         patch("asyncio.create_subprocess_exec", return_value=proc_ok):
+        titles = await tx.scan_dvd_titles_fast("/dev/sr6", min_duration_sec=300)
+
+    assert len(titles) == 2
+    assert titles[0] == {
+        "index": 1,
+        "name": "Title 1",
+        "duration_seconds": 8163,
+        "chapters": 12,
+        "audio_tracks": 2,
+        "subtitle_tracks": 1,
+        "no_dvdnav": True,
+    }
+    assert titles[1]["index"] == 4
+    assert titles[1]["duration_seconds"] == 681
+    assert titles[1]["chapters"] == 3
+
+    # Timeout kills lsdvd cleanly and returns []
+    from unittest.mock import MagicMock
+    proc_to = AsyncMock()
+    proc_to.returncode = None
+    proc_to.kill = MagicMock(side_effect=lambda: setattr(proc_to, "returncode", -9))
+    proc_to.communicate = AsyncMock(side_effect=asyncio.TimeoutError())
+
+    with patch("backend.core.salvage_ripper.shutil.which", return_value="/usr/bin/lsdvd"), \
+         patch("asyncio.create_subprocess_exec", return_value=proc_to):
+        titles_to = await tx.scan_dvd_titles_fast("/dev/sr6", min_duration_sec=300)
+
+    assert titles_to == []
+    proc_to.kill.assert_called_once()
+
+
 
 
 

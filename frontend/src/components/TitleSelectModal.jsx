@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   X, ListChecks, Loader2, AlertCircle, RotateCcw,
@@ -24,30 +24,46 @@ export default function TitleSelectModal({ isOpen, onClose, drive, onStartSelect
   const [scanData, setScanData] = useState(null);
   const [selectedIndices, setSelectedIndices] = useState([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const scanAbortRef = useRef(null);
 
   const scanTitles = async () => {
     if (!drive?.device_path) return;
+    if (scanAbortRef.current) {
+      scanAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
     setLoading(true);
     setError(null);
     setScanData(null);
     setSelectedIndices([]);
     try {
-      const res = await getDriveTitlesApi(drive.device_path);
+      const res = await getDriveTitlesApi(drive.device_path, controller.signal);
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.detail || `Failed to scan disc titles (HTTP ${res.status})`);
       }
       setScanData(data);
     } catch (err) {
+      if (err?.name === 'AbortError') return;
       setError(err.message || 'Failed to scan disc titles');
     } finally {
-      setLoading(false);
+      if (scanAbortRef.current === controller) {
+        scanAbortRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
     if (!isOpen || !drive?.device_path) return;
     scanTitles();
+    return () => {
+      if (scanAbortRef.current) {
+        scanAbortRef.current.abort();
+        scanAbortRef.current = null;
+      }
+    };
   }, [isOpen, drive?.device_path]);
 
   useEffect(() => {
@@ -143,7 +159,7 @@ export default function TitleSelectModal({ isOpen, onClose, drive, onStartSelect
                   Scanning disc titles...
                 </p>
                 <p className="text-xs text-slate-400 mt-1">
-                  Reading disc table of contents (~15–30 seconds).
+                  Reading disc table of contents...
                 </p>
               </div>
             </div>

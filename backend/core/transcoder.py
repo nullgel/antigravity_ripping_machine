@@ -1827,6 +1827,9 @@ class HandBrakeTranscoder:
     _is_bluray_disc = staticmethod(HandBrakeSalvageRipper._is_bluray_disc)
     select_salvage_titles = staticmethod(HandBrakeSalvageRipper.select_salvage_titles)
 
+    async def scan_dvd_titles_fast(self, *args, **kwargs) -> list[dict]:
+        return await self.salvage_ripper.scan_dvd_titles_fast(*args, **kwargs)
+
     async def scan_dvd_titles(self, *args, **kwargs) -> list[dict]:
         return await self.salvage_ripper.scan_dvd_titles(*args, **kwargs)
 
