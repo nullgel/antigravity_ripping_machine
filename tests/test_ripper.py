@@ -700,5 +700,210 @@ async def test_ripper_cancel_without_active_process_sets_cancelled_flag():
     assert ripper.is_cancelled("/dev/sr6") is False
 
 
+@pytest.mark.asyncio
+async def test_ripper_heavy_open_stage_gets_extended_timeout_and_substage_label(tmp_path):
+    import asyncio
+    import io
+
+    ripper = MakeMKVRipper()
+    assert ripper.HEAVY_DISC_OPEN_TIMEOUT == 240.0
+    assert ripper.HEAVY_MAX_DISC_OPEN_DURATION == 600.0
+
+    # Part 1: At 350s elapsed during 'Analyzing seamless segments', read_bytes growth continues (does not hit 300s cap)
+    ok_dir = tmp_path / "heavy_ok"
+    ok_dir.mkdir(parents=True, exist_ok=True)
+    (ok_dir / "title_00.mkv").write_bytes(b"ok")
+
+    proc_ok = AsyncMock()
+    proc_ok.pid = 77701
+    proc_ok.returncode = None
+    proc_ok.kill = MagicMock()
+
+    async def wait_ok():
+        proc_ok.returncode = 0
+        return 0
+
+    proc_ok.wait = wait_ok
+    t_clock = [1000.0]
+    read_events = [
+        b'PRGC:3102,0,"Analyzing seamless segments"\n',
+        asyncio.TimeoutError(),
+        b'PRGC:5028,0,"Saving to MKV file"\n',
+        b'Saving to title_00.mkv\n',
+        b'',
+    ]
+    recorded_wait_timeouts: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    async def fake_wait_for(coro, timeout=None):
+        recorded_wait_timeouts.append(timeout)
+        return await real_wait_for(coro, timeout=timeout)
+
+    async def ok_readline():
+        item = read_events.pop(0)
+        if isinstance(item, Exception):
+            t_clock[0] = 1350.0  # Past 300s default cap, within 600s heavy cap
+            raise item
+        return item
+
+    proc_ok.stdout.readline = ok_readline
+    orig_exists = Path.exists
+    orig_open = open
+    ops_ok: list[str] = []
+
+    def fake_exists(p):
+        if str(p) == f"/proc/{proc_ok.pid}/io":
+            return True
+        return orig_exists(p)
+
+    def fake_open(file, *args, **kwargs):
+        if str(file) == f"/proc/{proc_ok.pid}/io":
+            return io.StringIO("rchar: 2000000\nwchar: 4096\nread_bytes: 52428800\nwrite_bytes: 0\n")
+        return orig_open(file, *args, **kwargs)
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc_ok), \
+         patch("asyncio.sleep", AsyncMock()), \
+         patch("asyncio.wait_for", side_effect=fake_wait_for), \
+         patch("backend.core.ripper.MakeMKVRipper._resolve_binary", return_value="makemkvcon"), \
+         patch("time.monotonic", side_effect=lambda: t_clock[0]), \
+         patch.object(Path, "exists", autospec=True, side_effect=fake_exists), \
+         patch("builtins.open", side_effect=fake_open):
+        saved = await ripper.rip_disc(
+            "/dev/sr0",
+            ok_dir,
+            progress_callback=lambda pct, op, eta, *_rest: ops_ok.append(op),
+        )
+
+    assert [p.name for p in saved] == ["title_00.mkv"]
+    proc_ok.kill.assert_not_called()
+    assert 240.0 in recorded_wait_timeouts
+    assert any("Analyzing seamless segments (50 MB read)" in op for op in ops_ok)
+
+    # Part 2: Past 600s hard cap even with 'Analyzing seamless segments', aborts cleanly
+    fail_dir = tmp_path / "heavy_timeout"
+    fail_dir.mkdir(parents=True, exist_ok=True)
+    proc_fail = AsyncMock()
+    proc_fail.pid = 77702
+    proc_fail.returncode = None
+    proc_fail.kill = MagicMock(side_effect=lambda: setattr(proc_fail, "returncode", -9))
+    proc_fail.wait = AsyncMock(return_value=-9)
+    t_fail = [2000.0]
+    fail_events = [
+        b'PRGC:3102,0,"Analyzing seamless segments"\n',
+        asyncio.TimeoutError(),
+    ]
+
+    async def fail_readline():
+        item = fail_events.pop(0)
+        if isinstance(item, Exception):
+            t_fail[0] = 2605.0
+            raise item
+        return item
+
+    proc_fail.stdout.readline = fail_readline
+    with patch("asyncio.create_subprocess_exec", return_value=proc_fail), \
+         patch("asyncio.sleep", AsyncMock()), \
+         patch("backend.core.ripper.MakeMKVRipper._resolve_binary", return_value="makemkvcon"), \
+         patch("backend.core.ripper.MakeMKVRipper.check_scrambled_errors", return_value=False), \
+         patch("time.monotonic", side_effect=lambda: t_fail[0]):
+        with pytest.raises(RuntimeError, match="Opening disc exceeded 600s at 0.0%"):
+            await ripper.rip_disc("/dev/sr0", fail_dir)
+    proc_fail.kill.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_ripper_decrypting_stage_tracks_state_io_while_opening_disc_still_aborts(tmp_path):
+    import asyncio
+    import io
+
+    ripper = MakeMKVRipper()
+    dec_dir = tmp_path / "decrypt"
+    dec_dir.mkdir(parents=True, exist_ok=True)
+    (dec_dir / "title_00.mkv").write_bytes(b"ok")
+
+    proc_dec = AsyncMock()
+    proc_dec.pid = 77703
+    proc_dec.returncode = None
+    proc_dec.kill = MagicMock()
+
+    async def wait_dec():
+        proc_dec.returncode = 0
+        return 0
+
+    proc_dec.wait = wait_dec
+    proc_dec.stdout.readline = AsyncMock(
+        side_effect=[
+            b'PRGC:3100,0,"Decrypting data"\n',
+            asyncio.TimeoutError(),
+            b'PRGC:5028,0,"Saving to MKV file"\n',
+            b'Saving to title_00.mkv\n',
+            b'',
+        ]
+    )
+
+    io_reads = iter([
+        "rchar: 6000000\nwchar: 100000\nread_bytes: 0\nwrite_bytes: 1024\n",   # Initial PRGC seed
+        "rchar: 6000000\nwchar: 100000\nread_bytes: 0\nwrite_bytes: 132096\n", # +128 KB write_bytes at timeout
+    ])
+    orig_exists = Path.exists
+    orig_open = open
+    ops_dec: list[str] = []
+
+    def fake_exists(p):
+        if str(p) == f"/proc/{proc_dec.pid}/io":
+            return True
+        return orig_exists(p)
+
+    def fake_open(file, *args, **kwargs):
+        if str(file) == f"/proc/{proc_dec.pid}/io":
+            return io.StringIO(next(io_reads))
+        return orig_open(file, *args, **kwargs)
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc_dec), \
+         patch("asyncio.sleep", AsyncMock()), \
+         patch("backend.core.ripper.MakeMKVRipper._resolve_binary", return_value="makemkvcon"), \
+         patch.object(Path, "exists", autospec=True, side_effect=fake_exists), \
+         patch("builtins.open", side_effect=fake_open):
+        saved = await ripper.rip_disc(
+            "/dev/sr1",
+            dec_dir,
+            progress_callback=lambda pct, op, eta, *_rest: ops_dec.append(op),
+        )
+
+    assert [p.name for p in saved] == ["title_00.mkv"]
+    proc_dec.kill.assert_not_called()
+    assert any("Decrypting data (active)" in op for op in ops_dec)
+
+    # Non-heavy 'Opening disc' does NOT excuse read_bytes==0 even if write_bytes grows
+    spin_dir = tmp_path / "open_nonheavy"
+    spin_dir.mkdir(parents=True, exist_ok=True)
+    proc_open = AsyncMock()
+    proc_open.pid = 77704
+    proc_open.returncode = None
+    proc_open.kill = MagicMock(side_effect=lambda: setattr(proc_open, "returncode", -9))
+    proc_open.wait = AsyncMock(return_value=-9)
+    proc_open.stdout.readline = AsyncMock(side_effect=asyncio.TimeoutError())
+
+    def fake_open_exists(p):
+        if str(p) == f"/proc/{proc_open.pid}/io":
+            return True
+        return orig_exists(p)
+
+    def fake_open_io(file, *args, **kwargs):
+        if str(file) == f"/proc/{proc_open.pid}/io":
+            return io.StringIO("rchar: 6000000\nwchar: 200000\nread_bytes: 0\nwrite_bytes: 262144\n")
+        return orig_open(file, *args, **kwargs)
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc_open), \
+         patch("asyncio.sleep", AsyncMock()), \
+         patch("backend.core.ripper.MakeMKVRipper._resolve_binary", return_value="makemkvcon"), \
+         patch("backend.core.ripper.MakeMKVRipper.check_scrambled_errors", return_value=False), \
+         patch.object(Path, "exists", autospec=True, side_effect=fake_open_exists), \
+         patch("builtins.open", side_effect=fake_open_io):
+        with pytest.raises(RuntimeError, match="MakeMKV stalled"):
+            await ripper.rip_disc("/dev/sr1", spin_dir)
+    proc_open.kill.assert_called_once()
+
+
 
 

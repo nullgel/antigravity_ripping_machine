@@ -518,6 +518,13 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
             "count_mb": 0,
         }
 
+        max_rip_attempts = 3
+        current_rip_attempt = 1
+        ripped_files = []
+        salvaged_filenames: set[str] = set()
+        last_extract_err = None
+        last_error_was_open_timeout = False
+
         def rip_progress(
             pct: float,
             op: str,
@@ -534,12 +541,17 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
 
             if now - last_ws_time >= 0.4 or pct >= 100.0 or last_ws_time == 0.0:
                 last_ws_time = now
+                display_op = (
+                    f"Attempt {current_rip_attempt}/{max_rip_attempts}: {op}"
+                    if current_rip_attempt > 1 and op and not op.startswith("Attempt ")
+                    else op
+                )
                 payload = {
                     "job_id": job_id,
                     "optical_device": dev,
                     "stage": "ripping",
                     "progress": pct,
-                    "operation": op,
+                    "operation": display_op,
                     "eta": eta or 0,
                 }
 
@@ -578,11 +590,6 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
                 )
                 spawn(api.broadcast_ws("job_progress", payload))
 
-        max_rip_attempts = 3
-        ripped_files = []
-        salvaged_filenames: set[str] = set()
-        last_extract_err = None
-
         async def _resolve_extraction_profile() -> tuple[Any, str]:
             from backend.core.quality_profiles import resolve_quality_profile
             show_hint_prof, _, _ = api.metadata_fetcher.clean_disc_title(disc_label)
@@ -602,6 +609,7 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
             return prof, show_hint_prof
 
         for rip_attempt in range(1, max_rip_attempts + 1):
+            current_rip_attempt = rip_attempt
             try:
                 if api._is_drive_ejected(dev) or api.ripper.is_cancelled(dev):
                     raise RipCancelledError(f"Extraction on {dev} cancelled before attempt {rip_attempt}.")
@@ -632,6 +640,13 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
                         )
                     else:
                         api.drive_manager.set_drive_read_speed(dev, 0)
+                elif last_error_was_open_timeout:
+                    api.drive_manager.set_drive_read_speed(dev, user_max_speed)
+                    await api.emit_log(
+                        f"[{dev}] Retrying rip (Attempt {rip_attempt}/{max_rip_attempts}) for '{disc_label}' at configured read speed "
+                        f"(previous attempt timed out during disc scan)...",
+                        "warning",
+                    )
                 elif rip_attempt == 2:
                     retry_speed = min(8, user_max_speed) if user_max_speed > 0 else 8
                     api.drive_manager.set_drive_read_speed(dev, retry_speed)
@@ -808,9 +823,19 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
                     raise last_extract_err
 
                 if rip_attempt < max_rip_attempts:
+                    err_low = str(extract_err).lower()
+                    last_error_was_open_timeout = (
+                        ("makemkv stalled" in err_low or "opening disc exceeded" in err_low)
+                        and not any(k in err_low for k in ("read error", "failed to save", "incomplete extraction"))
+                    )
+                    retry_mode_msg = (
+                        "Retrying at full read speed..."
+                        if last_error_was_open_timeout
+                        else "Retrying at throttled read speed..."
+                    )
                     await api.emit_log(
                         f"[{dev}] Extraction attempt {rip_attempt}/{max_rip_attempts} failed: {extract_err}. "
-                        f"Retrying at throttled read speed...",
+                        f"{retry_mode_msg}",
                         "warning",
                     )
                     await asyncio.sleep(2.0)

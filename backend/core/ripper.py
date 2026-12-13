@@ -41,9 +41,23 @@ class RipCancelledError(RuntimeError):
 class MakeMKVRipper:
     """Manages MakeMKV robotic-mode disc ripping with isolated per-drive process tracking."""
 
-    DISC_OPEN_TIMEOUT: float = 120.0      # Max seconds without stdout while opening disc / analyzing DVD VM
-    MAX_DISC_OPEN_DURATION: float = 300.0 # Hard cap at 0.0% open phase with zero output even if stdout trickles
-    ACTIVE_RIP_TIMEOUT: float = 360.0     # Max seconds without stdout while actively writing MKVs
+    DISC_OPEN_TIMEOUT: float = 120.0          # Max seconds without stdout while opening disc / analyzing DVD VM
+    MAX_DISC_OPEN_DURATION: float = 300.0     # Hard cap at 0.0% open phase with zero output even if stdout trickles
+    ACTIVE_RIP_TIMEOUT: float = 360.0         # Max seconds without stdout while actively writing MKVs
+    HEAVY_OPEN_STAGES: tuple[str, ...] = (
+        "decrypting",
+        "analyzing seamless",
+        "seamless segment",
+        "complex multiplex",
+    )
+    HEAVY_DISC_OPEN_TIMEOUT: float = 240.0       # Quiet stdout grace during CSS decryption / seamless analysis
+    HEAVY_MAX_DISC_OPEN_DURATION: float = 600.0  # Hard cap (10 min) for legitimate heavy DVD/BD open phases
+
+    @classmethod
+    def _is_heavy_open_stage(cls, op_name: str) -> bool:
+        """Returns True when MakeMKV is in a known long-running decryption or seamless-segment scan stage."""
+        op_l = (op_name or "").lower()
+        return any(tok in op_l for tok in cls.HEAVY_OPEN_STAGES)
 
     def __init__(self, makemkvcon_bin: str = "makemkvcon", sdf_stop: str = ""):
         self.makemkvcon_bin = makemkvcon_bin
@@ -236,6 +250,9 @@ class MakeMKVRipper:
         last_eta: Optional[int] = None
         last_file_bytes = 0
         last_read_bytes = 0
+        last_write_bytes = 0
+        last_wchar = 0
+        heavy_stage_io_seeded = False
         last_growth_time = time.monotonic()
         last_progress_tick = time.monotonic()
         title_discovered = False
@@ -297,14 +314,41 @@ class MakeMKVRipper:
             logger.warning("%s", log_msg)
             raise RuntimeError(err_msg)
 
+        def _read_proc_io() -> tuple[int, int, int]:
+            """Reads Linux /proc/<pid>/io counters (read_bytes, write_bytes, wchar)."""
+            if not proc.pid:
+                return 0, 0, 0
+            r_bytes = 0
+            w_bytes = 0
+            w_char = 0
+            try:
+                io_path = Path(f"/proc/{proc.pid}/io")
+                if io_path.exists():
+                    with open(io_path) as io_f:
+                        for l in io_f:
+                            if l.startswith("read_bytes:"):
+                                r_bytes = int(l.split()[1])
+                            elif l.startswith("write_bytes:"):
+                                w_bytes = int(l.split()[1])
+                            elif l.startswith("wchar:"):
+                                w_char = int(l.split()[1])
+            except Exception:
+                pass
+            return r_bytes, w_bytes, w_char
+
         def _check_open_phase_timeout(now_mono: float) -> None:
             if is_saving_titles or total_progress != 0.0 or ripped_files:
                 return
-            if (now_mono - open_phase_start) >= self.MAX_DISC_OPEN_DURATION and _output_mkv_bytes() == 0:
+            max_open_dur = (
+                self.HEAVY_MAX_DISC_OPEN_DURATION
+                if self._is_heavy_open_stage(current_op)
+                else self.MAX_DISC_OPEN_DURATION
+            )
+            if (now_mono - open_phase_start) >= max_open_dur and _output_mkv_bytes() == 0:
                 _abort_stalled(
-                    f"MakeMKV stalled on {device}: Opening disc exceeded {int(self.MAX_DISC_OPEN_DURATION)}s at 0.0% "
+                    f"MakeMKV stalled on {device}: Opening disc exceeded {int(max_open_dur)}s at 0.0% "
                     f"during '{current_op}' with no titles written. Terminating process.",
-                    f"MakeMKV stalled on {device}: Opening disc exceeded {int(self.MAX_DISC_OPEN_DURATION)}s at 0.0% "
+                    f"MakeMKV stalled on {device}: Opening disc exceeded {int(max_open_dur)}s at 0.0% "
                     f"during '{current_op}' with no titles written. The disc may have read errors or copy protection.",
                 )
 
@@ -314,7 +358,14 @@ class MakeMKVRipper:
             assert proc.stdout is not None
             while True:
                 # Dynamic timeout based on phase
-                timeout = self.DISC_OPEN_TIMEOUT if total_progress == 0.0 and not ripped_files else self.ACTIVE_RIP_TIMEOUT
+                if total_progress == 0.0 and not ripped_files:
+                    timeout = (
+                        self.HEAVY_DISC_OPEN_TIMEOUT
+                        if self._is_heavy_open_stage(current_op)
+                        else self.DISC_OPEN_TIMEOUT
+                    )
+                else:
+                    timeout = self.ACTIVE_RIP_TIMEOUT
                 try:
                     line_bytes = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout)
                 except asyncio.TimeoutError:
@@ -323,18 +374,8 @@ class MakeMKVRipper:
                         now_mono = time.monotonic()
                         _check_open_phase_timeout(now_mono)
 
-                        # Check actual block I/O read_bytes (not rchar, which counts startup binary/library reads)
-                        curr_read_bytes = 0
-                        try:
-                            io_path = Path(f"/proc/{proc.pid}/io")
-                            if io_path.exists():
-                                with open(io_path) as io_f:
-                                    for l in io_f:
-                                        if l.startswith("read_bytes:"):
-                                            curr_read_bytes = int(l.split()[1])
-                                            break
-                        except Exception:
-                            pass
+                        # Check actual block I/O read_bytes (and write_bytes/wchar during heavy SG_IO decryption)
+                        curr_read_bytes, curr_write_bytes, curr_wchar = _read_proc_io()
 
                         if curr_read_bytes >= last_read_bytes + (1024 * 1024):
                             last_read_bytes = curr_read_bytes
@@ -342,9 +383,28 @@ class MakeMKVRipper:
                             mb_read = curr_read_bytes // (1024 * 1024)
                             logger.info("MakeMKV stdout quiet on %s but actively reading disc sectors (%d MB read). Continuing rip...",
                                         device, mb_read)
-                            _notify_progress(0.0, f"Scanning disc structure ({mb_read} MB read)...", None)
+                            scan_label = (
+                                f"Scanning disc structure ({mb_read} MB read)..."
+                                if current_op.lower() in ("opening disc", "")
+                                else f"{current_op} ({mb_read} MB read)..."
+                            )
+                            _notify_progress(0.0, scan_label, None)
                             continue
-                        elif curr_file_bytes > last_file_bytes:
+                        elif self._is_heavy_open_stage(current_op):
+                            delta_w = max(curr_write_bytes - last_write_bytes, curr_wchar - last_wchar)
+                            if delta_w >= (64 * 1024):
+                                last_write_bytes = max(last_write_bytes, curr_write_bytes)
+                                last_wchar = max(last_wchar, curr_wchar)
+                                last_growth_time = now_mono
+                                logger.info(
+                                    "MakeMKV stdout quiet on %s during '%s' but actively processing (+%d KB state I/O). Continuing rip...",
+                                    device,
+                                    current_op,
+                                    delta_w // 1024,
+                                )
+                                _notify_progress(0.0, f"{current_op} (active)...", None)
+                                continue
+                        if curr_file_bytes > last_file_bytes:
                             last_file_bytes = curr_file_bytes
                             last_growth_time = now_mono
                             logger.info("MakeMKV stdout quiet on %s but files actively growing (%d MB written). Continuing rip...",
@@ -437,6 +497,9 @@ class MakeMKVRipper:
                     if len(parts) >= 3:
                         current_op = parts[2].strip('"')
                         op_lower = current_op.lower()
+                        if self._is_heavy_open_stage(current_op) and not heavy_stage_io_seeded:
+                            _, last_write_bytes, last_wchar = _read_proc_io()
+                            heavy_stage_io_seeded = True
                         if ("saving" in op_lower or "copy" in op_lower or "mkv" in op_lower) and not is_saving_titles:
                             is_saving_titles = True
                             rip_start_time = None

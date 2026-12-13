@@ -928,6 +928,89 @@ def test_idle_eject_close_and_pipeline_clear_stale_cancel_flag(tmp_path):
     assert ripper.is_cancelled(dev) is False
 
 
+def test_pipeline_open_timeout_retry_preserves_speed_and_labels_attempt(tmp_path):
+    import asyncio
+    from contextlib import ExitStack
+    from unittest.mock import AsyncMock, patch
+    from backend.api import main as api_main
+    from backend.api.schemas import DriveInfo
+    from backend.core.ripper import MakeMKVRipper
+    from backend.services.pipeline import run_disc_pipeline
+
+    dev = "/dev/sr0"
+    ripper = MakeMKVRipper()
+    drv = DriveInfo(
+        device_path=dev,
+        state=DriveState.EMPTY.value,
+        disc_label="REGULAR_SHOW_S1D1",
+        disc_type="DVD",
+    )
+    mock_mkv = tmp_path / "title_t00.mkv"
+    mock_mkv.write_bytes(b"\x00" * 1024)
+
+    attempt_counter = [0]
+    speed_calls: list[int] = []
+    ws_events: list[tuple[str, dict]] = []
+
+    async def fake_rip_disc(*, progress_callback=None, **_kwargs):
+        attempt_counter[0] += 1
+        if attempt_counter[0] == 1:
+            raise RuntimeError(
+                f"MakeMKV stalled on {dev}: Opening disc exceeded 600s at 0.0% "
+                "during 'Analyzing seamless segments' with no titles written."
+            )
+        if progress_callback:
+            progress_callback(0.0, "Analyzing seamless segments (120 MB read)...", None)
+        return [mock_mkv]
+
+    async def capture_ws(event, payload):
+        if event == "job_progress":
+            ws_events.append((event, payload))
+
+    def capture_spawn(coro, **_kw):
+        if asyncio.iscoroutine(coro):
+            return asyncio.get_running_loop().create_task(coro)
+        return None
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(api_main, "ripper", ripper))
+        stack.enter_context(patch.object(api_main, "active_pipeline_drives", set()))
+        stack.enter_context(patch.object(api_main, "_is_drive_ejected", return_value=False))
+        stack.enter_context(patch.object(api_main.settings, "staging_dir", tmp_path))
+        stack.enter_context(patch.object(api_main.settings, "max_read_speed", 0))
+        stack.enter_context(patch.object(api_main.drive_manager, "_drives", {dev: drv}))
+        stack.enter_context(patch.object(api_main.drive_manager, "get_disc_fingerprint", return_value="fp-rs1"))
+        stack.enter_context(patch.object(api_main.drive_manager, "lock_tray", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "unlock_tray", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "set_drive_busy"))
+        stack.enter_context(patch.object(api_main.drive_manager, "ensure_dvd_region", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "set_drive_read_speed", side_effect=lambda _d, s: speed_calls.append(s) or True))
+        stack.enter_context(patch.object(api_main.drive_manager, "record_completed_disc"))
+        stack.enter_context(patch.object(api_main.drive_manager, "unlock_and_eject", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "clear_drive_error"))
+        stack.enter_context(patch.object(api_main.metadata_fetcher, "clean_disc_title", return_value=("Regular Show", 1, 1)))
+        stack.enter_context(patch("backend.services.pipeline._check_pre_rip_animated", new=AsyncMock(return_value=True)))
+        stack.enter_context(patch("backend.services.pipeline.process_ripped_tracks", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "create_job", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "update_job", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "record_drive_rip_result", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "get_staged_tracks", new=AsyncMock(return_value=[])))
+        stack.enter_context(patch.object(api_main, "emit_log", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main, "broadcast_ws", side_effect=capture_ws))
+        stack.enter_context(patch.object(ripper, "rip_disc", side_effect=fake_rip_disc))
+        stack.enter_context(patch("backend.services.pipeline.asyncio.sleep", new=AsyncMock()))
+        stack.enter_context(patch("backend.services.pipeline.spawn", side_effect=capture_spawn))
+        asyncio.run(run_disc_pipeline("REGULAR_SHOW_S1D1", "DVD", dev))
+
+    assert attempt_counter[0] == 2
+    # Attempt 1 (0), Attempt 2 open-timeout retry (0, NOT throttled to 8x), post-rip reset (0), finally (0)
+    assert all(s == 0 for s in speed_calls), f"Expected no speed throttling on open timeout, got {speed_calls}"
+    assert any(
+        p.get("operation") == "Attempt 2/3: Analyzing seamless segments (120 MB read)..."
+        for _ev, p in ws_events
+    )
+
+
 
 
 
