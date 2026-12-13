@@ -120,10 +120,10 @@ class MakeMKVRipper:
                     return True
         return False
 
-    async def get_disc_info(self, device: str = "/dev/sr0") -> dict:
+    async def get_disc_info(self, device: str = "/dev/sr0", min_length_seconds: int = 120) -> dict:
         """Runs makemkvcon info to inspect titles, track lengths, and chapter markers."""
         binary = self._resolve_binary()
-        cmd = [binary, "-r", "--noscan", "info", f"dev:{device}", "--minlength=120"]
+        cmd = [binary, "-r", "--noscan", "info", f"dev:{device}", f"--minlength={int(min_length_seconds)}"]
         logger.info("Executing: %s", " ".join(cmd))
 
         async with self._launch_lock:
@@ -136,7 +136,7 @@ class MakeMKVRipper:
             await asyncio.sleep(0.5)
 
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45.0)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=180.0)
         except asyncio.TimeoutError:
             try:
                 proc.kill()
@@ -147,7 +147,6 @@ class MakeMKVRipper:
                 logger.warning("MakeMKV info timed out due to scrambled sector errors on %s", device)
 
         titles = []
-        current_title = {}
         disc_title = "Unknown Disc"
 
         for line in stdout.decode("utf-8", errors="ignore").splitlines():
@@ -164,16 +163,24 @@ class MakeMKVRipper:
                     val = parts[3].strip('"')
 
                     if len(titles) <= t_idx:
-                        titles.extend([{}] * (t_idx - len(titles) + 1))
+                        titles.extend([{} for _ in range(t_idx - len(titles) + 1)])
 
+                    titles[t_idx]["index"] = t_idx
                     if code == 2:  # Title name
                         titles[t_idx]["name"] = val
                     elif code == 9:  # Duration (HH:MM:SS)
                         titles[t_idx]["duration"] = val
+                        m_dur = re.match(r'^(\d+):(\d+)(?::(\d+))?$', val)
+                        if m_dur:
+                            if m_dur.group(3) is not None:
+                                dur_s = int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + int(m_dur.group(3))
+                            else:
+                                dur_s = int(m_dur.group(1)) * 60 + int(m_dur.group(2))
+                            titles[t_idx]["duration_seconds"] = dur_s
                     elif code == 10:  # File size
                         titles[t_idx]["size"] = val
                     elif code == 8:  # Chapter count
-                        titles[t_idx]["chapters"] = val
+                        titles[t_idx]["chapters"] = int(val) if val.isdigit() else val
                     elif code == 16:  # Source playlist / stream (e.g. 00800.mpls)
                         titles[t_idx]["source_file"] = val
                     elif code == 26:  # Segment map (e.g. 1,2,5)
@@ -196,16 +203,19 @@ class MakeMKVRipper:
         min_length_seconds: int = 120,
         progress_callback: Optional[Callable[..., None]] = None,
         disc_type: Optional[str] = None,
-        on_disc_title: Optional[Callable[[str], None]] = None
+        on_disc_title: Optional[Callable[[str], None]] = None,
+        title_spec: str = "all",
     ) -> list[Path]:
         """
-        Rips all valid titles from optical disc to output_dir with an isolated process per drive.
+        Rips selected or all valid titles from optical disc to output_dir with an isolated process per drive.
         Emits progress (0.0 to 100.0), operation strings, ETA, and live optical read speed via progress_callback.
         Monitors for hardware CSS authentication errors and process hangs.
         """
         output_dir.mkdir(parents=True, exist_ok=True)
         self._cancelled_devices.discard(device)
         binary = self._resolve_binary()
+        spec = str(title_spec or "all").strip() or "all"
+        is_selective = spec.lower() != "all"
         cmd = [
             binary,
             "-r",
@@ -214,7 +224,7 @@ class MakeMKVRipper:
             f"--minlength={min_length_seconds}",
             "mkv",
             f"dev:{device}",
-            "all",
+            spec,
             str(output_dir)
         ]
         logger.info("Starting MakeMKV rip on %s: %s", device, " ".join(cmd))
@@ -684,21 +694,29 @@ class MakeMKVRipper:
 
         if makemkv_title_meta:
             try:
-                file_by_idx = {track_sort_key(f): f.name for f in actual_files}
+                sidecar_path = output_dir / MAKEMKV_META_FILENAME
                 meta_by_filename: dict[str, dict] = {}
+                if is_selective and sidecar_path.exists():
+                    try:
+                        loaded = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            meta_by_filename.update(loaded)
+                    except Exception:
+                        pass
+                file_by_idx = {track_sort_key(f): f.name for f in actual_files}
                 for t_idx, meta in makemkv_title_meta.items():
                     fname = meta.get("filename") or file_by_idx.get(t_idx)
                     if fname:
                         meta_by_filename[fname] = {"title_idx": t_idx, **meta}
                 if meta_by_filename:
-                    (output_dir / MAKEMKV_META_FILENAME).write_text(
+                    sidecar_path.write_text(
                         json.dumps(meta_by_filename, indent=2),
                         encoding="utf-8",
                     )
             except Exception as meta_err:
                 logger.debug("Could not write MakeMKV metadata sidecar in %s: %s", output_dir, meta_err)
         # Check for failures or incomplete extractions
-        has_missing = (total_qualifying_titles > 0 and len(actual_files) < total_qualifying_titles)
+        has_missing = (not is_selective and total_qualifying_titles > 0 and len(actual_files) < total_qualifying_titles)
         has_failures = (failed_title_count > 0)
         is_empty = (len(actual_files) == 0)
 

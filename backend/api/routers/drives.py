@@ -432,6 +432,112 @@ async def update_drive_label(req: DriveLabelUpdateRequest):
     return {"status": "ok", "device_path": req.device_path, "tray_label": cleaned_label}
 
 
+@router.get("/api/drive/titles")
+async def scan_drive_titles(device_path: Optional[str] = None):
+    """Scans titles on an inserted optical disc so the user can choose specific titles to rip."""
+    api = _api()
+    dev = device_path or api.drive_manager.device_path
+    drive = api.drive_manager.get_drive(dev)
+
+    if dev in api.active_pipeline_drives or (drive and drive.state == DriveState.BUSY.value):
+        raise HTTPException(status_code=409, detail=f"Optical drive {dev} is currently busy ripping.")
+
+    state = DriveState(drive.state) if drive else None
+    label = drive.disc_label if drive else None
+    dtype = drive.disc_type if drive else None
+
+    if not drive or state != DriveState.DISC_DETECTED or not label:
+        st, lbl, dt = api.drive_manager.get_hardware_status(dev)
+        if st != DriveState.DISC_DETECTED or not lbl:
+            raise HTTPException(status_code=400, detail=f"No disc detected in optical drive {dev}.")
+        label = lbl
+        dtype = dt
+
+    dtype_norm = (dtype or "DVD").upper()
+    min_sec = getattr(api.settings, "min_title_length_seconds", 120)
+
+    titles: list[dict] = []
+    if dtype_norm in ("BD", "4K", "BLURAY", "UHD"):
+        backend = "makemkv"
+        info = await api.ripper.get_disc_info(dev, min_length_seconds=min_sec)
+        for idx, t in enumerate(info.get("titles") or []):
+            t_index = t.get("index")
+            if t_index is None:
+                t_index = idx
+            dur_s = int(t.get("duration_seconds") or 0)
+            if not dur_s and t.get("duration"):
+                m_dur = re.match(r'^(\d+):(\d+)(?::(\d+))?$', str(t["duration"]))
+                if m_dur:
+                    if m_dur.group(3) is not None:
+                        dur_s = int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + int(m_dur.group(3))
+                    else:
+                        dur_s = int(m_dur.group(1)) * 60 + int(m_dur.group(2))
+            ch_val = t.get("chapters")
+            try:
+                chapters_int = int(ch_val) if ch_val is not None else None
+            except (TypeError, ValueError):
+                chapters_int = None
+            titles.append({
+                "index": int(t_index),
+                "name": t.get("name") or f"Title {t_index}",
+                "duration_seconds": dur_s,
+                "chapters": chapters_int,
+                "size": t.get("size"),
+                "source_file": t.get("source_file"),
+                "filename": t.get("filename"),
+                "is_play_all": False,
+            })
+    else:
+        backend = "handbrake"
+        api.drive_manager.ensure_dvd_region(dev, 1)
+        scanned = await api.transcoder.scan_dvd_titles(
+            dev,
+            min_duration_sec=min_sec,
+            force_no_dvdnav=True,
+            disc_type=dtype,
+        )
+        for t in scanned:
+            if t.get("index") is None:
+                continue
+            titles.append({
+                "index": int(t["index"]),
+                "name": t.get("name") or f"Title {t['index']}",
+                "duration_seconds": int(t.get("duration_seconds") or 0),
+                "chapters": t.get("chapters"),
+                "audio_tracks": t.get("audio_tracks"),
+                "subtitle_tracks": t.get("subtitle_tracks"),
+                "no_dvdnav": bool(t.get("no_dvdnav", True)),
+                "is_play_all": False,
+            })
+
+    # Annotate likely TV 'Play All' compilation titles so users can skip them easily
+    if len(titles) >= 3:
+        durs = sorted(t["duration_seconds"] for t in titles if t["duration_seconds"] > 0)
+        if len(durs) >= 3:
+            max_dur = durs[-1]
+            others = durs[:-1]
+            median_other = others[len(others) // 2]
+            if max_dur >= max(2400, median_other * 2.5):
+                sum_others = sum(others)
+                ep_cluster = [d for d in others if median_other > 0 and abs(d - median_other) <= 0.35 * median_other]
+                sum_eps = sum(ep_cluster) if len(ep_cluster) >= 2 else 0
+                matches_all = sum_others > 0 and abs(max_dur - sum_others) <= 0.15 * sum_others
+                matches_eps = sum_eps > 0 and abs(max_dur - sum_eps) <= 0.15 * sum_eps
+                if matches_all or matches_eps:
+                    for t in titles:
+                        if t["duration_seconds"] == max_dur:
+                            t["is_play_all"] = True
+                            break
+
+    return {
+        "device_path": dev,
+        "disc_label": label,
+        "disc_type": dtype or "DVD",
+        "backend": backend,
+        "titles": titles,
+    }
+
+
 @router.post("/api/rip/start")
 async def manual_start_rip(background_tasks: BackgroundTasks, req: Optional[DriveActionRequest] = None):
     api = _api()
@@ -449,11 +555,26 @@ async def manual_start_rip(background_tasks: BackgroundTasks, req: Optional[Driv
         label = lbl
         dtype = dt
 
+    selected_titles = req.selected_titles if req else None
+    title_backend = req.title_backend if req else None
+
     api.drive_manager.clear_drive_error(dev)
     api.drive_manager.set_already_ripped(dev, False, None)
     api.drive_manager.set_drive_busy(dev, True)
-    background_tasks.add_task(api.run_disc_pipeline, label, dtype or "DVD", dev)
-    return {"status": "started", "disc_label": label, "device_path": dev}
+    background_tasks.add_task(
+        api.run_disc_pipeline,
+        label,
+        dtype or "DVD",
+        dev,
+        selected_titles=selected_titles,
+        title_backend=title_backend,
+    )
+    return {
+        "status": "started",
+        "disc_label": label,
+        "device_path": dev,
+        "selected_titles": selected_titles,
+    }
 
 
 def _force_kill_processes(names: tuple[str, ...]) -> None:

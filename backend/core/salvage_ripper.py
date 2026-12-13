@@ -19,7 +19,7 @@ class HandBrakeSalvageRipper:
 
     @staticmethod
     def _is_bluray_disc(disc_type: Optional[str]) -> bool:
-        return (disc_type or "").strip().upper() in {"BD", "BLURAY", "UHD"}
+        return (disc_type or "").strip().upper() in {"BD", "BLURAY", "UHD", "4K"}
 
     async def scan_dvd_titles(
         self,
@@ -79,6 +79,9 @@ class HandBrakeSalvageRipper:
                                     "index": t.get("Index"),
                                     "duration_seconds": dur_sec,
                                     "name": t.get("Name", f"Title {t.get('Index')}"),
+                                    "chapters": len(t.get("ChapterList") or []),
+                                    "audio_tracks": len(t.get("AudioList") or []),
+                                    "subtitle_tracks": len(t.get("SubtitleList") or []),
                                     "no_dvdnav": bool(use_no_dvdnav and not is_bd),
                                 })
                     except Exception as e:
@@ -341,7 +344,7 @@ class HandBrakeSalvageRipper:
             # Quality verification: Check for physical read corruption and truncation
             if out_file.exists() and out_file.stat().st_size > 10 * 1024 * 1024:
                 expected_dur = t.get("duration_seconds", 0)
-                if expected_dur > 0 and (sector_read_errors > 10 or returncode != 0):
+                if sector_read_errors > 10 or returncode != 0:
                     try:
                         probe_proc = await asyncio.create_subprocess_exec(
                             "ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -349,15 +352,12 @@ class HandBrakeSalvageRipper:
                             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                         )
                         p_stdout, _ = await probe_proc.communicate()
-                        actual_dur = float(p_stdout.decode().strip() or 0)
-                        is_truncated = actual_dur > 0 and actual_dur < (expected_dur * 0.85)
-                        is_unreadable_exit = returncode != 0 and actual_dur <= 0
+                        raw_dur = p_stdout.decode().strip()
+                        actual_dur = float(raw_dur) if raw_dur and raw_dur.upper() != "N/A" else 0.0
+                        is_truncated = expected_dur > 0 and actual_dur > 0 and actual_dur < (expected_dur * 0.85)
+                        is_unreadable_exit = actual_dur <= 0
                         if is_truncated or is_unreadable_exit:
-                            if out_file.exists():
-                                try:
-                                    out_file.unlink()
-                                except Exception:
-                                    pass
+                            out_file.unlink(missing_ok=True)
                             err_msg = (
                                 f"Physical optical read error on {device}: {sector_read_errors} unreadable sectors. "
                                 f"Output truncated to {int(actual_dur)}s (authored {expected_dur}s). Disc may be scratched or dirty."
@@ -367,6 +367,7 @@ class HandBrakeSalvageRipper:
                                 continue
                             raise RuntimeError(err_msg)
                     except (ValueError, RuntimeError):
+                        out_file.unlink(missing_ok=True)
                         if ignore_title_errors:
                             logger.warning("Skipping salvage title %d on %s due to verification error", t_idx, device)
                             continue
@@ -376,6 +377,7 @@ class HandBrakeSalvageRipper:
 
                 ripped_files.append(out_file)
             elif ignore_title_errors:
+                out_file.unlink(missing_ok=True)
                 logger.warning(
                     "HandBrake salvage produced no valid file for title %d on %s (%s). Continuing remaining titles.",
                     t_idx, device, out_file.name,

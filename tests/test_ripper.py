@@ -905,5 +905,60 @@ async def test_ripper_decrypting_stage_tracks_state_io_while_opening_disc_still_
     proc_open.kill.assert_called_once()
 
 
+@pytest.mark.asyncio
+async def test_ripper_selective_title_spec_and_disc_info_enrichment(tmp_path):
+    ripper = MakeMKVRipper()
+
+    info_stdout = (
+        b'CINFO:2,0,"REGULAR_SHOW"\n'
+        b'TINFO:2,2,0,"Episode 2"\n'
+        b'TINFO:2,8,0,"3"\n'
+        b'TINFO:2,9,0,"0:11:21"\n'
+        b'TINFO:2,10,0,"350 MB"\n'
+    )
+    info_proc = AsyncMock()
+    info_proc.communicate = AsyncMock(return_value=(info_stdout, b""))
+
+    rip_proc = AsyncMock()
+    rip_proc.pid = 77710
+    rip_proc.returncode = None
+    rip_proc.stdout.readline = AsyncMock(
+        side_effect=[
+            b'TCOUNT:17\n',
+            b'PRGC:5028,0,"Saving to MKV file"\n',
+            b'Saving to title_t03.mkv\n',
+            b'',
+        ]
+    )
+
+    async def wait_ok():
+        rip_proc.returncode = 0
+        return 0
+
+    rip_proc.wait = wait_ok
+    out_dir = tmp_path / "sel"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "title_t03.mkv").write_bytes(b"ok")
+
+    cmds: list[list[str]] = []
+
+    async def fake_exec(*args, **_kwargs):
+        cmds.append(list(args))
+        return info_proc if "info" in args else rip_proc
+
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec), \
+         patch("asyncio.sleep", AsyncMock()), \
+         patch("backend.core.ripper.MakeMKVRipper._resolve_binary", return_value="makemkvcon"):
+        info = await ripper.get_disc_info("/dev/sr7", min_length_seconds=300)
+        saved = await ripper.rip_disc("/dev/sr7", out_dir, min_length_seconds=300, title_spec="3")
+
+    assert "--minlength=300" in cmds[0]
+    assert info["titles"][0]["index"] == 2
+    assert info["titles"][0]["duration_seconds"] == 681
+    assert info["titles"][0]["chapters"] == 3
+    assert "3" in cmds[1] and "all" not in cmds[1]
+    assert [p.name for p in saved] == ["title_t03.mkv"]
+
+
 
 

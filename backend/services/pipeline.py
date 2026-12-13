@@ -452,10 +452,17 @@ async def _validate_or_salvage_boxset_rip(
     return ripped_files
 
 
-async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Optional[str] = None):
+async def run_disc_pipeline(
+    disc_label: str,
+    disc_type: str,
+    device_path: Optional[str] = None,
+    selected_titles: Optional[list[int]] = None,
+    title_backend: Optional[str] = None,
+):
     """Full end-to-end ingestion pipeline: Rip -> Transcode -> Gemini Match -> Export/Stage."""
     api = _api()
     dev = device_path or api.drive_manager.device_path
+    selected_list = [int(t) for t in selected_titles] if selected_titles else None
     if dev in api.active_pipeline_drives:
         logger.warning("[%s] Pipeline already running for this drive. Skipping duplicate request.", dev)
         return
@@ -700,16 +707,65 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
                     api.drive_manager.ensure_dvd_region(dev, 1)
 
                 try:
-                    if rip_attempt == 1:
-                        await api.emit_log(f"[{dev}] Starting MakeMKV extraction for '{disc_label}'...", "info")
-                    ripped_files = await api.ripper.rip_disc(
-                        device=dev,
-                        output_dir=raw_output_dir,
-                        min_length_seconds=min_sec,
-                        progress_callback=rip_progress,
-                        disc_type=disc_type,
-                        on_disc_title=handle_discovered_disc_title,
-                    )
+                    if selected_list:
+                        if rip_attempt == 1:
+                            await api.emit_log(
+                                f"[{dev}] Selective rip requested for '{disc_label}': {len(selected_list)} title(s) ({selected_list}).",
+                                "info",
+                            )
+                        use_hb = (title_backend == "handbrake") or (
+                            title_backend is None and (disc_type or "").upper() == "DVD"
+                        )
+                        if use_hb:
+                            disc_profile, show_hint_prof = await _resolve_extraction_profile()
+                            target_titles = [
+                                {
+                                    "index": idx,
+                                    "output_name": f"selected_t{idx:02d}.mkv",
+                                    "no_dvdnav": True,
+                                }
+                                for idx in selected_list
+                            ]
+                            ripped_files = await api.transcoder.rip_dvd_titles(
+                                device=dev,
+                                output_dir=raw_output_dir,
+                                preset=disc_profile.preset,
+                                min_duration_sec=min_sec,
+                                progress_callback=lambda p, op, eta: rip_progress(p, op, eta),
+                                quality=getattr(api.settings, "handbrake_quality", disc_profile.quality),
+                                series_hint=show_hint_prof,
+                                profile=disc_profile,
+                                include_commentary=getattr(api.settings, "include_commentary_tracks", False),
+                                target_titles=target_titles,
+                                disc_type=disc_type,
+                            )
+                            salvaged_filenames.update(p.name for p in ripped_files)
+                        else:
+                            collected_paths: dict[Path, Path] = {}
+                            for t_idx in selected_list:
+                                batch = await api.ripper.rip_disc(
+                                    device=dev,
+                                    output_dir=raw_output_dir,
+                                    min_length_seconds=min_sec,
+                                    progress_callback=rip_progress,
+                                    disc_type=disc_type,
+                                    on_disc_title=handle_discovered_disc_title,
+                                    title_spec=str(t_idx),
+                                )
+                                for f in batch:
+                                    collected_paths[f.resolve()] = f
+                            ripped_files = list(collected_paths.values())
+                    else:
+                        if rip_attempt == 1:
+                            await api.emit_log(f"[{dev}] Starting MakeMKV extraction for '{disc_label}'...", "info")
+                        ripped_files = await api.ripper.rip_disc(
+                            device=dev,
+                            output_dir=raw_output_dir,
+                            min_length_seconds=min_sec,
+                            progress_callback=rip_progress,
+                            disc_type=disc_type,
+                            on_disc_title=handle_discovered_disc_title,
+                        )
                 except Exception as makemkv_err:
                     if isinstance(makemkv_err, RipCancelledError):
                         raise makemkv_err
@@ -842,20 +898,21 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
                 else:
                     raise last_extract_err
 
-        # Validate extracted track count against box set profile (with marathon / HandBrake salvage fallback)
-        ripped_files = await _validate_or_salvage_boxset_rip(
-            dev=dev,
-            disc_label=disc_label,
-            disc_type=disc_type,
-            raw_output_dir=raw_output_dir,
-            ripped_files=ripped_files,
-            salvaged_filenames=salvaged_filenames,
-            resolve_profile_fn=_resolve_extraction_profile,
-            progress_callback=lambda p, op, eta: rip_progress(p, op, eta),
-            emit_log_fn=api.emit_log,
-            is_drive_ejected_fn=api._is_drive_ejected,
-            disc_fingerprint=disc_fingerprint,
-        )
+        # Validate extracted track count against box set profile (unless ripping a user-selected subset)
+        if not selected_list:
+            ripped_files = await _validate_or_salvage_boxset_rip(
+                dev=dev,
+                disc_label=disc_label,
+                disc_type=disc_type,
+                raw_output_dir=raw_output_dir,
+                ripped_files=ripped_files,
+                salvaged_filenames=salvaged_filenames,
+                resolve_profile_fn=_resolve_extraction_profile,
+                progress_callback=lambda p, op, eta: rip_progress(p, op, eta),
+                emit_log_fn=api.emit_log,
+                is_drive_ejected_fn=api._is_drive_ejected,
+                disc_fingerprint=disc_fingerprint,
+            )
 
         await api.emit_log(
             f"[{dev}] Raw optical extraction complete: extracted {len(ripped_files)} track(s) for '{disc_label}'.",
@@ -888,16 +945,17 @@ async def run_disc_pipeline(disc_label: str, disc_type: str, device_path: Option
         # Reset optical drive read speed to configured max_read_speed
         api.drive_manager.set_drive_read_speed(dev, getattr(api.settings, "max_read_speed", 0))
 
-        # Record physical disc fingerprint so auto-closing trays never re-rip the same disc
-        show_hint_done, _, _ = api.metadata_fetcher.clean_disc_title(disc_label)
-        api.drive_manager.record_completed_disc(
-            dev,
-            disc_label,
-            job_id=job_id,
-            track_count=len(ripped_files),
-            canonical_show=show_hint_done,
-            fingerprint=disc_fingerprint,
-        )
+        # Record physical disc fingerprint for full-disc rips so auto-closing trays never re-rip the same disc
+        if not selected_list:
+            show_hint_done, _, _ = api.metadata_fetcher.clean_disc_title(disc_label)
+            api.drive_manager.record_completed_disc(
+                dev,
+                disc_label,
+                job_id=job_id,
+                track_count=len(ripped_files),
+                canonical_show=show_hint_done,
+                fingerprint=disc_fingerprint,
+            )
 
         # Optical rip complete: free drive bay IMMEDIATELY and eject so user can change discs!
         api.drive_manager.set_drive_busy(dev, False)

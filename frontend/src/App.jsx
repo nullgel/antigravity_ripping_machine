@@ -617,12 +617,16 @@ export default function App() {
     }
   };
 
-  const handleStartRip = async (devicePath, force = false) => {
+  const handleStartRip = async (devicePath, force = false, selectedTitles = null, titleBackend = null) => {
     const drive = drives.find(d => d.device_path === devicePath);
     const label = drive?.disc_label || 'Disc';
-    addLog(`Triggering ${force ? 'force re-rip' : 'rip'} for ${label} on ${devicePath}...`, 'ai');
+    const hasSubset = Array.isArray(selectedTitles) && selectedTitles.length > 0;
+    const actionDesc = hasSubset
+      ? `selective rip (${selectedTitles.length} title(s): ${selectedTitles.join(', ')})`
+      : (force ? 'force re-rip' : 'rip');
+    addLog(`Triggering ${actionDesc} for ${label} on ${devicePath}...`, 'ai');
     try {
-      const res = await startRipApi(devicePath, force);
+      const res = await startRipApi(devicePath, force, selectedTitles, titleBackend);
       if (!res.ok) {
         const err = await res.json();
         addLog(`Rip start failed: ${err.detail}`, 'error');

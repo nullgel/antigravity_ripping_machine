@@ -59,7 +59,15 @@ export const refreshDrivesApi = () => fetch('/api/drives/refresh', { method: 'PO
 export const ejectDriveApi = (devicePath) => postJson('/api/drive/eject', { device_path: devicePath });
 export const closeTrayApi = (devicePath) => postJson('/api/drive/close', { device_path: devicePath });
 export const cleanDriveApi = (devicePath) => postJson('/api/drive/clean', { device_path: devicePath });
-export const startRipApi = (devicePath, force = false) => postJson('/api/rip/start', { device_path: devicePath, force });
+export const getDriveTitlesApi = (devicePath) => fetch(`/api/drive/titles?device_path=${encodeURIComponent(devicePath)}`);
+export const startRipApi = (devicePath, force = false, selectedTitles = null, titleBackend = null) =>
+  postJson('/api/rip/start', {
+    device_path: devicePath,
+    force,
+    ...(selectedTitles && selectedTitles.length > 0
+      ? { selected_titles: selectedTitles, title_backend: titleBackend }
+      : {}),
+  });
 export const retryDriveApi = (devicePath) => postJson('/api/drive/retry', { device_path: devicePath });
 export const ignoreDriveApi = (devicePath) => postJson('/api/drive/ignore', { device_path: devicePath });
 export const allowSeriesReripApi = (seriesName) => postJson('/api/series/allow-rerip', { series: [seriesName], allowed: true });

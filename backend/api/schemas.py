@@ -59,6 +59,8 @@ class DriveStatusResponse(BaseModel):
 class DriveActionRequest(BaseModel):
     device_path: Optional[str] = None
     force: bool = False
+    selected_titles: Optional[list[int]] = None
+    title_backend: Optional[str] = None
 
 
 class DriveRecentJob(BaseModel):

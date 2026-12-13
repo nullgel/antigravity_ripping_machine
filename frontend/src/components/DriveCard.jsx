@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Disc, Play, Loader2, HardDrive, RotateCcw, CheckCircle, CheckCircle2, AlertCircle, Tv, ChevronRight } from 'lucide-react';
+import { Disc, Play, Loader2, HardDrive, RotateCcw, CheckCircle, CheckCircle2, AlertCircle, Tv, ChevronRight, ListChecks } from 'lucide-react';
 import OpticalDiscIcon, { EmptyDiscIcon, EjectedTrayIcon, DiscErrorIcon, AlreadyRippedDiscIcon, NoDriveIcon } from './icons/OpticalDiscIcon';
 import ProfileSelectModal from './ProfileSelectModal';
 import DriveStatsModal from './DriveStatsModal';
+import TitleSelectModal from './TitleSelectModal';
 import { formatEta } from '../utils/formatters';
 
 function EjectIcon({ className = "w-4 h-4" }) {
@@ -90,6 +91,7 @@ export default function DriveCard({ drive, driveStatus, activeJob, latestJob, on
   const currentDrive = drive || driveStatus || { state: 'empty', device_path: '/dev/sr0' };
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
   const [isStatsModalOpen, setIsStatsModalOpen] = useState(false);
+  const [isTitleModalOpen, setIsTitleModalOpen] = useState(false);
   const [isEditingLabel, setIsEditingLabel] = useState(false);
   const [labelInput, setLabelInput] = useState(currentDrive.tray_label || '');
   const [isSavingLabel, setIsSavingLabel] = useState(false);
@@ -497,22 +499,33 @@ export default function DriveCard({ drive, driveStatus, activeJob, latestJob, on
               )}
 
               {currentDrive.state === 'disc_detected' && !isBusy && !currentDrive.already_ripped && !hasError && (
-                <button
-                  onClick={() => onStartRip && onStartRip(currentDrive.device_path)}
-                  className={`flex items-center space-x-1 px-2.5 py-1 text-xs font-semibold rounded-lg text-white transition shadow-sm ${
-                    is4K
-                      ? 'bg-sky-600 hover:bg-sky-500 shadow-sky-500/20'
-                      : isBd
-                      ? 'bg-blue-600 hover:bg-blue-500 shadow-blue-500/20'
-                      : isDvd
-                      ? 'bg-purple-600 hover:bg-purple-500 shadow-purple-500/20'
-                      : 'bg-brand-600 hover:bg-brand-500 shadow-brand-500/20'
-                  }`}
-                  title="Start ripping this disc"
-                >
-                  <Play className="w-3.5 h-3.5 fill-current" />
-                  <span>Rip</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setIsTitleModalOpen(true)}
+                    className="flex items-center space-x-1 px-2.5 py-1 text-xs font-medium rounded-lg bg-surface-950 hover:bg-slate-800 text-slate-200 border border-slate-700/80 transition"
+                    title="Scan and choose specific titles to rip"
+                  >
+                    <ListChecks className="w-3.5 h-3.5" />
+                    <span>Titles</span>
+                  </button>
+                  <button
+                    onClick={() => onStartRip && onStartRip(currentDrive.device_path)}
+                    className={`flex items-center space-x-1 px-2.5 py-1 text-xs font-semibold rounded-lg text-white transition shadow-sm ${
+                      is4K
+                        ? 'bg-sky-600 hover:bg-sky-500 shadow-sky-500/20'
+                        : isBd
+                        ? 'bg-blue-600 hover:bg-blue-500 shadow-blue-500/20'
+                        : isDvd
+                        ? 'bg-purple-600 hover:bg-purple-500 shadow-purple-500/20'
+                        : 'bg-brand-600 hover:bg-brand-500 shadow-brand-500/20'
+                    }`}
+                    title="Start ripping this disc"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    <span>Rip</span>
+                  </button>
+                </>
               )}
 
               {currentDrive.state === 'tray_open' ? (
@@ -729,6 +742,15 @@ export default function DriveCard({ drive, driveStatus, activeJob, latestJob, on
                 <RotateCcw className="w-3.5 h-3.5 text-slate-300" />
                 <span>Re-rip</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setIsTitleModalOpen(true)}
+                className="h-8 flex items-center space-x-1.5 px-2.5 text-xs font-medium rounded-lg bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 transition shadow-sm"
+                title="Choose specific titles or episodes to rip from this disc"
+              >
+                <ListChecks className="w-3.5 h-3.5 text-slate-300" />
+                <span>Titles</span>
+              </button>
               {currentDrive.already_ripped_info?.canonical_show && onAllowSeriesRerip && (
                 <button
                   type="button"
@@ -822,6 +844,14 @@ export default function DriveCard({ drive, driveStatus, activeJob, latestJob, on
           onClose={() => setIsStatsModalOpen(false)}
           drive={currentDrive}
           activeJob={activeJob}
+        />
+      )}
+      {isTitleModalOpen && (
+        <TitleSelectModal
+          isOpen={isTitleModalOpen}
+          onClose={() => setIsTitleModalOpen(false)}
+          drive={currentDrive}
+          onStartSelectedRip={onStartRip}
         />
       )}
     </div>

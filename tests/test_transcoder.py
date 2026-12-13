@@ -1678,6 +1678,39 @@ def test_smart_audio_selection_avoids_commentary_and_preserves_51_mixdown(tmp_pa
     assert cmd_remote[cmd_remote.index("--mixdown") + 1] == "5point1"
 
 
+@pytest.mark.asyncio
+async def test_salvage_ripper_unlinks_unreadable_na_duration_file(tmp_path):
+    tx = HandBrakeTranscoder()
+    out_dir = tmp_path / "salvage"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target_mkv = out_dir / "salvaged_t04.mkv"
+
+    async def fake_exec(*args, **_kwargs):
+        proc = AsyncMock()
+        if str(args[0]) == "ffprobe":
+            proc.communicate = AsyncMock(return_value=(b"N/A\n", b""))
+            proc.returncode = 0
+            return proc
+        # HandBrake salvage encode leaves a truncated >10MB file with nonzero exit
+        target_mkv.write_bytes(b"\x00" * (11 * 1024 * 1024))
+        proc.stdout.readline = AsyncMock(side_effect=[b""])
+        proc.wait = AsyncMock(return_value=2)
+        proc.returncode = 2
+        return proc
+
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec), \
+         patch.object(tx, "_resolve_binary", return_value="HandBrakeCLI"):
+        saved = await tx.rip_dvd_titles(
+            "/dev/sr3",
+            out_dir,
+            target_titles=[{"index": 4, "duration_seconds": 681, "output_name": "salvaged_t04.mkv", "no_dvdnav": True}],
+            ignore_title_errors=True,
+        )
+
+    assert saved == []
+    assert not target_mkv.exists()
+
+
 
 
 

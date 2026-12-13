@@ -1011,6 +1011,147 @@ def test_pipeline_open_timeout_retry_preserves_speed_and_labels_attempt(tmp_path
     )
 
 
+def test_scan_drive_titles_endpoint_for_dvd_and_bluray():
+    from unittest.mock import AsyncMock
+    from fastapi.testclient import TestClient
+    from backend.api import main as api_main
+    from backend.api.main import app, drive_manager, ripper, transcoder
+    from backend.api.schemas import DriveInfo
+
+    client = TestClient(app)
+
+    # 1. DVD uses HandBrake scan_dvd_titles and detects Play All even with extra featurettes
+    dvd_drv = DriveInfo(
+        device_path="/dev/sr3",
+        state=DriveState.DISC_DETECTED.value,
+        disc_label="REGULAR_SHOW_S1D1",
+        disc_type="DVD",
+    )
+    scanned_dvd = [
+        {"index": 1, "name": "Title 1", "duration_seconds": 8163, "chapters": 12, "no_dvdnav": True},
+        {"index": 2, "name": "Title 2", "duration_seconds": 680, "chapters": 3, "no_dvdnav": True},
+        {"index": 3, "name": "Title 3", "duration_seconds": 681, "chapters": 3, "no_dvdnav": True},
+        {"index": 4, "name": "Title 4", "duration_seconds": 681, "chapters": 3, "no_dvdnav": True},
+        {"index": 5, "name": "Title 5", "duration_seconds": 680, "chapters": 3, "no_dvdnav": True},
+        {"index": 6, "name": "Title 6", "duration_seconds": 681, "chapters": 3, "no_dvdnav": True},
+        {"index": 7, "name": "Title 7", "duration_seconds": 679, "chapters": 3, "no_dvdnav": True},
+        {"index": 8, "name": "Title 8", "duration_seconds": 682, "chapters": 3, "no_dvdnav": True},
+        {"index": 9, "name": "Title 9", "duration_seconds": 681, "chapters": 3, "no_dvdnav": True},
+        {"index": 10, "name": "Title 10", "duration_seconds": 679, "chapters": 3, "no_dvdnav": True},
+        {"index": 11, "name": "Title 11", "duration_seconds": 680, "chapters": 3, "no_dvdnav": True},
+        {"index": 12, "name": "Title 12", "duration_seconds": 680, "chapters": 3, "no_dvdnav": True},
+        {"index": 13, "name": "Title 13", "duration_seconds": 680, "chapters": 3, "no_dvdnav": True},
+        {"index": 17, "name": "Title 17", "duration_seconds": 478, "chapters": 1, "no_dvdnav": True},
+    ]
+    with patch.object(api_main, "active_pipeline_drives", set()), \
+         patch.object(drive_manager, "_drives", {"/dev/sr3": dvd_drv}), \
+         patch.object(drive_manager, "ensure_dvd_region", return_value=True), \
+         patch.object(transcoder, "scan_dvd_titles", new=AsyncMock(return_value=scanned_dvd)):
+        res = client.get("/api/drive/titles?device_path=/dev/sr3")
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["backend"] == "handbrake"
+    assert body["titles"][0]["is_play_all"] is True
+    assert all(t["is_play_all"] is False for t in body["titles"][1:])
+
+    # 2. Blu-ray uses MakeMKV get_disc_info
+    bd_drv = DriveInfo(
+        device_path="/dev/sr7",
+        state=DriveState.DISC_DETECTED.value,
+        disc_label="LEGEND_OF_ZORRO",
+        disc_type="BD",
+    )
+    bd_info = {
+        "titles": [
+            {"index": 0, "name": "Legend of Zorro", "duration_seconds": 7827, "chapters": 28, "size": "28.4 GB", "source_file": "00001.mpls"},
+            {"index": 1, "name": "Bonus", "duration_seconds": 2400, "chapters": 5, "size": "4.1 GB", "source_file": "00002.mpls"},
+        ]
+    }
+    with patch.object(api_main, "active_pipeline_drives", set()), \
+         patch.object(drive_manager, "_drives", {"/dev/sr7": bd_drv}), \
+         patch.object(ripper, "get_disc_info", new=AsyncMock(return_value=bd_info)):
+        res_bd = client.get("/api/drive/titles?device_path=/dev/sr7")
+
+    assert res_bd.status_code == 200
+    body_bd = res_bd.json()
+    assert body_bd["backend"] == "makemkv"
+    assert len(body_bd["titles"]) == 2
+    assert body_bd["titles"][0]["source_file"] == "00001.mpls"
+
+
+def test_pipeline_selective_titles_handbrake_skips_boxset_and_fingerprint(tmp_path):
+    import asyncio
+    from contextlib import ExitStack
+    from unittest.mock import AsyncMock, MagicMock
+    from backend.api import main as api_main
+    from backend.api.schemas import DriveInfo
+    from backend.core.ripper import MakeMKVRipper
+    from backend.services.pipeline import run_disc_pipeline
+
+    dev = "/dev/sr3"
+    ripper = MakeMKVRipper()
+    drv = DriveInfo(
+        device_path=dev,
+        state=DriveState.DISC_DETECTED.value,
+        disc_label="REGULAR SHOW SEASON 1 DISC 1",
+        disc_type="DVD",
+    )
+    selected_mkv = tmp_path / "raw" / "sel" / "selected_t04.mkv"
+    selected_mkv.parent.mkdir(parents=True, exist_ok=True)
+    selected_mkv.write_bytes(b"\x00" * 1024)
+
+    rip_disc_mock = AsyncMock()
+    hb_rip_mock = AsyncMock(return_value=[selected_mkv])
+    boxset_mock = AsyncMock()
+    record_fp_mock = MagicMock()
+    process_mock = AsyncMock()
+
+    def capture_spawn(coro, **_kw):
+        if asyncio.iscoroutine(coro):
+            return asyncio.get_running_loop().create_task(coro)
+        return None
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(api_main, "ripper", ripper))
+        stack.enter_context(patch.object(api_main, "active_pipeline_drives", set()))
+        stack.enter_context(patch.object(api_main, "_is_drive_ejected", return_value=False))
+        stack.enter_context(patch.object(api_main.settings, "staging_dir", tmp_path))
+        stack.enter_context(patch.object(api_main.settings, "max_read_speed", 0))
+        stack.enter_context(patch.object(api_main.drive_manager, "_drives", {dev: drv}))
+        stack.enter_context(patch.object(api_main.drive_manager, "get_disc_fingerprint", return_value="fp-rs1"))
+        stack.enter_context(patch.object(api_main.drive_manager, "lock_tray", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "unlock_tray", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "set_drive_busy"))
+        stack.enter_context(patch.object(api_main.drive_manager, "ensure_dvd_region", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "set_drive_read_speed", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "record_completed_disc", new=record_fp_mock))
+        stack.enter_context(patch.object(api_main.drive_manager, "unlock_and_eject", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "clear_drive_error"))
+        stack.enter_context(patch.object(api_main.metadata_fetcher, "clean_disc_title", return_value=("Regular Show", 1, 1)))
+        stack.enter_context(patch("backend.services.pipeline._check_pre_rip_animated", new=AsyncMock(return_value=True)))
+        stack.enter_context(patch("backend.services.pipeline._validate_or_salvage_boxset_rip", new=boxset_mock))
+        stack.enter_context(patch("backend.services.pipeline.process_ripped_tracks", new=process_mock))
+        stack.enter_context(patch.object(api_main.job_store, "create_job", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "update_job", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "record_drive_rip_result", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "get_staged_tracks", new=AsyncMock(return_value=[])))
+        stack.enter_context(patch.object(api_main, "emit_log", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main, "broadcast_ws", new=AsyncMock()))
+        stack.enter_context(patch.object(ripper, "rip_disc", new=rip_disc_mock))
+        stack.enter_context(patch.object(api_main.transcoder, "rip_dvd_titles", new=hb_rip_mock))
+        stack.enter_context(patch("backend.services.pipeline.spawn", side_effect=capture_spawn))
+        asyncio.run(run_disc_pipeline("REGULAR SHOW SEASON 1 DISC 1", "DVD", dev, selected_titles=[4], title_backend="handbrake"))
+
+    rip_disc_mock.assert_not_awaited()
+    hb_rip_mock.assert_awaited_once()
+    assert hb_rip_mock.call_args.kwargs["target_titles"] == [{"index": 4, "output_name": "selected_t04.mkv", "no_dvdnav": True}]
+    boxset_mock.assert_not_awaited()
+    record_fp_mock.assert_not_called()
+    process_mock.assert_awaited_once()
+    assert process_mock.call_args.kwargs["salvaged_filenames"] == {"selected_t04.mkv"}
+
+
 
 
 
