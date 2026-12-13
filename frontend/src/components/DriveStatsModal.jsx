@@ -130,6 +130,9 @@ export default function DriveStatsModal({
   const isBusy = drive.state === 'busy';
   const liveSpeedMult = drive.read_speed_multiplier || stats?.current_read_speed_mult;
   const liveSpeedMb = drive.read_speed_mb || stats?.current_read_speed_mb;
+  const hasActiveProgress = Boolean(activeJob && typeof activeJob.progress === 'number' && activeJob.progress > 0);
+  const isHandbrakeRip = Boolean(activeJob?.operation && /handbrake/i.test(activeJob.operation));
+  const showDiscScanAnimation = isBusy && !liveSpeedMult && !hasActiveProgress && !isHandbrakeRip;
 
   const totalRips = stats?.total_rips || 0;
   const successfulRips = stats?.successful_rips || 0;
@@ -295,7 +298,7 @@ export default function DriveStatsModal({
                 {isBusy ? (
                   <>
                     <OpticalDiscIcon className="w-6 h-6" isSpinning speedMultiplier={liveSpeedMult || 2.0} />
-                    {!liveSpeedMult && (
+                    {showDiscScanAnimation && (
                       <div
                         className="absolute inset-x-0 top-1/2 pointer-events-none animate-disc-scan"
                         aria-hidden="true"

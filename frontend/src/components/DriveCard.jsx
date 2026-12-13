@@ -202,6 +202,8 @@ export default function DriveCard({ drive, driveStatus, activeJob, latestJob, on
   }
 
   const hasRealProgress = Boolean(activeJob && typeof activeJob.progress === 'number' && activeJob.progress > 0);
+  const isHandbrakeRip = Boolean(activeJob?.operation && /handbrake/i.test(activeJob.operation));
+  const showDiscScanAnimation = isBusy && !effectiveSpeedX && !hasRealProgress && !isHandbrakeRip;
 
   // Auto-detect 3-second completion or abort state when rip finishes or disc is ejected
   const [justCompleted, setJustCompleted] = useState(false);
@@ -594,7 +596,7 @@ export default function DriveCard({ drive, driveStatus, activeJob, latestJob, on
                   isSpinning={isBusy}
                   speedMultiplier={effectiveSpeedX || 2.0}
                 />
-                {isBusy && !effectiveSpeedX && (
+                {showDiscScanAnimation && (
                   <div
                     className="absolute inset-x-0 top-1/2 pointer-events-none animate-disc-scan"
                     aria-hidden="true"
