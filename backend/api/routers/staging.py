@@ -21,6 +21,7 @@ from backend.api.schemas import (
     DiscardTrackRequest,
     IgnoreTranscodeTrackRequest,
     ReidentifyRequest,
+    RevertAiMatchRequest,
     SplitSegment,
     SplitTrackRequest,
     SplitTrackResponse,
@@ -30,6 +31,7 @@ from backend.api.schemas import (
 )
 from backend.intelligence.media_analyzer import summarize_probe_metadata
 from backend.services.pipeline import cleanup_track_staging_files
+from backend.services.reidentifier import revert_tracks_to_ai_match
 
 logger = logging.getLogger("agrm.api.staging")
 
@@ -202,6 +204,7 @@ async def ignore_transcode_track(req: IgnoreTranscodeTrackRequest):
         status="ignored",
         canonical_title=preserved_title,
         reasoning=req.reason or "Manually ignored from Transcoding Queue",
+        ai_match_snapshot=None,
     )
     cleanup_track_staging_files(
         staging_dir=api.settings.staging_dir,
@@ -1370,6 +1373,7 @@ async def bulk_assign_staging_tracks(req: BulkAssignRequest):
                     year=movie_year,
                     confidence=1.0,
                     status="staged",
+                    ai_matched=0,
                     reasoning=f"Manual Movie Assignment: Feature Film ({dur//60}m)",
                 )
             else:
@@ -1386,6 +1390,7 @@ async def bulk_assign_staging_tracks(req: BulkAssignRequest):
                     year=movie_year,
                     confidence=1.0,
                     status=status_val,
+                    ai_matched=0,
                     reasoning=f"Manual Movie Assignment: Bonus Extra ({dur//60}m)",
                 )
             updated_count += 1
@@ -1438,6 +1443,7 @@ async def bulk_assign_staging_tracks(req: BulkAssignRequest):
                 media_type="tv",
                 confidence=1.0,
                 status=status_val,
+                ai_matched=0,
                 reasoning=f"Manual bulk assignment: Bonus track ({dur//60}m)",
             )
             updated_count += 1
@@ -1457,6 +1463,7 @@ async def bulk_assign_staging_tracks(req: BulkAssignRequest):
                 media_type="tv",
                 confidence=1.0,
                 status="staged",
+                ai_matched=0,
                 reasoning=f"Manual bulk assignment: Double-length S{season:02d}E{curr_ep:02d}-E{curr_ep+1:02d} ({dur//60}m)",
             )
             curr_ep += 2
@@ -1475,6 +1482,7 @@ async def bulk_assign_staging_tracks(req: BulkAssignRequest):
             media_type="tv",
             confidence=1.0,
             status="staged",
+            ai_matched=0,
             reasoning=f"Manual bulk assignment: S{season:02d}E{curr_ep:02d} ({dur//60}m)",
         )
         curr_ep += 1
@@ -1517,3 +1525,12 @@ async def reidentify_staged(req: Optional[ReidentifyRequest] = None):
         )
     else:
         return await api.reidentify_all_staged_tracks(use_ai=use_ai, only_unmatched=only_unmatched)
+
+
+@router.post("/api/staging/revert-ai-match")
+async def revert_ai_match_endpoint(req: Optional[RevertAiMatchRequest] = None):
+    return await revert_tracks_to_ai_match(
+        track_id=req.track_id if req else None,
+        job_id=req.job_id if req else None,
+        disc_label=req.disc_label if req else None,
+    )

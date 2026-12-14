@@ -1,5 +1,5 @@
 import React from 'react';
-import { Sparkles, Check, ListOrdered, Clapperboard, Tv, X, Copy } from 'lucide-react';
+import { Sparkles, Check, ListOrdered, Clapperboard, Tv, X, Copy, RotateCcw } from 'lucide-react';
 import OpticalDiscIcon from '../icons/OpticalDiscIcon';
 import FilmCutIcon from '../icons/FilmCutIcon';
 import { DvdLogoIcon, BluRayLogoIcon, UltraHdLogoIcon } from '../icons/MediaFormatLogos';
@@ -39,6 +39,8 @@ export default function StagingDiscGroup({
   onSelectEpisodeFromDropdown,
   onToggleReasoning,
   onTriggerReidentify,
+  onRevertAiMatch,
+  isRevertingAi,
   onBulkAssign,
   onBulkAssignDisc,
   onOpenSplitModal,
@@ -57,6 +59,7 @@ export default function StagingDiscGroup({
   const season = firstTrack.canonical_season || 1;
   const year = firstTrack.year;
   const discDupCount = discTracks.filter(t => Boolean(duplicateMap?.[t.id])).length;
+  const discRevertableCount = discTracks.filter(t => Boolean(t.can_revert_ai_match)).length;
 
   const fmt = getDiscMediaFormat(firstTrack);
   const is4K = fmt === '4K';
@@ -342,6 +345,18 @@ export default function StagingDiscGroup({
                       </span>
                     </span>
                   </button>
+                  {onRevertAiMatch && discRevertableCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onRevertAiMatch({ discLabel: rawLabel, jobId: firstTrack.job_id })}
+                      disabled={isQueueBusy}
+                      className="h-8 relative flex items-center space-x-1 px-2.5 text-xs font-medium bg-violet-500/15 hover:bg-violet-500/25 text-violet-200 border border-violet-500/40 hover:border-violet-400/70 rounded-none first:rounded-l-lg last:rounded-r-lg transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
+                      title={`Restore ${discRevertableCount} track(s) on this disc back to saved Gemini AI match (0 API calls)`}
+                    >
+                      <RotateCcw className={`w-3.5 h-3.5 text-violet-300 shrink-0 ${isRevertingAi ? 'animate-spin' : ''}`} />
+                      <span>Revert AI ({discRevertableCount})</span>
+                    </button>
+                  )}
                 </>
               )}
             </div>
@@ -451,6 +466,18 @@ export default function StagingDiscGroup({
                         </span>
                       </span>
                     </button>
+                    {onRevertAiMatch && discRevertableCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => onRevertAiMatch({ discLabel: rawLabel, jobId: firstTrack.job_id })}
+                        disabled={isQueueBusy}
+                        className="h-8 relative flex items-center space-x-1 px-2.5 text-xs font-medium bg-violet-500/15 hover:bg-violet-500/25 text-violet-200 border border-violet-500/40 hover:border-violet-400/70 rounded-none first:rounded-l-lg last:rounded-r-lg transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
+                        title={`Restore ${discRevertableCount} track(s) on this disc back to saved Gemini AI match (0 API calls)`}
+                      >
+                        <RotateCcw className={`w-3.5 h-3.5 text-violet-300 shrink-0 ${isRevertingAi ? 'animate-spin' : ''}`} />
+                        <span>Revert AI ({discRevertableCount})</span>
+                      </button>
+                    )}
                   </>
                 )}
               </div>
@@ -516,6 +543,8 @@ export default function StagingDiscGroup({
               onSelectEpisodeFromDropdown={onSelectEpisodeFromDropdown}
               onToggleReasoning={onToggleReasoning}
               onTriggerReidentify={handleTrackReidentify}
+              onRevertAiMatch={onRevertAiMatch}
+              isRevertingAi={isRevertingAi}
               onDiscard={onDiscard}
               onRequestApprove={onRequestApprove}
               onOpenSplitModal={onOpenSplitModal ? () => onOpenSplitModal(track, discTracks) : undefined}

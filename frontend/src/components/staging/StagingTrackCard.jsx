@@ -1,6 +1,6 @@
 import React from 'react';
 import {
-  Sparkles, Check, Edit2, HelpCircle, ListOrdered, Trash2, Clapperboard, Tv, Folder, Save, X, AlertTriangle, Copy, Play
+  Sparkles, Check, Edit2, HelpCircle, ListOrdered, Trash2, Clapperboard, Tv, Folder, Save, X, AlertTriangle, Copy, Play, RotateCcw
 } from 'lucide-react';
 import FilmCutIcon from '../icons/FilmCutIcon';
 import ThumbnailScrubber from '../ThumbnailScrubber';
@@ -61,6 +61,8 @@ export default function StagingTrackCard({
   onSelectEpisodeFromDropdown,
   onToggleReasoning,
   onTriggerReidentify,
+  onRevertAiMatch,
+  isRevertingAi,
   onDiscard,
   onRequestApprove,
   onOpenSplitModal,
@@ -563,6 +565,18 @@ export default function StagingTrackCard({
                 <span>AI Match</span>
               </button>
             </div>
+          )}
+          {onRevertAiMatch && !isEditing && track.can_revert_ai_match && (
+            <button
+              type="button"
+              onClick={() => onRevertAiMatch({ trackId: track.id })}
+              disabled={isQueueBusy || isTrackExporting}
+              className="flex items-center space-x-1 px-2.5 py-1 text-[11px] font-medium bg-violet-500/15 hover:bg-violet-500/25 text-violet-200 border border-violet-500/40 hover:border-violet-400/70 rounded transition disabled:opacity-50 disabled:cursor-not-allowed"
+              title={track.ai_snapshot_summary ? `Revert to saved AI match: ${track.ai_snapshot_summary}` : 'Revert to saved Gemini AI match (0 API calls)'}
+            >
+              <RotateCcw className={`w-3.5 h-3.5 text-violet-300 shrink-0 ${isRevertingAi ? 'animate-spin' : ''}`} />
+              <span>Revert AI</span>
+            </button>
           )}
         </div>
 

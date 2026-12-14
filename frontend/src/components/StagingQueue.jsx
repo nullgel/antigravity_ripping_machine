@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Sparkles, CheckCheck, ListOrdered, Copy } from 'lucide-react';
+import { Sparkles, CheckCheck, ListOrdered, Copy, RotateCcw } from 'lucide-react';
 import MovieTicketIcon from './icons/MovieTicketIcon';
 import SplitTrackModal from './SplitTrackModal';
 import ApproveConfirmModal from './staging/ApproveConfirmModal';
@@ -24,6 +24,7 @@ export default function StagingQueue({
   tracks,
   onApprove,
   onReidentify,
+  onRevertAiMatch,
   onBulkAssign,
   onApproveAll,
   onDiscard,
@@ -39,6 +40,7 @@ export default function StagingQueue({
   const [editForms, setEditForms] = useState({});
   const [showReasoning, setShowReasoning] = useState({});
   const [internalIsReidentifying, setInternalIsReidentifying] = useState(false);
+  const [isRevertingAi, setIsRevertingAi] = useState(false);
   const [reidentifyingTarget, setReidentifyingTarget] = useState(null);
   const isReidentifying = Boolean(
     (externalIsReidentifying !== undefined ? externalIsReidentifying : internalIsReidentifying) ||
@@ -109,6 +111,16 @@ export default function StagingQueue({
     }
   };
 
+  const triggerRevertAiMatch = async (opts = {}) => {
+    if (!onRevertAiMatch) return;
+    setIsRevertingAi(true);
+    try {
+      await onRevertAiMatch(opts);
+    } finally {
+      setIsRevertingAi(false);
+    }
+  };
+
   if (!tracks || tracks.length === 0) {
     return (
       <section className="bg-surface-900/90 border border-slate-800/90 rounded-2xl p-5 shadow-xl backdrop-blur-sm space-y-4">
@@ -137,9 +149,10 @@ export default function StagingQueue({
   const { discs, jobsByLabel } = groupAndDeduplicateTracks(tracks);
   const allUniqueTracks = Object.values(discs).flatMap(list => list);
   const totalUniqueTracks = allUniqueTracks.length;
+  const revertableCount = allUniqueTracks.filter(t => Boolean(t.can_revert_ai_match)).length;
   const { duplicateMap, duplicateTrackCount, duplicateEpisodeCount } = computeDuplicateTracksMap(allUniqueTracks);
   const isAnyExporting = Boolean(isBulkApproving || (exportProgress && !exportProgress.is_complete));
-  const isQueueBusy = Boolean(isReidentifying || isAnyExporting);
+  const isQueueBusy = Boolean(isReidentifying || isRevertingAi || isAnyExporting);
   const isGlobalExporting = Boolean(
     bulkApproveScope?.type === 'all' ||
     (exportProgress && !exportProgress.disc_label && !exportProgress.job_id && !exportProgress.is_complete)
@@ -382,6 +395,18 @@ export default function StagingQueue({
         </div>
 
         <div className="flex items-center space-x-2.5">
+          {onRevertAiMatch && revertableCount > 0 && (
+            <button
+              type="button"
+              onClick={() => triggerRevertAiMatch({})}
+              disabled={isQueueBusy}
+              className="h-8 flex items-center justify-center space-x-1.5 px-3 text-xs font-medium rounded-lg bg-violet-500/15 hover:bg-violet-500/25 text-violet-200 border border-violet-500/40 hover:border-violet-400/70 transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
+              title={`Restore ${revertableCount} staged track(s) back to their saved Gemini AI match (0 API calls)`}
+            >
+              <RotateCcw className={`w-3.5 h-3.5 text-violet-300 shrink-0 ${isRevertingAi ? 'animate-spin' : ''}`} />
+              <span>{isRevertingAi ? 'Reverting...' : `Revert to AI Match (${revertableCount})`}</span>
+            </button>
+          )}
           <div className="inline-flex items-center -space-x-px rounded-lg shadow-sm">
             {onReidentify && (() => {
               const isGlobalScope = reidentifyingTarget
@@ -589,6 +614,8 @@ export default function StagingQueue({
               onSelectEpisodeFromDropdown={handleSelectEpisodeFromDropdown}
               onToggleReasoning={(tid) => setShowReasoning(prev => ({ ...prev, [tid]: !prev[tid] }))}
               onTriggerReidentify={triggerReidentify}
+              onRevertAiMatch={onRevertAiMatch ? triggerRevertAiMatch : undefined}
+              isRevertingAi={isRevertingAi}
               onBulkAssign={onBulkAssign}
               onBulkAssignDisc={handleBulkAssignDisc}
               onOpenSplitModal={(track, dTracks) => setSplittingDisc({ track, discTracks: dTracks })}
@@ -634,6 +661,7 @@ export default function StagingQueue({
         tracks={allUniqueTracks}
         discCount={Object.keys(discs).length}
         onClose={() => setIsAiMatchAllModalOpen(false)}
+        onRevertAiMatch={onRevertAiMatch ? () => triggerRevertAiMatch({}) : undefined}
         onConfirm={({ onlyUnmatched }) => {
           setIsAiMatchAllModalOpen(false);
           triggerReidentify({ scope: 'all', useAi: true, onlyUnmatched });

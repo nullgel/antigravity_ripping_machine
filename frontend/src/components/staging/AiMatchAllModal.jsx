@@ -1,15 +1,16 @@
 import React from 'react';
 import { createPortal } from 'react-dom';
-import { Sparkles, RefreshCw, X, CheckCircle2 } from 'lucide-react';
+import { Sparkles, RefreshCw, X, CheckCircle2, RotateCcw } from 'lucide-react';
 import { isTrackAiMatched } from '../../utils/stagingHelpers';
 
-export default function AiMatchAllModal({ isOpen, tracks = [], discCount = 0, onClose, onConfirm }) {
+export default function AiMatchAllModal({ isOpen, tracks = [], discCount = 0, onClose, onConfirm, onRevertAiMatch }) {
   if (!isOpen) return null;
 
   const totalCount = tracks.length;
   const unmatchedTracks = tracks.filter(t => !isTrackAiMatched(t));
   const unmatchedCount = unmatchedTracks.length;
   const alreadyMatchedCount = totalCount - unmatchedCount;
+  const revertableCount = tracks.filter(t => Boolean(t.can_revert_ai_match)).length;
   const unmatchedDiscCount = new Set(
     unmatchedTracks.map(t => t.job_id || t.disc_label || 'disc')
   ).size;
@@ -57,6 +58,31 @@ export default function AiMatchAllModal({ isOpen, tracks = [], discCount = 0, on
           </div>
 
           <div className="space-y-3">
+            {onRevertAiMatch && revertableCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onRevertAiMatch();
+                }}
+                className="w-full text-left p-4 rounded-xl border bg-violet-500/10 hover:bg-violet-500/20 border-violet-500/50 hover:border-violet-400/80 shadow-sm transition"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center space-x-2">
+                    <RotateCcw className="w-4 h-4 text-violet-300 shrink-0" />
+                    <span className="text-sm font-semibold text-white">Revert to Saved AI Match</span>
+                    <span className="pill-purple">0 API calls</span>
+                  </div>
+                  <span className="text-xs font-mono text-slate-300 shrink-0">
+                    {revertableCount} {revertableCount === 1 ? 'track' : 'tracks'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
+                  Instantly restores tracks overwritten by Catalog Match or manual edits back to their last saved Gemini AI match.
+                </p>
+              </button>
+            )}
+
             <button
               type="button"
               disabled={unmatchedCount === 0}

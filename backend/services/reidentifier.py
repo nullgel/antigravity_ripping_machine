@@ -7,6 +7,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 from backend.api.schemas import TrackResponse
+from backend.core.ai_snapshot import (
+    build_ai_match_snapshot,
+    parse_ai_match_snapshot,
+    track_differs_from_ai_snapshot,
+)
 from backend.intelligence.library_scanner import (
     format_library_episodes_summary,
     get_owned_episodes_for_show,
@@ -556,6 +561,7 @@ async def _apply_catalog_match(
         confidence=new_data["confidence"],
         reasoning=new_data["reasoning"],
         thumbnail_path=str(thumb_path) if thumb_path.exists() else None,
+        ai_matched=0,
         status=new_data["status"],
     )
     return new_data
@@ -1069,6 +1075,19 @@ async def _apply_validated_ai_results(
             lbl = disc_label_override if disc_label_override is not None else (t_orig.get("disc_label", "Unknown") if t_orig else "Unknown")
             changes.append(_build_change_entry(t_orig, tid, lbl, old_data, new_data, changed_fields))
 
+        ai_snapshot = build_ai_match_snapshot(
+            canonical_show=target_show,
+            canonical_season=target_season,
+            canonical_episode=target_episode,
+            canonical_title=target_title,
+            second_episode=target_second_episode,
+            second_title=target_second_title,
+            media_type=target_media_type,
+            year=target_year,
+            confidence=target_confidence,
+            reasoning=target_reasoning,
+            status=status_to_set,
+        )
         await api.job_store.update_track(
             tid,
             canonical_show=target_show,
@@ -1083,6 +1102,7 @@ async def _apply_validated_ai_results(
             reasoning=target_reasoning,
             thumbnail_path=str(thumb_path) if thumb_path.exists() else None,
             ai_matched=1,
+            ai_match_snapshot=ai_snapshot,
             status=status_to_set,
         )
         ep_str = _format_ep_log_tag(
@@ -1310,6 +1330,19 @@ async def reidentify_single_track(
                 if changed_fields:
                     changes.append(_build_change_entry(track, track_id, disc_label, old_data, new_data, changed_fields))
 
+                ai_snapshot = build_ai_match_snapshot(
+                    canonical_show=new_data["show"],
+                    canonical_season=new_data["season"],
+                    canonical_episode=new_data["episode"],
+                    canonical_title=new_data["title"],
+                    second_episode=new_data["second_episode"],
+                    second_title=new_data["second_title"],
+                    media_type=new_data["media_type"],
+                    year=new_data["year"],
+                    confidence=new_data["confidence"],
+                    reasoning=new_data["reasoning"],
+                    status=new_data["status"],
+                )
                 await api.job_store.update_track(
                     track_id,
                     canonical_show=new_data["show"],
@@ -1324,6 +1357,7 @@ async def reidentify_single_track(
                     reasoning=new_data["reasoning"],
                     thumbnail_path=str(thumb_path) if thumb_path.exists() else None,
                     ai_matched=1,
+                    ai_match_snapshot=ai_snapshot,
                     status=new_data["status"],
                 )
                 ep_str = _format_ep_log_tag(
@@ -1963,3 +1997,110 @@ async def reidentify_all_staged_tracks(
         progress_extra={"scope": "all", "job_id": None, "disc_label": None},
         summary_extra={"error": ai_error},
     )
+
+
+async def revert_tracks_to_ai_match(
+    track_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+    disc_label: Optional[str] = None,
+) -> dict:
+    """Restores tracks overwritten by Catalog Match or manual edits back to their saved Gemini AI match."""
+    api = _api()
+    base_select = """
+        SELECT t.*, j.disc_label, j.disc_type
+        FROM tracks t
+        JOIN jobs j ON t.job_id = j.id
+        WHERE t.ai_match_snapshot IS NOT NULL
+          AND t.ai_match_snapshot != ''
+    """
+    params: tuple[Any, ...] = ()
+    if track_id:
+        query = base_select + " AND t.id = ? AND t.status IN ('identified', 'staged', 'ignored')"
+        params = (track_id,)
+    elif job_id:
+        query = base_select + " AND t.job_id = ? AND t.status IN ('identified', 'staged', 'ignored')"
+        params = (job_id,)
+    elif disc_label:
+        query = base_select + " AND j.disc_label = ? AND t.status IN ('identified', 'staged', 'ignored')"
+        params = (disc_label,)
+    else:
+        query = (
+            base_select
+            + """ AND (
+                t.status IN ('identified', 'staged')
+                OR (
+                    t.status = 'ignored'
+                    AND t.job_id IN (
+                        SELECT DISTINCT job_id FROM tracks WHERE status IN ('identified', 'staged')
+                    )
+                )
+            )"""
+        )
+    query += " ORDER BY t.track_index ASC"
+
+    async with api.job_store.get_connection() as db:
+        async with db.execute(query, params) as cur:
+            candidates = [dict(r) for r in await cur.fetchall()]
+
+    changes: list[dict] = []
+    reverted_count = 0
+    for t in candidates:
+        snap = parse_ai_match_snapshot(t.get("ai_match_snapshot"))
+        if snap is None or not track_differs_from_ai_snapshot(t):
+            continue
+
+        tid = t["id"]
+        target_status = snap.get("status") or "staged"
+        old_data = _snapshot_track(t, include_media=True)
+        new_data = {
+            "show": snap.get("canonical_show"),
+            "season": snap.get("canonical_season"),
+            "episode": snap.get("canonical_episode"),
+            "title": snap.get("canonical_title"),
+            "second_episode": snap.get("second_episode"),
+            "second_title": snap.get("second_title"),
+            "media_type": (snap.get("media_type") or "tv").lower(),
+            "year": snap.get("year"),
+            "status": target_status,
+            "confidence": float(snap.get("confidence") or 0.0),
+            "reasoning": snap.get("reasoning") or "",
+        }
+        changed_fields = compute_track_changes(old_data, new_data)
+        if changed_fields:
+            changes.append(
+                _build_change_entry(t, tid, t.get("disc_label") or "Unknown", old_data, new_data, changed_fields)
+            )
+
+        await api.job_store.update_track(
+            tid,
+            canonical_show=new_data["show"],
+            canonical_season=new_data["season"],
+            canonical_episode=new_data["episode"],
+            canonical_title=new_data["title"],
+            second_episode=new_data["second_episode"],
+            second_title=new_data["second_title"],
+            media_type=new_data["media_type"],
+            year=new_data["year"],
+            confidence=new_data["confidence"],
+            reasoning=new_data["reasoning"],
+            status=target_status,
+            ai_matched=1,
+        )
+        reverted_count += 1
+
+    staged = await api.job_store.get_staged_tracks()
+    await api.broadcast_ws("staging_update", [TrackResponse(**tr).model_dump() for tr in staged])
+
+    if reverted_count > 0:
+        await api.emit_log(
+            f"Reverted {reverted_count} track(s) back to their saved Gemini AI match.",
+            "ai",
+        )
+
+    return {
+        "status": "reverted",
+        "mode": "revert_ai",
+        "reverted_count": reverted_count,
+        "total_checked": len(candidates),
+        "changes": changes,
+    }

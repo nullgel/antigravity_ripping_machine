@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from backend.api.schemas import DriveInfo, TrackResponse
+from backend.core.ai_snapshot import build_ai_match_snapshot
 from backend.core.drive_manager import DriveState
 from backend.core.ripper import MAKEMKV_META_FILENAME, PartialExtractionError, RipCancelledError
 from backend.core.tasks import spawn
@@ -2731,20 +2732,37 @@ async def process_ripped_tracks(
                         track_year = resolved_meta["year"]
 
                 if is_extra and api.settings.exclude_extras and not is_selective:
-                    await api.job_store.update_track(
-                        track_id,
-                        canonical_show=match_show,
-                        canonical_season=match_season,
-                        canonical_episode=None,
-                        canonical_title=match_title,
-                        media_type=match_media_type,
-                        year=track_year,
-                        status="ignored",
-                        confidence=match_confidence,
-                        reasoning=match_reasoning,
-                        thumbnail_path=str(thumb_path),
-                        ai_matched=1 if track_ai_matched else 0,
+                    ai_snapshot_ignored = (
+                        build_ai_match_snapshot(
+                            canonical_show=match_show,
+                            canonical_season=match_season,
+                            canonical_episode=None,
+                            canonical_title=match_title,
+                            media_type=match_media_type,
+                            year=track_year,
+                            confidence=match_confidence,
+                            reasoning=match_reasoning,
+                            status="ignored",
+                        )
+                        if track_ai_matched
+                        else None
                     )
+                    update_ignored_kwargs = {
+                        "canonical_show": match_show,
+                        "canonical_season": match_season,
+                        "canonical_episode": None,
+                        "canonical_title": match_title,
+                        "media_type": match_media_type,
+                        "year": track_year,
+                        "status": "ignored",
+                        "confidence": match_confidence,
+                        "reasoning": match_reasoning,
+                        "thumbnail_path": str(thumb_path),
+                        "ai_matched": 1 if track_ai_matched else 0,
+                    }
+                    if ai_snapshot_ignored is not None:
+                        update_ignored_kwargs["ai_match_snapshot"] = ai_snapshot_ignored
+                    await api.job_store.update_track(track_id, **update_ignored_kwargs)
                     await api.emit_log(
                         f"{dev_tag}Track {idx+1} is an Extra ('{match_title}') - Excluded from library as configured in settings.",
                         "info",
@@ -2755,23 +2773,42 @@ async def process_ripped_tracks(
                     salvage_note = "[HandBrake Read-Error Salvage] Ripped and transcoded directly from disc after MakeMKV read errors; inspect playback around potential damaged sectors."
                     match_reasoning = f"{salvage_note} {match_reasoning}".strip() if match_reasoning else salvage_note
 
-                await api.job_store.update_track(
-                    track_id,
-                    canonical_show=match_show,
-                    canonical_season=match_season,
-                    canonical_episode=match_episode,
-                    canonical_title=match_title,
-                    second_episode=second_ep,
-                    second_title=second_title,
-                    media_type=match_media_type,
-                    year=track_year,
-                    confidence=match_confidence,
-                    reasoning=match_reasoning,
-                    thumbnail_path=str(thumb_path),
-                    is_salvaged=1 if is_salvaged_track else 0,
-                    ai_matched=1 if track_ai_matched else 0,
-                    status="identified",
+                ai_snapshot_staged = (
+                    build_ai_match_snapshot(
+                        canonical_show=match_show,
+                        canonical_season=match_season,
+                        canonical_episode=match_episode,
+                        canonical_title=match_title,
+                        second_episode=second_ep,
+                        second_title=second_title,
+                        media_type=match_media_type,
+                        year=track_year,
+                        confidence=match_confidence,
+                        reasoning=match_reasoning,
+                        status="staged",
+                    )
+                    if track_ai_matched
+                    else None
                 )
+                update_staged_kwargs = {
+                    "canonical_show": match_show,
+                    "canonical_season": match_season,
+                    "canonical_episode": match_episode,
+                    "canonical_title": match_title,
+                    "second_episode": second_ep,
+                    "second_title": second_title,
+                    "media_type": match_media_type,
+                    "year": track_year,
+                    "confidence": match_confidence,
+                    "reasoning": match_reasoning,
+                    "thumbnail_path": str(thumb_path),
+                    "is_salvaged": 1 if is_salvaged_track else 0,
+                    "ai_matched": 1 if track_ai_matched else 0,
+                    "status": "identified",
+                }
+                if ai_snapshot_staged is not None:
+                    update_staged_kwargs["ai_match_snapshot"] = ai_snapshot_staged
+                await api.job_store.update_track(track_id, **update_staged_kwargs)
 
             dest = api.file_organizer.build_destination_path(
                 show_title=match_show,

@@ -31,6 +31,7 @@ import {
   approveTrackApi,
   discardTrackApi,
   reidentifyStagingApi,
+  revertAiMatchApi,
   bulkAssignStagingApi,
   updateTrackApi,
   approveAllStagingApi,
@@ -857,6 +858,23 @@ export default function App() {
     }
   };
 
+  const handleRevertAiMatch = async ({ trackId = null, jobId = null, discLabel = null } = {}) => {
+    try {
+      const res = await revertAiMatchApi({ track_id: trackId, job_id: jobId, disc_label: discLabel });
+      if (res.ok) {
+        const data = await res.json();
+        const revertedCount = data?.reverted_count ?? 0;
+        addLog(`Reverted ${revertedCount} track(s) back to saved AI match.`, 'ai');
+        refreshData();
+      } else {
+        const err = await res.json().catch(() => ({ detail: res.statusText }));
+        addLog(`Revert to AI match failed: ${err.detail}`, 'error');
+      }
+    } catch (err) {
+      addLog(`Revert to AI match error: ${err}`, 'error');
+    }
+  };
+
   const handleBulkAssign = async (assignData) => {
     if (assignData.media_type === 'movie') {
       addLog(`Configuring ${assignData.disc_label} as Movie ('${assignData.show_title || 'Movie'}')...`, 'ai');
@@ -1425,6 +1443,7 @@ export default function App() {
             onApprove={handleApprove}
             onDiscard={handleDiscard}
             onReidentify={handleReidentify}
+            onRevertAiMatch={handleRevertAiMatch}
             isReidentifying={isReidentifying || Boolean(reidentifyProgress && reidentifyProgress.is_active)}
             reidentifyProgress={reidentifyProgress}
             onBulkAssign={handleBulkAssign}

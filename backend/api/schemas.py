@@ -1,5 +1,11 @@
 from typing import Optional
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from backend.core.ai_snapshot import (
+    format_ai_snapshot_summary,
+    parse_ai_match_snapshot,
+    track_differs_from_ai_snapshot,
+)
 
 
 class DriveInfo(BaseModel):
@@ -150,6 +156,21 @@ class TrackResponse(BaseModel):
     subtitle_count: Optional[int] = None
     video_resolution: Optional[str] = None
     source_file: Optional[str] = None
+    has_ai_snapshot: bool = False
+    can_revert_ai_match: bool = False
+    ai_snapshot_summary: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _populate_ai_snapshot_fields(cls, data):
+        if isinstance(data, dict) and "ai_match_snapshot" in data:
+            data = dict(data)
+            snap = parse_ai_match_snapshot(data.get("ai_match_snapshot"))
+            if snap is not None:
+                data["has_ai_snapshot"] = True
+                data["can_revert_ai_match"] = track_differs_from_ai_snapshot(data)
+                data["ai_snapshot_summary"] = format_ai_snapshot_summary(snap)
+        return data
 
     @field_validator("is_salvaged", "ai_matched", mode="before")
     @classmethod
@@ -321,6 +342,12 @@ class ReidentifyRequest(BaseModel):
     use_ai: bool = False
     only_unmatched: Optional[bool] = None
     season_override: Optional[int] = None
+
+
+class RevertAiMatchRequest(BaseModel):
+    track_id: Optional[str] = None
+    job_id: Optional[str] = None
+    disc_label: Optional[str] = None
 
 
 class BulkAssignRequest(BaseModel):

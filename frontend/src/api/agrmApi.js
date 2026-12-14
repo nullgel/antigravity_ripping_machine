@@ -80,6 +80,7 @@ export const clearJobsApi = () => fetch('/api/jobs/clear', { method: 'POST' });
 export const approveTrackApi = (trackId, formOverrides) => postJson('/api/staging/approve', { track_id: trackId, ...(formOverrides || {}) });
 export const discardTrackApi = (trackId) => postJson('/api/staging/discard', { track_id: trackId });
 export const reidentifyStagingApi = (payload) => postJson('/api/staging/reidentify', payload);
+export const revertAiMatchApi = (payload = {}) => postJson('/api/staging/revert-ai-match', payload);
 export const bulkAssignStagingApi = (assignData) => postJson('/api/staging/bulk_assign', assignData);
 export const updateTrackApi = (trackId, updateData) => postJson('/api/staging/update', { track_id: trackId, ...updateData });
 export const approveAllStagingApi = (filter) => postJson('/api/staging/approve_all', filter || {});
