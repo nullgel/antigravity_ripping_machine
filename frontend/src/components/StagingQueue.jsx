@@ -4,6 +4,7 @@ import MovieTicketIcon from './icons/MovieTicketIcon';
 import SplitTrackModal from './SplitTrackModal';
 import ApproveConfirmModal from './staging/ApproveConfirmModal';
 import AiMatchAllModal from './staging/AiMatchAllModal';
+import CatalogMatchAllModal from './staging/CatalogMatchAllModal';
 import SeriesProgressCard from './staging/SeriesProgressCard';
 import StagingDiscGroup from './staging/StagingDiscGroup';
 import TrackPreviewModal from './staging/TrackPreviewModal';
@@ -54,6 +55,7 @@ export default function StagingQueue({
   const [previewTrack, setPreviewTrack] = useState(null);
   const [confirmApproveModal, setConfirmApproveModal] = useState(null);
   const [isAiMatchAllModalOpen, setIsAiMatchAllModalOpen] = useState(false);
+  const [isCatalogMatchAllModalOpen, setIsCatalogMatchAllModalOpen] = useState(false);
   const [showDuplicatesOnly, setShowDuplicatesOnly] = useState(false);
   const [seriesProgress, setSeriesProgress] = useState([]);
   const frozenTracksRef = React.useRef({});
@@ -412,7 +414,7 @@ export default function StagingQueue({
               return (
                 <>
                   <button
-                    onClick={() => triggerReidentify({ scope: 'all', useAi: false })}
+                    onClick={() => setIsCatalogMatchAllModalOpen(true)}
                     disabled={isCatalogMatching || isQueueBusy}
                     className="h-8 relative overflow-hidden flex items-center justify-center space-x-1.5 px-3 text-xs font-medium first:rounded-l-lg last:rounded-r-lg rounded-none bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 transition shadow-sm min-w-[130px] disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
                     title="Re-run deterministic TVMaze catalog matching across all staged discs (0 API calls, free local catalog)"
@@ -635,6 +637,17 @@ export default function StagingQueue({
         onConfirm={({ onlyUnmatched }) => {
           setIsAiMatchAllModalOpen(false);
           triggerReidentify({ scope: 'all', useAi: true, onlyUnmatched });
+        }}
+      />
+
+      <CatalogMatchAllModal
+        isOpen={isCatalogMatchAllModalOpen}
+        tracks={allUniqueTracks}
+        discCount={Object.keys(discs).length}
+        onClose={() => setIsCatalogMatchAllModalOpen(false)}
+        onConfirm={() => {
+          setIsCatalogMatchAllModalOpen(false);
+          triggerReidentify({ scope: 'all', useAi: false });
         }}
       />
     </section>
