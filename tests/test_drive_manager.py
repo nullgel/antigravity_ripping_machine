@@ -1166,6 +1166,189 @@ def test_pipeline_selective_titles_handbrake_skips_boxset_and_fingerprint(tmp_pa
     record_fp_mock.assert_not_called()
     process_mock.assert_awaited_once()
     assert process_mock.call_args.kwargs["salvaged_filenames"] == {"selected_t04.mkv"}
+    assert process_mock.call_args.kwargs["is_selective"] is True
+
+
+def test_scan_drive_titles_hba_dvd_routes_to_makemkv_and_fallback():
+    from unittest.mock import AsyncMock
+    from fastapi.testclient import TestClient
+    from backend.api import main as api_main
+    from backend.api.main import app, drive_manager, ripper, transcoder
+    from backend.api.schemas import DriveInfo
+
+    client = TestClient(app)
+    hba_drv = DriveInfo(
+        device_path="/dev/sr5",
+        state=DriveState.DISC_DETECTED.value,
+        disc_label="REGULAR_SHOW_SEASON_4_DISC_2",
+        disc_type="DVD",
+    )
+    mkv_info = {
+        "titles": [
+            {"index": 0, "name": "Play All", "duration_seconds": 2737, "chapters": 12, "size": "4.8 GB", "filename": "E1_t00.mkv"},
+            {"index": 3, "name": "Title 4", "duration_seconds": 684, "chapters": 0, "size": "424 MB", "filename": "C3_t03.mkv"},
+            {"index": 4, "name": "Title 5", "duration_seconds": 685, "chapters": 0, "size": "425 MB", "filename": "C4_t04.mkv"},
+            {"index": 11, "name": "Title 12", "duration_seconds": 684, "chapters": 0, "size": "424 MB", "filename": "D5_t11.mkv"},
+            {"index": 12, "name": "Title 13", "duration_seconds": 684, "chapters": 0, "size": "424 MB", "filename": "D6_t12.mkv"},
+        ]
+    }
+    fast_scan = AsyncMock(return_value=[{"index": 1, "name": "Title 1", "duration_seconds": 684, "chapters": 0}])
+
+    with patch.object(api_main, "active_pipeline_drives", set()), \
+         patch.object(drive_manager, "_drives", {"/dev/sr5": hba_drv}), \
+         patch.object(transcoder.salvage_ripper, "_needs_scsi_css_unlock", return_value=True), \
+         patch.object(ripper, "get_disc_info", new=AsyncMock(return_value=mkv_info)), \
+         patch.object(transcoder, "scan_dvd_titles_fast", new=fast_scan):
+        res = client.get("/api/drive/titles?device_path=/dev/sr5")
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["backend"] == "makemkv"
+    fast_scan.assert_not_awaited()
+    assert [t["filename"] for t in body["titles"]] == ["E1_t00.mkv", "C3_t03.mkv", "C4_t04.mkv", "D5_t11.mkv", "D6_t12.mkv"]
+    assert body["titles"][0]["is_play_all"] is True
+
+    # Falls back to lsdvd/handbrake if MakeMKV returns no titles
+    with patch.object(api_main, "active_pipeline_drives", set()), \
+         patch.object(drive_manager, "_drives", {"/dev/sr5": hba_drv}), \
+         patch.object(transcoder.salvage_ripper, "_needs_scsi_css_unlock", return_value=True), \
+         patch.object(ripper, "get_disc_info", new=AsyncMock(return_value={"titles": []})), \
+         patch.object(transcoder, "scan_dvd_titles_fast", new=fast_scan):
+        res_fb = client.get("/api/drive/titles?device_path=/dev/sr5")
+
+    assert res_fb.status_code == 200
+    assert res_fb.json()["backend"] == "handbrake"
+    fast_scan.assert_awaited_once()
+
+
+def test_pipeline_selective_hba_dvd_uses_makemkv_and_preserves_selected_tracks(tmp_path):
+    import asyncio
+    from contextlib import ExitStack
+    from unittest.mock import AsyncMock, MagicMock
+    from backend.api import main as api_main
+    from backend.api.schemas import DriveInfo
+    from backend.core.ripper import MakeMKVRipper
+    from backend.services.pipeline import process_ripped_tracks, run_disc_pipeline
+
+    dev = "/dev/sr5"
+    ripper = MakeMKVRipper()
+    drv = DriveInfo(
+        device_path=dev,
+        state=DriveState.DISC_DETECTED.value,
+        disc_label="REGULAR_SHOW_SEASON_4_DISC_2",
+        disc_type="DVD",
+    )
+    sel_dir = tmp_path / "raw" / "hba_sel"
+    sel_dir.mkdir(parents=True, exist_ok=True)
+    f_c3 = sel_dir / "C3_t03.mkv"
+    f_c4 = sel_dir / "C4_t04.mkv"
+    f_d6 = sel_dir / "D6_t12.mkv"
+    for fp in (f_c3, f_c4, f_d6):
+        fp.write_bytes(b"\x00" * 1024)
+
+    async def fake_rip_disc(**kwargs):
+        return [{"3": f_c3, "4": f_c4, "12": f_d6}[kwargs["title_spec"]]]
+
+    rip_disc_mock = AsyncMock(side_effect=fake_rip_disc)
+    hb_rip_mock = AsyncMock()
+    process_mock = AsyncMock()
+
+    def capture_spawn(coro, **_kw):
+        if asyncio.iscoroutine(coro):
+            return asyncio.get_running_loop().create_task(coro)
+        return None
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(api_main, "ripper", ripper))
+        stack.enter_context(patch.object(api_main, "active_pipeline_drives", set()))
+        stack.enter_context(patch.object(api_main, "_is_drive_ejected", return_value=False))
+        stack.enter_context(patch.object(api_main.settings, "staging_dir", tmp_path))
+        stack.enter_context(patch.object(api_main.settings, "max_read_speed", 0))
+        stack.enter_context(patch.object(api_main.drive_manager, "_drives", {dev: drv}))
+        stack.enter_context(patch.object(api_main.drive_manager, "get_disc_fingerprint", return_value="fp-rs4d2"))
+        stack.enter_context(patch.object(api_main.drive_manager, "lock_tray", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "unlock_tray", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "set_drive_busy"))
+        stack.enter_context(patch.object(api_main.drive_manager, "ensure_dvd_region", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "set_drive_read_speed", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "record_completed_disc", new=MagicMock()))
+        stack.enter_context(patch.object(api_main.drive_manager, "unlock_and_eject", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "clear_drive_error"))
+        stack.enter_context(patch.object(api_main.metadata_fetcher, "clean_disc_title", return_value=("Regular Show", 4, 2)))
+        stack.enter_context(patch("backend.services.pipeline._check_pre_rip_animated", new=AsyncMock(return_value=True)))
+        stack.enter_context(patch("backend.services.pipeline.process_ripped_tracks", new=process_mock))
+        stack.enter_context(patch.object(api_main.job_store, "create_job", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "update_job", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "record_drive_rip_result", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "get_staged_tracks", new=AsyncMock(return_value=[])))
+        stack.enter_context(patch.object(api_main, "emit_log", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main, "broadcast_ws", new=AsyncMock()))
+        stack.enter_context(patch.object(ripper, "rip_disc", new=rip_disc_mock))
+        stack.enter_context(patch.object(api_main.transcoder, "rip_dvd_titles", new=hb_rip_mock))
+        stack.enter_context(patch.object(api_main.transcoder.salvage_ripper, "_needs_scsi_css_unlock", return_value=True))
+        stack.enter_context(patch("backend.services.pipeline.spawn", side_effect=capture_spawn))
+        asyncio.run(run_disc_pipeline("REGULAR_SHOW_SEASON_4_DISC_2", "DVD", dev, selected_titles=[3, 4, 12], title_backend=None))
+
+    hb_rip_mock.assert_not_awaited()
+    assert [c.kwargs["title_spec"] for c in rip_disc_mock.call_args_list] == ["3", "4", "12"]
+    assert process_mock.call_args.kwargs["is_selective"] is True
+
+    # Verify process_ripped_tracks(..., is_selective=True) stages all selected files even if flagged as dup cut / extra
+    from backend.core.job_store import JobStore
+
+    async def verify_selective_staging():
+        job_id = "sel_preserve_1"
+        raw_dir = tmp_path / "raw" / "sel_preserve_1_RS4D2"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("C3_t03.mkv", "C4_t04.mkv", "D6_t12.mkv"):
+            (raw_dir / name).write_bytes(b"\x00" * 1024)
+        local_store = JobStore(tmp_path / "sel_preserve.db")
+        await local_store.init_db()
+        await local_store.create_job(job_id=job_id, disc_label="REGULAR_SHOW_SEASON_4_DISC_2", disc_type="DVD", device=dev)
+
+        dup_catalog = [
+            {"track_id": f"{job_id}_t04", "canonical_show": "Regular Show", "canonical_season": 4, "canonical_episode": 16, "canonical_title": "Quips", "confidence": 0.9, "reasoning": "catalog"},
+            {"track_id": f"{job_id}_t05", "canonical_show": "Regular Show", "canonical_season": 4, "canonical_episode": None, "canonical_title": "Special Feature 5", "confidence": 0.95, "reasoning": "short extra"},
+            {"track_id": f"{job_id}_t13", "canonical_show": "Regular Show", "canonical_season": 4, "canonical_episode": None, "canonical_title": "Duplicate Play-All Track (D6_t12.mkv)", "is_duplicate_cut": True, "confidence": 0.99, "reasoning": "Duplicate DVD title cut"},
+        ]
+
+        orig_staging = api_main.settings.staging_dir
+        orig_transcode = api_main.settings.transcode_enabled
+        orig_triage = api_main.settings.pre_transcode_ai_triage
+        orig_excl = api_main.settings.exclude_extras
+        orig_review = api_main.settings.review_mode
+        try:
+            api_main.settings.staging_dir = tmp_path / "staging"
+            api_main.settings.staging_dir.mkdir(parents=True, exist_ok=True)
+            api_main.settings.transcode_enabled = False
+            api_main.settings.pre_transcode_ai_triage = False
+            api_main.settings.exclude_extras = True
+            api_main.settings.review_mode = True
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(api_main, "job_store", local_store))
+                stack.enter_context(patch.object(api_main.media_analyzer, "get_duration", new_callable=AsyncMock, return_value=684))
+                stack.enter_context(patch.object(api_main.media_analyzer, "probe", new_callable=AsyncMock, return_value={"streams": [{"codec_type": "video", "width": 720, "height": 480}]}))
+                stack.enter_context(patch.object(api_main.media_analyzer, "extract_thumbnail", new_callable=AsyncMock))
+                stack.enter_context(patch.object(api_main.metadata_fetcher, "clean_disc_title", return_value=("Regular Show", 4, 2)))
+                stack.enter_context(patch.object(api_main.metadata_fetcher, "get_canonical_episodes", new_callable=AsyncMock, return_value=[]))
+                stack.enter_context(patch.object(api_main.metadata_fetcher, "search_show", new_callable=AsyncMock, return_value={"title": "Regular Show", "year": 2010}))
+                stack.enter_context(patch.object(api_main.metadata_fetcher, "is_show_animated", new_callable=AsyncMock, return_value=True))
+                stack.enter_context(patch.object(api_main.metadata_fetcher, "map_disc_tracks_deterministically", return_value=dup_catalog))
+                stack.enter_context(patch.object(api_main, "broadcast_ws", new_callable=AsyncMock))
+                await process_ripped_tracks(job_id, "REGULAR_SHOW_SEASON_4_DISC_2", "DVD", raw_dir, device_path=dev, is_selective=True)
+        finally:
+            api_main.settings.staging_dir = orig_staging
+            api_main.settings.transcode_enabled = orig_transcode
+            api_main.settings.pre_transcode_ai_triage = orig_triage
+            api_main.settings.exclude_extras = orig_excl
+            api_main.settings.review_mode = orig_review
+
+        saved = await local_store.get_tracks_for_job(job_id)
+        assert len(saved) == 3
+        assert all(t["status"] == "staged" for t in saved)
+
+    asyncio.run(verify_selective_staging())
+
 
 
 

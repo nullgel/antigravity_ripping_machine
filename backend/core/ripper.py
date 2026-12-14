@@ -137,6 +137,12 @@ class MakeMKVRipper:
 
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=180.0)
+        except asyncio.CancelledError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise
         except asyncio.TimeoutError:
             try:
                 proc.kill()

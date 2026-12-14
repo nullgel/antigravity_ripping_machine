@@ -159,7 +159,7 @@ export default function TitleSelectModal({ isOpen, onClose, drive, onStartSelect
                   Scanning disc titles...
                 </p>
                 <p className="text-xs text-slate-400 mt-1">
-                  Reading disc table of contents...
+                  Reading disc table of contents (~15–30 seconds on MakeMKV)...
                 </p>
               </div>
             </div>
@@ -247,9 +247,9 @@ export default function TitleSelectModal({ isOpen, onClose, drive, onStartSelect
                                 Play All
                               </span>
                             )}
-                            {title.source_file && (
+                            {(title.source_file || title.filename) && (
                               <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-slate-800 text-slate-400 border border-slate-700/70">
-                                {title.source_file}
+                                {title.source_file || title.filename}
                               </span>
                             )}
                           </div>

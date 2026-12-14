@@ -865,8 +865,12 @@ async def run_disc_pipeline(
                                 f"[{dev}] Selective rip requested for '{disc_label}': {len(selected_list)} title(s) ({selected_list}).",
                                 "info",
                             )
+                        needs_hba_makemkv = (
+                            hasattr(api.transcoder, "salvage_ripper")
+                            and api.transcoder.salvage_ripper._needs_scsi_css_unlock(dev)
+                        )
                         use_hb = (title_backend == "handbrake") or (
-                            title_backend is None and (disc_type or "").upper() == "DVD"
+                            title_backend is None and (disc_type or "").upper() == "DVD" and not needs_hba_makemkv
                         )
                         if use_hb:
                             disc_profile, show_hint_prof = await _resolve_extraction_profile()
@@ -894,12 +898,18 @@ async def run_disc_pipeline(
                             salvaged_filenames.update(p.name for p in ripped_files)
                         else:
                             collected_paths: dict[Path, Path] = {}
-                            for t_idx in selected_list:
+                            total_sel = len(selected_list)
+                            for title_pos, t_idx in enumerate(selected_list):
+                                def _sel_progress(pct, op, eta=None, speed_mb=None, speed_mult=None, _pos=title_pos):
+                                    scaled_pct = min(99.0, ((_pos + (float(pct or 0.0) / 100.0)) / total_sel) * 100.0)
+                                    label_op = f"Title {_pos + 1}/{total_sel}: {op}" if total_sel > 1 else op
+                                    rip_progress(scaled_pct, label_op, eta=eta, speed_mb=speed_mb, speed_mult=speed_mult)
+
                                 batch = await api.ripper.rip_disc(
                                     device=dev,
                                     output_dir=raw_output_dir,
                                     min_length_seconds=min_sec,
-                                    progress_callback=rip_progress,
+                                    progress_callback=_sel_progress,
                                     disc_type=disc_type,
                                     on_disc_title=handle_discovered_disc_title,
                                     title_spec=str(t_idx),
@@ -1129,6 +1139,7 @@ async def run_disc_pipeline(
                 dev,
                 salvaged_filenames=salvaged_filenames,
                 disc_fingerprint=disc_fingerprint,
+                is_selective=bool(selected_list),
             ),
             name=f"process_tracks:{job_id}",
         )
@@ -1362,6 +1373,7 @@ async def process_ripped_tracks(
     salvaged_filenames: Optional[set[str]] = None,
     disc_fingerprint: Optional[str] = None,
     forced_profile_id: Optional[str] = None,
+    is_selective: bool = False,
 ):
     api = _api()
     dev_tag = f"[{device_path}] " if device_path else ""
@@ -1867,6 +1879,10 @@ async def process_ripped_tracks(
             - play_all_indices
             - movie_duplicate_indices
         )
+        if is_selective:
+            play_all_indices = set()
+            movie_duplicate_indices = set()
+            ai_skipped_extra_indices = set()
 
         has_tmdb_runtime_feature = bool(
             tmdb_movie_runtime_sec
@@ -1880,6 +1896,8 @@ async def process_ripped_tracks(
         )
 
         def _is_skipped_entry(td: dict) -> bool:
+            if is_selective:
+                return False
             if td["track_index"] in play_all_indices:
                 return True
             if td["track_index"] in movie_duplicate_indices:
@@ -2169,8 +2187,9 @@ async def process_ripped_tracks(
 
             # Auto-skip redundant duplicate DVD title cuts (e.g. A1/B1/C1 triplets)
             cat_entry = catalog_map.get(track_id) or {}
-            is_dup_cut = bool(cat_entry.get("is_duplicate_cut")) or (
-                "Duplicate Play-All Track" in (cat_entry.get("canonical_title") or "")
+            is_dup_cut = (not is_selective) and (
+                bool(cat_entry.get("is_duplicate_cut"))
+                or ("Duplicate Play-All Track" in (cat_entry.get("canonical_title") or ""))
             )
             if is_dup_cut:
                 await api.emit_log(
@@ -2711,7 +2730,7 @@ async def process_ripped_tracks(
                     if resolved_meta and resolved_meta.get("year"):
                         track_year = resolved_meta["year"]
 
-                if is_extra and api.settings.exclude_extras:
+                if is_extra and api.settings.exclude_extras and not is_selective:
                     await api.job_store.update_track(
                         track_id,
                         canonical_show=match_show,

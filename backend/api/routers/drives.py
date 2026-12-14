@@ -455,9 +455,14 @@ async def scan_drive_titles(device_path: Optional[str] = None):
 
     dtype_norm = (dtype or "DVD").upper()
     min_sec = getattr(api.settings, "min_title_length_seconds", 120)
+    needs_makemkv_for_dvd = (
+        dtype_norm not in ("BD", "4K", "BLURAY", "UHD")
+        and hasattr(api.transcoder, "salvage_ripper")
+        and api.transcoder.salvage_ripper._needs_scsi_css_unlock(dev)
+    )
 
     titles: list[dict] = []
-    if dtype_norm in ("BD", "4K", "BLURAY", "UHD"):
+    if dtype_norm in ("BD", "4K", "BLURAY", "UHD") or needs_makemkv_for_dvd:
         backend = "makemkv"
         info = await api.ripper.get_disc_info(dev, min_length_seconds=min_sec)
         for idx, t in enumerate(info.get("titles") or []):
@@ -487,7 +492,10 @@ async def scan_drive_titles(device_path: Optional[str] = None):
                 "filename": t.get("filename"),
                 "is_play_all": False,
             })
-    else:
+
+    if not titles and dtype_norm not in ("BD", "4K", "BLURAY", "UHD"):
+        if needs_makemkv_for_dvd:
+            logger.warning("MakeMKV title scan returned 0 titles on %s; falling back to lsdvd/HandBrake scan.", dev)
         backend = "handbrake"
         scanned = await api.transcoder.scan_dvd_titles_fast(dev, min_duration_sec=min_sec)
         if not scanned:
