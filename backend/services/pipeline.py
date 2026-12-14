@@ -722,7 +722,7 @@ async def run_disc_pipeline(
                                 {
                                     "index": idx,
                                     "output_name": f"selected_t{idx:02d}.mkv",
-                                    "no_dvdnav": True,
+                                    "no_dvdnav": False,
                                 }
                                 for idx in selected_list
                             ]

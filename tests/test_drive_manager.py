@@ -1161,7 +1161,7 @@ def test_pipeline_selective_titles_handbrake_skips_boxset_and_fingerprint(tmp_pa
 
     rip_disc_mock.assert_not_awaited()
     hb_rip_mock.assert_awaited_once()
-    assert hb_rip_mock.call_args.kwargs["target_titles"] == [{"index": 4, "output_name": "selected_t04.mkv", "no_dvdnav": True}]
+    assert hb_rip_mock.call_args.kwargs["target_titles"] == [{"index": 4, "output_name": "selected_t04.mkv", "no_dvdnav": False}]
     boxset_mock.assert_not_awaited()
     record_fp_mock.assert_not_called()
     process_mock.assert_awaited_once()

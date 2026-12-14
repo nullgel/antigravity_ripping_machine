@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -14,12 +15,35 @@ logger = logging.getLogger("agrm.salvage_ripper")
 class HandBrakeSalvageRipper:
     """Scans optical discs via HandBrakeCLI and salvages titles missing from MakeMKV extractions."""
 
+    OPEN_POLL_INTERVAL_SECONDS: float = 15.0
+    CSS_SCRAMBLED_STALL_SECONDS: float = 60.0
+    OPEN_STALL_TIMEOUT_SECONDS: float = 180.0
+
     def __init__(self, transcoder: Any):
         self._transcoder = transcoder
 
     @staticmethod
     def _is_bluray_disc(disc_type: Optional[str]) -> bool:
         return (disc_type or "").strip().upper() in {"BD", "BLURAY", "UHD", "4K"}
+
+    @staticmethod
+    def _get_dmesg_lines() -> list[str]:
+        try:
+            res = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=3)
+            return res.stdout.splitlines()
+        except Exception:
+            return []
+
+    def _check_dmesg_scrambled(self, device: str, since_line_count: int = 0) -> bool:
+        """Returns True when new kernel log entries show hardware CSS scrambled-sector rejections for device."""
+        dev_name = Path(device).name
+        lines = self._get_dmesg_lines()
+        new_lines = lines[since_line_count:] if 0 <= since_line_count < len(lines) else []
+        for line in new_lines:
+            if f"[{dev_name}]" in line or f"{dev_name}:" in line or f"dev {dev_name}" in line:
+                if "scrambled sector" in line.lower() or "read of scrambled sector" in line.lower():
+                    return True
+        return False
 
     async def scan_dvd_titles_fast(
         self,
@@ -219,6 +243,7 @@ class HandBrakeSalvageRipper:
         cache_dir: str,
         no_dvdnav_label: bool = False,
         track_completion_time: bool = True,
+        device: Optional[str] = None,
     ) -> tuple[Optional[int], bool, int]:
         """Executes a single HandBrake disc-title encode and streams progress updates."""
         from backend.core.transcoder import _stream_lines
@@ -227,6 +252,7 @@ class HandBrakeSalvageRipper:
             r'Encoding:\s+task\s+(\d+)\s+of\s+(\d+),\s+([\d\.]+)\s+%\s+\(([\d\.]+)\s+fps.*?ETA\s+(\d{2})h(\d{2})m(\d{2})s\)',
             re.IGNORECASE,
         )
+        dmesg_baseline = len(self._get_dmesg_lines()) if device else 0
         proc = await asyncio.create_subprocess_exec(
             *exec_cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -237,15 +263,72 @@ class HandBrakeSalvageRipper:
 
         has_rce = False
         sector_read_errors = 0
+        has_encoding_progress = False
+        encode_wall_start = time.monotonic()
+
+        def _check_css_or_open_stall() -> Optional[int]:
+            has_output = has_encoding_progress or (out_file.exists() and out_file.stat().st_size > 1024 * 1024)
+            if has_output:
+                return None
+            elapsed = time.monotonic() - encode_wall_start
+            if device and elapsed >= self.CSS_SCRAMBLED_STALL_SECONDS and self._check_dmesg_scrambled(device, dmesg_baseline):
+                logger.warning(
+                    "HandBrake stalled on %s due to hardware CSS scrambled-sector rejections after %ds with no output. Terminating.",
+                    device,
+                    int(elapsed),
+                )
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                raise RuntimeError(
+                    f"Hardware CSS Error on {device}: Drive rejected reading encrypted DVD sectors "
+                    "('Read of scrambled sector without authentication') during HandBrake rip. "
+                    "Try a Region-1 DVD drive bay (e.g. Bay 05 /dev/sr3) or full MakeMKV rip."
+                )
+            if elapsed >= self.OPEN_STALL_TIMEOUT_SECONDS:
+                logger.warning(
+                    "HandBrake stalled on %s during open/auth phase after %ds with no output. Terminating.",
+                    device or str(out_file),
+                    int(elapsed),
+                )
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                return -9
+            return None
+
+        pending_next: Optional[asyncio.Task] = None
         try:
             assert proc.stdout is not None
-            async for line in _stream_lines(proc.stdout):
+            line_iter = _stream_lines(proc.stdout).__aiter__()
+            while True:
+                if pending_next is None:
+                    pending_next = asyncio.create_task(line_iter.__anext__())
+                done, _ = await asyncio.wait({pending_next}, timeout=self.OPEN_POLL_INTERVAL_SECONDS)
+                if not done:
+                    stall_rc = _check_css_or_open_stall()
+                    if stall_rc is not None:
+                        pending_next.cancel()
+                        await asyncio.gather(pending_next, return_exceptions=True)
+                        await proc.wait()
+                        return stall_rc, has_rce, sector_read_errors
+                    continue
+                next_task = pending_next
+                pending_next = None
+                try:
+                    line = next_task.result()
+                except StopAsyncIteration:
+                    break
+
                 if "Suspected RCE Region Protection" in line:
                     has_rce = True
                 if "DVDReadBlocks failed" in line or "vobu read error" in line:
                     sector_read_errors += 1
                 m = pct_regex.search(line)
                 if m:
+                    has_encoding_progress = True
                     try:
                         task_num = int(m.group(1))
                         total_tasks = int(m.group(2))
@@ -278,11 +361,19 @@ class HandBrakeSalvageRipper:
                             progress_callback(overall_pct, op, disc_eta)
                     except Exception:
                         pass
+                else:
+                    stall_rc = _check_css_or_open_stall()
+                    if stall_rc is not None:
+                        await proc.wait()
+                        return stall_rc, has_rce, sector_read_errors
             await proc.wait()
             if track_completion_time:
                 completed_title_times.append(time.monotonic() - title_start_time)
             return proc.returncode, has_rce, sector_read_errors
         finally:
+            if pending_next is not None and not pending_next.done():
+                pending_next.cancel()
+                await asyncio.gather(pending_next, return_exceptions=True)
             self._transcoder._active_processes.pop(str(out_file), None)
             if proc.returncode is None:
                 try:
@@ -375,6 +466,7 @@ class HandBrakeSalvageRipper:
                     cache_dir=cache_dir,
                     no_dvdnav_label=False,
                     track_completion_time=True,
+                    device=device,
                 )
 
                 # If standard dvdnav hit RCE protection or failed on DVD, retry title with --no-dvdnav
@@ -410,6 +502,7 @@ class HandBrakeSalvageRipper:
                         cache_dir=cache_dir,
                         no_dvdnav_label=True,
                         track_completion_time=False,
+                        device=device,
                     )
 
             # Quality verification: Check for physical read corruption and truncation

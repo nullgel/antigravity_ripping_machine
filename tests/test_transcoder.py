@@ -1757,6 +1757,53 @@ async def test_scan_dvd_titles_fast_parses_lsdvd_and_handles_timeout():
     proc_to.kill.assert_called_once()
 
 
+@pytest.mark.asyncio
+async def test_salvage_run_title_encode_aborts_on_css_scrambled_stall(tmp_path):
+    from unittest.mock import MagicMock
+
+    tx = HandBrakeTranscoder()
+    tx.salvage_ripper.OPEN_POLL_INTERVAL_SECONDS = 0.05
+    tx.salvage_ripper.CSS_SCRAMBLED_STALL_SECONDS = 0.04
+
+    out_file = tmp_path / "selected_t04.mkv"
+    proc = AsyncMock()
+    proc.pid = 77720
+    proc.returncode = None
+    proc.kill = MagicMock(side_effect=lambda: setattr(proc, "returncode", -9))
+    proc.wait = AsyncMock(return_value=-9)
+
+    async def slow_stream(_stdout):
+        # Never reaches encoding progress; simulates hung HandBrake opening sectors
+        yield "Opening /dev/sr2..."
+        await asyncio.sleep(2.0)
+
+    dmesg_calls = [0]
+
+    def fake_dmesg():
+        dmesg_calls[0] += 1
+        if dmesg_calls[0] == 1:
+            return []
+        return ["[sr2] tag#800 Add. Sense: Read of scrambled sector without authentication"]
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc), \
+         patch("backend.core.transcoder._stream_lines", side_effect=slow_stream), \
+         patch.object(tx.salvage_ripper, "_get_dmesg_lines", side_effect=fake_dmesg):
+        with pytest.raises(RuntimeError, match="Hardware CSS Error on /dev/sr2"):
+            await tx.salvage_ripper._run_title_encode(
+                ["HandBrakeCLI", "-i", "/dev/sr2", "-o", str(out_file)],
+                out_file,
+                idx=0,
+                total_titles=1,
+                base_progress=0.0,
+                title_start_time=1000.0,
+                completed_title_times=[],
+                progress_callback=None,
+                cache_dir="/tmp/dvdcss",
+                device="/dev/sr2",
+            )
+    proc.kill.assert_called_once()
+
+
 
 
 
