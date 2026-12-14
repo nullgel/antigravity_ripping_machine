@@ -1188,6 +1188,46 @@ async def test_has_explicit_tv_disc_tokens_and_is_show_animated_prefer_movie(mon
         await fetcher.close()
 
 
+def test_cbr_consecutive_vts_blocks_not_marked_duplicate_regular_show_s4d2():
+    """
+    CBR-encoded DVD box sets (like Regular Show S04 Disc 2) produce consecutive C1..C6 and D1..D6
+    episodes whose runtimes (684-685s), frame counts (within +/-2 frames), and byte sizes (within
+    0.05%) are nearly identical across distinct episodes. Consecutive VTS sequences must not be
+    falsely discarded as duplicate cuts unless their streams are byte/frame-identical.
+    """
+    fetcher = MetadataFetcher()
+    catalog = [
+        {"season": 4, "episode": ep, "title": f"S04E{ep}", "runtime": 11}
+        for ep in range(1, 38)
+    ]
+
+    # Mirror Regular Show S04 Disc 2: 12 consecutive episode tracks (C1..C6, D1..D6),
+    # all 684-685s CBR with ~424MB sizes differing slightly (<0.1%), none byte-identical.
+    ep_tracks = [
+        {"id": "s4d2_t02", "track_index": 1, "duration_seconds": 684, "raw_filename": "C1_t01.mkv", "video_frames": 16416, "video_bytes": 424_000_000},
+        {"id": "s4d2_t03", "track_index": 2, "duration_seconds": 684, "raw_filename": "C2_t02.mkv", "video_frames": 16416, "video_bytes": 424_080_000},
+        {"id": "s4d2_t04", "track_index": 3, "duration_seconds": 684, "raw_filename": "C3_t03.mkv", "video_frames": 16416, "video_bytes": 424_040_000},
+        {"id": "s4d2_t05", "track_index": 4, "duration_seconds": 685, "raw_filename": "C4_t04.mkv", "video_frames": 16417, "video_bytes": 424_110_000},
+        {"id": "s4d2_t06", "track_index": 5, "duration_seconds": 685, "raw_filename": "C5_t05.mkv", "video_frames": 16417, "video_bytes": 424_500_000},
+        {"id": "s4d2_t07", "track_index": 6, "duration_seconds": 685, "raw_filename": "C6_t06.mkv", "video_frames": 16417, "video_bytes": 424_220_000},
+        {"id": "s4d2_t08", "track_index": 7, "duration_seconds": 684, "raw_filename": "D1_t07.mkv", "video_frames": 16416, "video_bytes": 424_240_000},
+        {"id": "s4d2_t09", "track_index": 8, "duration_seconds": 685, "raw_filename": "D2_t08.mkv", "video_frames": 16417, "video_bytes": 424_600_000},
+        {"id": "s4d2_t10", "track_index": 9, "duration_seconds": 684, "raw_filename": "D3_t09.mkv", "video_frames": 16416, "video_bytes": 424_700_000},
+        {"id": "s4d2_t11", "track_index": 10, "duration_seconds": 682, "raw_filename": "D4_t10.mkv", "video_frames": 16368, "video_bytes": 422_900_000},
+        {"id": "s4d2_t12", "track_index": 11, "duration_seconds": 684, "raw_filename": "D5_t11.mkv", "video_frames": 16416, "video_bytes": 424_800_000},
+        {"id": "s4d2_t13", "track_index": 12, "duration_seconds": 684, "raw_filename": "D6_t12.mkv", "video_frames": 16416, "video_bytes": 424_250_000},
+    ]
+
+    assert fetcher._find_duplicate_title_cuts(ep_tracks) == set()
+    mapped = fetcher.map_disc_tracks_deterministically(
+        "Regular Show", 4, 2, ep_tracks, catalog, raw_label="REGULAR_SHOW_SEASON_4_DISC_2"
+    )
+    assert len(mapped) == 12
+    assert all(not m.get("is_duplicate_cut") for m in mapped)
+    assert all(m.get("canonical_episode") is not None for m in mapped)
+
+
+
 
 
 

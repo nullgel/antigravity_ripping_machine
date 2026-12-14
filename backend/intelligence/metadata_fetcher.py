@@ -1130,6 +1130,11 @@ class MetadataFetcher:
             num = int(m.group(2))
             return letter, num, f"{letter}{num}", dur
 
+        def _streams_exact_identical(t1: dict, t2: dict) -> bool:
+            b1, b2 = t1.get("video_bytes") or 0, t2.get("video_bytes") or 0
+            f1, f2 = t1.get("video_frames") or 0, t2.get("video_frames") or 0
+            return b1 > 0 and b1 == b2 and f1 > 0 and f1 == f2
+
         def _streams_match_identical(t1: dict, t2: dict) -> bool:
             b1, b2 = t1.get("video_bytes") or 0, t2.get("video_bytes") or 0
             f1, f2 = t1.get("video_frames") or 0, t2.get("video_frames") or 0
@@ -1151,6 +1156,15 @@ class MetadataFetcher:
             if p:
                 parsed_entries[idx] = p
                 prefix_counts[p[2]] = prefix_counts.get(p[2], 0) + 1
+
+        consecutive_same_vts_indices: set[int] = set()
+        for idx, (letter, num, _, _) in parsed_entries.items():
+            prev_p = parsed_entries.get(idx - 1)
+            next_p = parsed_entries.get(idx + 1)
+            if (prev_p and prev_p[0] == letter and prev_p[1] == num - 1) or (
+                next_p and next_p[0] == letter and next_p[1] == num + 1
+            ):
+                consecutive_same_vts_indices.add(idx)
 
         duplicates: set[int] = set()
         group_primary_dur: Optional[int] = None
@@ -1174,20 +1188,26 @@ class MetadataFetcher:
             letter, num, prefix, dur = p
 
             # 1. Same-VTS non-sequential duplicate (e.g. F4_t04 ... G4 H4 I4 ... F8_t08).
-            # Consecutive titles in a single VTS (e.g. D1, D2, D3 or C2, C3) are distinct episodes.
+            # Consecutive titles in a single VTS (e.g. D1..D6 or C1..C6) are distinct episodes.
             prev_same_letter = kept_by_letter.get(letter, [])
             if prev_same_letter:
                 last_idx, last_num, _, _ = prev_same_letter[-1]
                 is_same_vts_dup = False
-                for k_idx, k_num, k_dur, k_track in prev_same_letter:
-                    if abs(dur - k_dur) > 1 or _streams_prove_distinct(track, k_track):
-                        continue
-                    if _streams_match_identical(track, k_track):
-                        is_same_vts_dup = True
-                        break
-                    if num != k_num and num != last_num + 1 and idx > last_idx + 1:
-                        is_same_vts_dup = True
-                        break
+                if idx in consecutive_same_vts_indices:
+                    for _, _, _, k_track in prev_same_letter:
+                        if _streams_exact_identical(track, k_track):
+                            is_same_vts_dup = True
+                            break
+                else:
+                    for k_idx, k_num, k_dur, k_track in prev_same_letter:
+                        if abs(dur - k_dur) > 1 or _streams_prove_distinct(track, k_track):
+                            continue
+                        if _streams_match_identical(track, k_track):
+                            is_same_vts_dup = True
+                            break
+                        if num != k_num and num != last_num + 1 and idx > last_idx + 1:
+                            is_same_vts_dup = True
+                            break
                 if is_same_vts_dup:
                     duplicates.add(idx)
                     continue
@@ -1195,6 +1215,7 @@ class MetadataFetcher:
             # 2. Adjacent multi-playlist group (e.g. B1_t00 / D1_t01 / C1_t04 or A12_t10 / C4_t11).
             # Sequential single-title VTS episodes (e.g. C4, D4, E4, F4) each have unique prefixes
             # and identical title index and must NOT be treated as duplicates of one another.
+            starts_new_consecutive_block = idx in consecutive_same_vts_indices and num == 1
             if (
                 group_primary_dur is not None
                 and group_primary_letter is not None
@@ -1202,6 +1223,7 @@ class MetadataFetcher:
                 and abs(dur - group_primary_dur) <= 1
                 and letter != group_primary_letter
                 and not _streams_prove_distinct(track, group_primary_track)
+                and (not starts_new_consecutive_block or _streams_exact_identical(track, group_primary_track))
             ):
                 is_multi_playlist = (
                     _streams_match_identical(track, group_primary_track)
