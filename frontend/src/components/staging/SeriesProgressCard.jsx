@@ -103,10 +103,6 @@ export default function SeriesProgressCard({ seriesList }) {
                         {showTitle}
                         {series.year ? ` (${series.year})` : ''}
                       </span>
-                      <span className="pill-purple">Complete Series Tracker</span>
-                      <span className="pill-neutral">
-                        {series.disc_count} {series.disc_count === 1 ? 'Disc' : 'Discs'} Staged
-                      </span>
                       <span className={isComplete ? 'pill-emerald' : 'pill-sky'}>
                         {series.covered_episodes}/{series.total_episodes} Episodes ({pct}%)
                       </span>
@@ -114,7 +110,7 @@ export default function SeriesProgressCard({ seriesList }) {
                         <button
                           type="button"
                           onClick={() => toggleTarget(showTitle, 'missing')}
-                          className={`pill-rose cursor-pointer ${expandedTarget === 'missing' ? 'bg-rose-500/30 border-rose-400/70 text-rose-100' : 'hover:bg-rose-500/25'}`}
+                          className={`pill-neutral cursor-pointer ${expandedTarget === 'missing' ? 'bg-slate-700/90 border-slate-500/80 text-white' : 'hover:bg-slate-700/80'}`}
                           title="Inspect all missing episodes across every season"
                         >
                           <AlertCircle className="w-3 h-3 shrink-0" />
@@ -146,7 +142,11 @@ export default function SeriesProgressCard({ seriesList }) {
                     <button
                       type="button"
                       onClick={() => toggleTarget(showTitle, 'missing')}
-                      className="flex items-center space-x-1.5 px-2.5 py-1 text-xs font-medium rounded-lg bg-slate-900 hover:bg-slate-800 text-rose-200 border border-rose-500/40 transition"
+                      className={`flex items-center space-x-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border transition cursor-pointer ${
+                        expandedTarget === 'missing'
+                          ? 'bg-rose-500/30 border-rose-400/70 text-rose-100'
+                          : 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border-rose-500/30'
+                      }`}
                     >
                       <span>{expandedTarget === 'missing' ? 'Hide Missing' : `View Missing (${series.missing_episodes})`}</span>
                       {expandedTarget === 'missing' ? (
