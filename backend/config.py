@@ -120,6 +120,7 @@ class AGRMSettings(BaseModel):
     exclude_extras: bool = os.getenv("EXCLUDE_EXTRAS", "true").lower() in ("true", "1", "yes")
     skip_play_all_tracks: bool = os.getenv("SKIP_PLAY_ALL_TRACKS", "true").lower() in ("true", "1", "yes")
     pre_transcode_ai_triage: bool = os.getenv("PRE_TRANSCODE_AI_TRIAGE", "true").lower() in ("true", "1", "yes")
+    auto_ai_match_after_transcode: bool = os.getenv("AUTO_AI_MATCH_AFTER_TRANSCODE", "false").lower() in ("true", "1", "yes")
     pause_on_uncertain_profile: bool = os.getenv("PAUSE_ON_UNCERTAIN_PROFILE", "true").lower() in ("true", "1", "yes")
 
     # Plex & Media Server Integration

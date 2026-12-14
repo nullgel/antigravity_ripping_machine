@@ -1,3 +1,4 @@
+from contextlib import AsyncExitStack
 import asyncio
 import inspect
 import json
@@ -331,6 +332,157 @@ def _resolve_ai_match_classification(match_obj, season_hint: Optional[int], excl
         "episode": getattr(match_obj, "episode", None),
         "media_type": "tv",
         "year": target_year,
+    }
+
+
+async def _auto_ai_match_transcoded_track(
+    *,
+    api: Any,
+    job_id: str,
+    track_id: str,
+    actual_track_idx: int,
+    raw_filename: str,
+    dur: int,
+    disc_label: str,
+    show_hint: str,
+    season_hint: Optional[int],
+    show_year: Optional[int],
+    boxset_matched: bool,
+    triage_plan: Any,
+    canonical_eps: list[dict],
+    frames: list[Path],
+    subtitles: str,
+    dev_tag: str,
+) -> dict[str, Any]:
+    """Runs Gemini per-track matching under caller coordination and snaps TV results to catalog."""
+    from backend.services.reidentifier import (
+        _callable_accepts_kwarg,
+        _exclude_split_parent_tracks,
+        _filter_catalog_for_season_override,
+        _format_claimed_episode,
+        _format_ep_log_tag,
+        _has_explicit_season_in_label,
+        _is_unidentified_placeholder_track,
+        _load_owned_library_context,
+        _snap_candidate_to_canonical,
+    )
+
+    is_movie_disc = bool(getattr(triage_plan, "is_movie_disc", False))
+    explicit_season = (
+        None
+        if is_movie_disc
+        else (
+            season_hint
+            if (
+                _has_explicit_season_in_label(disc_label)
+                or boxset_matched
+                or getattr(triage_plan, "season_override", None) is not None
+            )
+            else None
+        )
+    )
+    eval_canonical_eps = [] if is_movie_disc else _filter_catalog_for_season_override(
+        list(canonical_eps or []), explicit_season
+    )
+
+    sibling_tracks = _exclude_split_parent_tracks(await api.job_store.get_tracks_for_job(job_id))
+    identified_siblings = [
+        tr for tr in sibling_tracks
+        if tr.get("id") != track_id
+        and not _is_unidentified_placeholder_track(tr)
+        and (tr.get("canonical_episode") is not None or tr.get("media_type") == "movie")
+    ]
+    already_claimed = [
+        claimed
+        for tr in identified_siblings
+        if (claimed := _format_claimed_episode(tr, explicit_season))
+    ]
+    eff_show_hint = show_hint
+    if not is_movie_disc and not eval_canonical_eps:
+        sibling_show = next(
+            (tr.get("canonical_show") for tr in identified_siblings if tr.get("canonical_show")),
+            None,
+        )
+        if sibling_show:
+            eff_show_hint = sibling_show
+
+    _, library_summary = await _load_owned_library_context(
+        [eff_show_hint, show_hint],
+        eval_canonical_eps,
+    )
+    model_name = (
+        getattr(api.gemini_matcher, "model_name", None)
+        or getattr(api.settings, "gemini_model", "gemini")
+    )
+    await api.emit_log(
+        f"{dev_tag}Auto AI match ({model_name}): analyzing Track #{actual_track_idx+1} "
+        f"('{raw_filename}', {len(frames)} frame(s))...",
+        "ai",
+    )
+
+    track_kwargs: dict[str, Any] = {
+        "show_hint": eff_show_hint,
+        "season_hint": explicit_season,
+        "track_index": actual_track_idx,
+        "duration_seconds": dur,
+        "subtitles_sample": subtitles,
+        "title_card_images": frames,
+        "canonical_episodes": eval_canonical_eps,
+        "raw_filename": raw_filename,
+        "already_claimed_episodes": already_claimed or None,
+    }
+    if library_summary and _callable_accepts_kwarg(api.gemini_matcher.match_track, "already_in_library"):
+        track_kwargs["already_in_library"] = library_summary
+
+    match = await api.gemini_matcher.match_track(**track_kwargs)
+    classified = _resolve_ai_match_classification(match, explicit_season, api.settings.exclude_extras)
+    if (
+        not eval_canonical_eps
+        and classified["media_type"] == "tv"
+        and getattr(match, "show_title", None)
+        and len(match.show_title.strip()) >= 3
+    ):
+        eval_canonical_eps = await api.metadata_fetcher.get_canonical_episodes(match.show_title.strip(), None)
+        eval_canonical_eps = _filter_catalog_for_season_override(eval_canonical_eps, explicit_season)
+
+    candidate = {
+        "show": match.show_title,
+        "season": classified["season"],
+        "episode": classified["episode"],
+        "title": match.episode_title,
+        "second_episode": getattr(match, "second_episode", None),
+        "second_title": getattr(match, "second_title", None),
+        "media_type": classified["media_type"],
+        "year": classified["year"] or show_year,
+        "confidence": float(getattr(match, "confidence", 0.0) or 0.0),
+        "reasoning": getattr(match, "reasoning", None),
+    }
+    _snap_candidate_to_canonical(candidate, eval_canonical_eps, season_hint)
+
+    if classified["media_type"] == "movie":
+        is_extra = classified["is_extra"]
+    else:
+        is_extra = candidate["episode"] is None or (
+            bool(candidate["title"]) and "Special Feature" in str(candidate["title"])
+        )
+
+    ep_tag = _format_ep_log_tag(
+        is_movie=classified["is_movie"],
+        season=candidate["season"],
+        episode=candidate["episode"],
+        second_episode=candidate["second_episode"],
+        year=candidate["year"],
+        is_play_all=classified["is_play_all"],
+    )
+    await api.emit_log(
+        f"{dev_tag}Auto AI matched Track {actual_track_idx+1}: {candidate['show']} {ep_tag} - "
+        f"'{candidate['title']}' (Confidence: {candidate['confidence']*100:.0f}%)",
+        "ai",
+    )
+    return {
+        **candidate,
+        "is_extra": is_extra,
+        "canonical_eps": eval_canonical_eps,
     }
 
 
@@ -1761,6 +1913,13 @@ async def process_ripped_tracks(
         active_track_indices: set[int] = set()
         remote_track_indices: set[int] = set()
         progress_lock = asyncio.Lock()
+        ai_match_lock = asyncio.Lock()
+        logged_missing_ai_key = False
+        boxset_track_ids = {
+            tid
+            for tid, entry in catalog_map.items()
+            if "box set" in str(entry.get("reasoning") or "").lower()
+        }
         last_ws_time = 0.0
         manually_ignored_tracks: set[str] = set()
         track_tasks: dict[str, asyncio.Task] = {}
@@ -2386,6 +2545,7 @@ async def process_ripped_tracks(
             thumb_path = api.settings.staging_dir / "thumbnails" / f"{track_id}.jpg"
             await api.media_analyzer.extract_thumbnail(processed_file, thumb_path)
 
+            cat_match = None
             if triage_plan.is_movie_disc:
                 dec = triage_plan.track_decisions.get(actual_track_idx)
                 is_extra = bool(dec and dec.role == "extra")
@@ -2422,10 +2582,6 @@ async def process_ripped_tracks(
                 match_reasoning = f"Pre-transcode AI triage: {triage_reason_src}{extra_rt_note} (Click 'AI Match' for frame/subtitle verification)"
                 second_ep = None
                 second_title = None
-                await api.emit_log(
-                    f"{dev_tag}AI triage staged Movie Track {idx+1}: {match_show} - '{match_title}' (Confidence: {match_confidence*100:.0f}%)",
-                    "ai",
-                )
             else:
                 match_media_type = "tv"
                 cat_match = catalog_map.get(track_id)
@@ -2438,11 +2594,6 @@ async def process_ripped_tracks(
                     match_reasoning = cat_match["reasoning"]
                     second_ep = cat_match.get("second_episode")
                     second_title = cat_match.get("second_title")
-                    ep_tag = f"S{match_season:02d}E{match_episode:02d}" if match_episode else "Extra"
-                    await api.emit_log(
-                        f"{dev_tag}Catalog matched Track {idx+1}: {match_show} {ep_tag} - '{match_title}' (Confidence: {match_confidence*100:.0f}%)",
-                        "ai",
-                    )
                 elif cat_match:
                     match_show = cat_match["canonical_show"]
                     match_season = cat_match["canonical_season"]
@@ -2452,11 +2603,6 @@ async def process_ripped_tracks(
                     match_reasoning = f"{cat_match.get('reasoning', '')} (Click 'AI Match' to query Gemini AI on-demand)"
                     second_ep = cat_match.get("second_episode")
                     second_title = cat_match.get("second_title")
-                    ep_tag = f"S{match_season:02d}E{match_episode:02d}" if match_episode else "Extra"
-                    await api.emit_log(
-                        f"{dev_tag}Catalog matched Track {idx+1}: {match_show} {ep_tag} - '{match_title}' (Confidence: {match_confidence*100:.0f}%)",
-                        "ai",
-                    )
                 else:
                     match_show = show_hint
                     match_season = season_hint or 1
@@ -2469,56 +2615,144 @@ async def process_ripped_tracks(
 
                 is_extra = match_episode is None or (match_title and "Special Feature" in match_title)
 
-            track_year = show_year
-            if (
-                match_media_type == "tv"
-                and match_show
-                and (not show_meta or (show_meta.get("title") or "").lower() != match_show.lower())
-            ):
-                resolved_meta = await api.metadata_fetcher.search_show(match_show)
-                if resolved_meta and resolved_meta.get("year"):
-                    track_year = resolved_meta["year"]
+            nonlocal logged_missing_ai_key
+            track_ai_matched = False
+            track_expected_canonical_eps = canonical_eps
+            ai_match_year_override: Optional[int] = None
+            should_auto_ai = (
+                bool(getattr(api.settings, "auto_ai_match_after_transcode", False))
+                and track_id not in boxset_track_ids
+            )
+            if should_auto_ai and (not getattr(api.settings, "gemini_api_key", "") or getattr(api, "gemini_matcher", None) is None):
+                should_auto_ai = False
+                if not logged_missing_ai_key:
+                    logged_missing_ai_key = True
+                    await api.emit_log(
+                        f"{dev_tag}Auto AI Match After Transcoding is enabled, but Gemini API key is not configured; using catalog/triage matching.",
+                        "warning",
+                    )
 
-            if is_extra and api.settings.exclude_extras:
+            ai_frames: list[Path] = []
+            ai_subtitles = ""
+            if should_auto_ai:
+                try:
+                    ai_frames = await api.media_analyzer.extract_title_card_frames(
+                        processed_file, api.settings.staging_dir / "frames"
+                    )
+                except Exception as frame_err:
+                    logger.debug("Auto AI frame extraction skipped for %s: %s", track_id, frame_err)
+                try:
+                    ai_subtitles = await api.media_analyzer.extract_subtitles_sample(processed_file)
+                except Exception as sub_err:
+                    logger.debug("Auto AI subtitle extraction skipped for %s: %s", track_id, sub_err)
+
+            async with AsyncExitStack() as match_stack:
+                if should_auto_ai:
+                    await match_stack.enter_async_context(ai_match_lock)
+                    try:
+                        ai_res = await _auto_ai_match_transcoded_track(
+                            api=api,
+                            job_id=job_id,
+                            track_id=track_id,
+                            actual_track_idx=actual_track_idx,
+                            raw_filename=raw_file.name,
+                            dur=dur,
+                            disc_label=disc_label,
+                            show_hint=show_hint,
+                            season_hint=season_hint,
+                            show_year=show_year,
+                            boxset_matched=boxset_matched,
+                            triage_plan=triage_plan,
+                            canonical_eps=canonical_eps,
+                            frames=ai_frames,
+                            subtitles=ai_subtitles,
+                            dev_tag=dev_tag,
+                        )
+                        match_media_type = ai_res["media_type"]
+                        match_show = ai_res["show"]
+                        match_season = ai_res["season"]
+                        match_episode = ai_res["episode"]
+                        match_title = ai_res["title"]
+                        second_ep = ai_res["second_episode"]
+                        second_title = ai_res["second_title"]
+                        match_confidence = ai_res["confidence"]
+                        match_reasoning = ai_res["reasoning"]
+                        is_extra = ai_res["is_extra"]
+                        ai_match_year_override = ai_res.get("year")
+                        if ai_res.get("canonical_eps"):
+                            track_expected_canonical_eps = ai_res["canonical_eps"]
+                        track_ai_matched = True
+                    except Exception as ai_err:
+                        await api.emit_log(
+                            f"{dev_tag}Auto AI match failed for Track {idx+1}: {ai_err}. Keeping deterministic/triage match.",
+                            "warning",
+                        )
+
+                if not track_ai_matched:
+                    if triage_plan.is_movie_disc:
+                        await api.emit_log(
+                            f"{dev_tag}AI triage staged Movie Track {idx+1}: {match_show} - '{match_title}' (Confidence: {match_confidence*100:.0f}%)",
+                            "ai",
+                        )
+                    elif cat_match:
+                        ep_tag = f"S{match_season:02d}E{match_episode:02d}" if match_episode else "Extra"
+                        await api.emit_log(
+                            f"{dev_tag}Catalog matched Track {idx+1}: {match_show} {ep_tag} - '{match_title}' (Confidence: {match_confidence*100:.0f}%)",
+                            "ai",
+                        )
+
+                track_year = ai_match_year_override if (match_media_type == "movie" and ai_match_year_override) else show_year
+                if (
+                    match_media_type == "tv"
+                    and match_show
+                    and (not show_meta or (show_meta.get("title") or "").lower() != match_show.lower())
+                ):
+                    resolved_meta = await api.metadata_fetcher.search_show(match_show)
+                    if resolved_meta and resolved_meta.get("year"):
+                        track_year = resolved_meta["year"]
+
+                if is_extra and api.settings.exclude_extras:
+                    await api.job_store.update_track(
+                        track_id,
+                        canonical_show=match_show,
+                        canonical_season=match_season,
+                        canonical_episode=None,
+                        canonical_title=match_title,
+                        media_type=match_media_type,
+                        year=track_year,
+                        status="ignored",
+                        confidence=match_confidence,
+                        reasoning=match_reasoning,
+                        thumbnail_path=str(thumb_path),
+                        ai_matched=1 if track_ai_matched else 0,
+                    )
+                    await api.emit_log(
+                        f"{dev_tag}Track {idx+1} is an Extra ('{match_title}') - Excluded from library as configured in settings.",
+                        "info",
+                    )
+                    return
+
+                if is_salvaged_track and "[HandBrake Read-Error Salvage]" not in (match_reasoning or ""):
+                    salvage_note = "[HandBrake Read-Error Salvage] Ripped and transcoded directly from disc after MakeMKV read errors; inspect playback around potential damaged sectors."
+                    match_reasoning = f"{salvage_note} {match_reasoning}".strip() if match_reasoning else salvage_note
+
                 await api.job_store.update_track(
                     track_id,
                     canonical_show=match_show,
                     canonical_season=match_season,
-                    canonical_episode=None,
+                    canonical_episode=match_episode,
                     canonical_title=match_title,
+                    second_episode=second_ep,
+                    second_title=second_title,
                     media_type=match_media_type,
                     year=track_year,
-                    status="ignored",
                     confidence=match_confidence,
                     reasoning=match_reasoning,
                     thumbnail_path=str(thumb_path),
+                    is_salvaged=1 if is_salvaged_track else 0,
+                    ai_matched=1 if track_ai_matched else 0,
+                    status="identified",
                 )
-                await api.emit_log(
-                    f"{dev_tag}Track {idx+1} is an Extra ('{match_title}') - Excluded from library as configured in settings.",
-                    "info",
-                )
-                return
-
-            if is_salvaged_track and "[HandBrake Read-Error Salvage]" not in (match_reasoning or ""):
-                salvage_note = "[HandBrake Read-Error Salvage] Ripped and transcoded directly from disc after MakeMKV read errors; inspect playback around potential damaged sectors."
-                match_reasoning = f"{salvage_note} {match_reasoning}".strip() if match_reasoning else salvage_note
-
-            await api.job_store.update_track(
-                track_id,
-                canonical_show=match_show,
-                canonical_season=match_season,
-                canonical_episode=match_episode,
-                canonical_title=match_title,
-                second_episode=second_ep,
-                second_title=second_title,
-                media_type=match_media_type,
-                year=track_year,
-                confidence=match_confidence,
-                reasoning=match_reasoning,
-                thumbnail_path=str(thumb_path),
-                is_salvaged=1 if is_salvaged_track else 0,
-                status="identified",
-            )
 
             dest = api.file_organizer.build_destination_path(
                 show_title=match_show,
@@ -2533,10 +2767,10 @@ async def process_ripped_tracks(
             )
 
             expected_dur = 2700
-            if match_episode and canonical_eps:
+            if match_episode and track_expected_canonical_eps:
                 matched_meta = next(
                     (
-                        e for e in canonical_eps
+                        e for e in track_expected_canonical_eps
                         if e.get("season", match_season) == match_season and e.get("episode") == match_episode
                     ),
                     None,

@@ -268,6 +268,7 @@ class SettingsUpdateRequest(BaseModel):
     exclude_extras: Optional[bool] = None
     skip_play_all_tracks: Optional[bool] = None
     pre_transcode_ai_triage: Optional[bool] = None
+    auto_ai_match_after_transcode: Optional[bool] = None
     pause_on_uncertain_profile: Optional[bool] = None
     allowed_rerip_series: Optional[list[str]] = None
     max_read_speed: Optional[int] = None

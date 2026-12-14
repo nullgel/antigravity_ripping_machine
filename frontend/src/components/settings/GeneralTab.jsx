@@ -101,6 +101,20 @@ export default function GeneralTab({ formData, onChange }) {
           />
         </div>
 
+        {/* Auto AI Match After Transcoding */}
+        <div className="flex items-center justify-between pt-3.5 border-t border-slate-800/60">
+          <div className="pr-4 space-y-0.5">
+            <span className="text-xs font-semibold text-slate-200">Auto AI Match After Transcoding</span>
+            <p className="text-[11px] text-slate-400">
+              Automatically run Gemini multimodal AI matching (title-card OCR + subtitle dialogue) for each track as soon as it finishes the transcoding queue instead of relying on catalog guessing until you click &apos;AI Match&apos;.
+            </p>
+          </div>
+          <Switch
+            checked={formData.auto_ai_match_after_transcode ?? false}
+            onChange={() => onChange('auto_ai_match_after_transcode', !(formData.auto_ai_match_after_transcode ?? false))}
+          />
+        </div>
+
         {/* Pause on Uncertain Auto-Profile */}
         <div className="flex items-center justify-between pt-3.5 border-t border-slate-800/60">
           <div className="pr-4 space-y-0.5">
