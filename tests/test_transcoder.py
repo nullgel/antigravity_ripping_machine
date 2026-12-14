@@ -1804,6 +1804,163 @@ async def test_salvage_run_title_encode_aborts_on_css_scrambled_stall(tmp_path):
     proc.kill.assert_called_once()
 
 
+def test_dmesg_scrambled_ring_buffer_timestamp_wraparound():
+    tx = HandBrakeTranscoder()
+    sr = tx.salvage_ripper
+
+    baseline = [
+        "[  100.000000] kernel msg 1",
+        "[  101.000000] sr 0:0:26:0: [sr2] tag#10 Add. Sense: Read of scrambled sector without authentication",
+        "[  102.000000] kernel msg 2",
+    ]
+    marker = sr._get_dmesg_marker(baseline)
+    assert marker == (102.0, 3)
+
+    # Ring buffer still has length 3 after wrapping, but oldest scrambled entry <= 102.0 must be ignored
+    wrapped_no_new_error = [
+        "[  101.000000] sr 0:0:26:0: [sr2] tag#10 Add. Sense: Read of scrambled sector without authentication",
+        "[  102.000000] kernel msg 2",
+        "[  104.500000] harmless msg 3",
+    ]
+    with patch.object(sr, "_get_dmesg_lines", return_value=wrapped_no_new_error):
+        assert sr._check_dmesg_scrambled("/dev/sr2", marker) is False
+
+    # Ring buffer wrapped (length STILL 3), with a new scrambled-sector entry > 102.0
+    wrapped_with_new_error = [
+        "[  101.000000] kernel msg 1b",
+        "[  102.000000] kernel msg 2",
+        "[  105.500000] sr 0:0:26:0: [sr2] tag#817 Add. Sense: Read of scrambled sector without authentication",
+    ]
+    with patch.object(sr, "_get_dmesg_lines", return_value=wrapped_with_new_error):
+        assert sr._check_dmesg_scrambled("/dev/sr2", marker) is True
+
+
+@pytest.mark.asyncio
+async def test_salvage_run_title_encode_fast_fails_on_immediate_css_dmesg_error(tmp_path):
+    from unittest.mock import MagicMock
+
+    tx = HandBrakeTranscoder()
+    tx.salvage_ripper.CSS_SCRAMBLED_STALL_SECONDS = 60.0
+    tx.salvage_ripper.OPEN_STALL_TIMEOUT_SECONDS = 180.0
+
+    out_file = tmp_path / "selected_t04.mkv"
+    proc = AsyncMock()
+    proc.pid = 77721
+    proc.returncode = 2
+    proc.kill = MagicMock()
+    proc.wait = AsyncMock(return_value=2)
+
+    async def fast_fail_stream(_stdout):
+        yield "ERROR: dvdnav: Read Error, Error reading from DVD."
+        yield "libhb: scan thread found 0 valid title(s)"
+
+    dmesg_calls = [0]
+
+    def fake_dmesg():
+        dmesg_calls[0] += 1
+        if dmesg_calls[0] == 1:
+            return ["[  500.000000] prior log"]
+        return [
+            "[  500.000000] prior log",
+            "[  501.250000] sr 0:0:26:0: [sr2] tag#821 Add. Sense: Read of scrambled sector without authentication",
+        ]
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc), \
+         patch("backend.core.transcoder._stream_lines", side_effect=fast_fail_stream), \
+         patch.object(tx.salvage_ripper, "_get_dmesg_lines", side_effect=fake_dmesg):
+        with pytest.raises(RuntimeError, match="Hardware CSS Error on /dev/sr2"):
+            await tx.salvage_ripper._run_title_encode(
+                ["HandBrakeCLI", "-i", "/dev/sr2", "-o", str(out_file)],
+                out_file,
+                idx=0,
+                total_titles=1,
+                base_progress=0.0,
+                title_start_time=1000.0,
+                completed_title_times=[],
+                progress_callback=None,
+                cache_dir="/tmp/dvdcss",
+                device="/dev/sr2",
+            )
+
+
+@pytest.mark.asyncio
+async def test_unlock_dvd_css_terminates_early_on_cinfo_and_runs_for_hba_in_rip_dvd_titles(tmp_path):
+    from unittest.mock import MagicMock
+
+    tx = HandBrakeTranscoder()
+    sr = tx.salvage_ripper
+    sr.CSS_UNLOCK_SETTLE_SECONDS = 0.0
+
+    lines_seq = [
+        b'MSG:1005,0,1,"MakeMKV started"\n',
+        b'MSG:3007,0,0,"Using direct disc access mode"\n',
+        b'CINFO:2,0,"REGULAR_SHOW"\n',
+        b'TINFO:0,2,0,"0"\n',
+    ]
+
+    async def fake_readline():
+        return lines_seq.pop(0) if lines_seq else b""
+
+    proc = AsyncMock()
+    proc.returncode = None
+    proc.stdout = AsyncMock()
+    proc.stdout.readline = AsyncMock(side_effect=fake_readline)
+    proc.terminate = MagicMock(side_effect=lambda: setattr(proc, "returncode", -15))
+    proc.kill = MagicMock(side_effect=lambda: setattr(proc, "returncode", -9))
+    proc.wait = AsyncMock(return_value=-15)
+
+    with patch("backend.core.salvage_ripper.shutil.which", return_value="/usr/bin/makemkvcon"), \
+         patch("asyncio.create_subprocess_exec", return_value=proc):
+        unlocked = await sr.unlock_dvd_css("/dev/sr2")
+
+    assert unlocked is True
+    assert len(lines_seq) == 1  # Stopped immediately on CINFO without reading TINFO
+    proc.terminate.assert_called_once()
+    proc.wait.assert_awaited_once()
+
+    # Now verify rip_dvd_titles runs unlock_dvd_css only for HBA DVDs when css_pre_unlocked=False
+    async def fake_encode(*args, **kwargs):
+        out_path = args[1]
+        out_path.write_bytes(b"0" * (11 * 1024 * 1024))
+        return 0, False, 0
+
+    target = [{"index": 4, "duration_seconds": 680, "output_name": "selected_t04.mkv", "no_dvdnav": False}]
+    with patch.object(sr, "_needs_scsi_css_unlock", return_value=True), \
+         patch.object(sr, "unlock_dvd_css", new_callable=AsyncMock, return_value=True) as mock_unlock, \
+         patch.object(sr, "_run_title_encode", side_effect=fake_encode):
+        # 1) HBA DVD without pre-unlock -> runs unlock_dvd_css once
+        files = await sr.rip_dvd_titles(
+            "/dev/sr2",
+            tmp_path / "run1",
+            target_titles=target,
+            disc_type="DVD",
+            css_pre_unlocked=False,
+        )
+        assert len(files) == 1
+        assert mock_unlock.await_count == 1
+
+        # 2) Already pre-unlocked -> skips unlock_dvd_css
+        await sr.rip_dvd_titles(
+            "/dev/sr2",
+            tmp_path / "run2",
+            target_titles=target,
+            disc_type="DVD",
+            css_pre_unlocked=True,
+        )
+        assert mock_unlock.await_count == 1
+
+        # 3) Blu-ray -> skips unlock_dvd_css
+        await sr.rip_dvd_titles(
+            "/dev/sr2",
+            tmp_path / "run3",
+            target_titles=target,
+            disc_type="BD",
+            css_pre_unlocked=False,
+        )
+        assert mock_unlock.await_count == 1
+
+
+
 
 
 

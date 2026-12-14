@@ -790,6 +790,7 @@ async def run_disc_pipeline(
                             profile=disc_profile,
                             include_commentary=getattr(api.settings, "include_commentary_tracks", False),
                             disc_type=disc_type,
+                            css_pre_unlocked=True,
                         )
                         salvaged_filenames.update(p.name for p in ripped_files)
                     else:

@@ -1,4 +1,6 @@
 import asyncio
+import errno
+import fcntl
 import json
 import logging
 import os
@@ -18,6 +20,9 @@ class HandBrakeSalvageRipper:
     OPEN_POLL_INTERVAL_SECONDS: float = 15.0
     CSS_SCRAMBLED_STALL_SECONDS: float = 60.0
     OPEN_STALL_TIMEOUT_SECONDS: float = 180.0
+    CSS_UNLOCK_TIMEOUT_SECONDS: float = 15.0
+    CSS_UNLOCK_SETTLE_SECONDS: float = 0.5
+    _DMESG_TS_RE = re.compile(r"^\s*\[\s*(\d+(?:\.\d+)?)\s*\]")
 
     def __init__(self, transcoder: Any):
         self._transcoder = transcoder
@@ -34,16 +39,137 @@ class HandBrakeSalvageRipper:
         except Exception:
             return []
 
-    def _check_dmesg_scrambled(self, device: str, since_line_count: int = 0) -> bool:
+    @classmethod
+    def _parse_dmesg_timestamp(cls, line: str) -> Optional[float]:
+        """Parses the leading kernel monotonic timestamp from a dmesg line."""
+        m = cls._DMESG_TS_RE.match(line)
+        if not m:
+            return None
+        try:
+            return float(m.group(1))
+        except ValueError:
+            return None
+
+    @classmethod
+    def _get_dmesg_marker(cls, lines: list[str]) -> tuple[Optional[float], int]:
+        """Captures the latest kernel timestamp and line count before an operation."""
+        for line in reversed(lines):
+            ts = cls._parse_dmesg_timestamp(line)
+            if ts is not None:
+                return ts, len(lines)
+        return None, len(lines)
+
+    def _check_dmesg_scrambled(self, device: str, since_marker: int | tuple[Optional[float], int] = 0) -> bool:
         """Returns True when new kernel log entries show hardware CSS scrambled-sector rejections for device."""
         dev_name = Path(device).name
         lines = self._get_dmesg_lines()
-        new_lines = lines[since_line_count:] if 0 <= since_line_count < len(lines) else []
+        if isinstance(since_marker, tuple):
+            since_ts, since_count = since_marker
+        else:
+            since_ts, since_count = None, since_marker
+
+        if since_ts is not None:
+            new_lines = [
+                line for line in lines
+                if (ts := self._parse_dmesg_timestamp(line)) is not None and ts > since_ts
+            ]
+        else:
+            new_lines = lines[since_count:] if 0 <= since_count < len(lines) else []
+
         for line in new_lines:
             if f"[{dev_name}]" in line or f"{dev_name}:" in line or f"dev {dev_name}" in line:
                 if "scrambled sector" in line.lower() or "read of scrambled sector" in line.lower():
                     return True
         return False
+
+    @staticmethod
+    def _needs_scsi_css_unlock(device: str) -> bool:
+        """Checks if Linux blocks DVD CSS ioctls on this drive (e.g. SAS HBA with Can read DVD: 0)."""
+        if not device or not device.startswith("/dev/sr"):
+            return False
+        fd: Optional[int] = None
+        try:
+            fd = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
+            buf = bytearray(2064)
+            buf[0] = 1  # DVD_STRUCT_COPYRIGHT
+            fcntl.ioctl(fd, 0x5390, buf)  # DVD_READ_STRUCT
+            return False
+        except OSError as exc:
+            return exc.errno == errno.EINVAL
+        except Exception:
+            return False
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+
+    async def unlock_dvd_css(
+        self,
+        device: str,
+        progress_callback: Optional[Callable[[float, str, Optional[int]], None]] = None,
+    ) -> bool:
+        """Performs a brief MakeMKV SCSI handshake to unlock hardware CSS authentication (ASF=1) on HBA drives."""
+        makemkv_bin = shutil.which("makemkvcon")
+        if not makemkv_bin:
+            logger.warning("makemkvcon binary not found; skipping SCSI CSS pre-unlock for %s", device)
+            return False
+
+        if progress_callback:
+            progress_callback(0.0, "Unlocking DVD CSS via SCSI...", None)
+
+        proc = await asyncio.create_subprocess_exec(
+            makemkv_bin,
+            "-r",
+            "info",
+            f"dev:{device}",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        saw_disc_access = False
+        deadline = time.monotonic() + self.CSS_UNLOCK_TIMEOUT_SECONDS
+        try:
+            assert proc.stdout is not None
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    break
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if "MSG:3007" in line:
+                    saw_disc_access = True
+                if line.startswith("CINFO:") or line.startswith("TINFO:"):
+                    saw_disc_access = True
+                    break
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+
+        if self.CSS_UNLOCK_SETTLE_SECONDS > 0:
+            await asyncio.sleep(self.CSS_UNLOCK_SETTLE_SECONDS)
+
+        unlocked = bool(saw_disc_access or proc.returncode == 0)
+        if unlocked:
+            logger.info("Completed MakeMKV SCSI CSS pre-unlock on %s (rc=%s).", device, proc.returncode)
+        else:
+            logger.warning("MakeMKV SCSI CSS pre-unlock on %s did not report disc access (rc=%s).", device, proc.returncode)
+        return unlocked
 
     async def scan_dvd_titles_fast(
         self,
@@ -252,7 +378,7 @@ class HandBrakeSalvageRipper:
             r'Encoding:\s+task\s+(\d+)\s+of\s+(\d+),\s+([\d\.]+)\s+%\s+\(([\d\.]+)\s+fps.*?ETA\s+(\d{2})h(\d{2})m(\d{2})s\)',
             re.IGNORECASE,
         )
-        dmesg_baseline = len(self._get_dmesg_lines()) if device else 0
+        dmesg_marker = self._get_dmesg_marker(self._get_dmesg_lines()) if device else (None, 0)
         proc = await asyncio.create_subprocess_exec(
             *exec_cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -271,7 +397,7 @@ class HandBrakeSalvageRipper:
             if has_output:
                 return None
             elapsed = time.monotonic() - encode_wall_start
-            if device and elapsed >= self.CSS_SCRAMBLED_STALL_SECONDS and self._check_dmesg_scrambled(device, dmesg_baseline):
+            if device and elapsed >= self.CSS_SCRAMBLED_STALL_SECONDS and self._check_dmesg_scrambled(device, dmesg_marker):
                 logger.warning(
                     "HandBrake stalled on %s due to hardware CSS scrambled-sector rejections after %ds with no output. Terminating.",
                     device,
@@ -367,6 +493,18 @@ class HandBrakeSalvageRipper:
                         await proc.wait()
                         return stall_rc, has_rce, sector_read_errors
             await proc.wait()
+            has_output = has_encoding_progress or (out_file.exists() and out_file.stat().st_size > 1024 * 1024)
+            if device and proc.returncode != 0 and not has_output and self._check_dmesg_scrambled(device, dmesg_marker):
+                logger.warning(
+                    "HandBrake exited quickly on %s (rc=%s) due to hardware CSS scrambled-sector rejections with no output.",
+                    device,
+                    proc.returncode,
+                )
+                raise RuntimeError(
+                    f"Hardware CSS Error on {device}: Drive rejected reading encrypted DVD sectors "
+                    "('Read of scrambled sector without authentication') during HandBrake rip. "
+                    "Try a native DVD drive bay or full MakeMKV rip."
+                )
             if track_completion_time:
                 completed_title_times.append(time.monotonic() - title_start_time)
             return proc.returncode, has_rce, sector_read_errors
@@ -396,10 +534,17 @@ class HandBrakeSalvageRipper:
         base_progress: float = 0.0,
         ignore_title_errors: bool = False,
         disc_type: Optional[str] = None,
+        css_pre_unlocked: bool = False,
     ) -> list[Path]:
         """Rips selected or all qualifying titles directly from DVD or Blu-ray using HandBrake."""
         output_dir.mkdir(parents=True, exist_ok=True)
         is_bd = self._is_bluray_disc(disc_type)
+        if not is_bd and not css_pre_unlocked and self._needs_scsi_css_unlock(device):
+            logger.info(
+                "Drive %s lacks Linux cdrom DVD ioctl capability (SAS HBA). Running brief MakeMKV SCSI CSS pre-unlock...",
+                device,
+            )
+            await self.unlock_dvd_css(device, progress_callback=progress_callback)
         titles = (
             list(target_titles)
             if target_titles is not None
@@ -780,4 +925,5 @@ class HandBrakeSalvageRipper:
             base_progress=base_progress,
             ignore_title_errors=True,
             disc_type=disc_type,
+            css_pre_unlocked=True,
         )
