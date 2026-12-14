@@ -21,6 +21,7 @@ from backend.api.schemas import (
 from backend.core.drive_manager import DriveState
 from backend.core.lens_cleaner import clean_optical_drive_lens
 from backend.core.tasks import spawn
+from backend.services.title_history import annotate_titles_with_rip_history
 
 logger = logging.getLogger("agrm.api.drives")
 
@@ -539,11 +540,16 @@ async def scan_drive_titles(device_path: Optional[str] = None):
                             t["is_play_all"] = True
                             break
 
+    history_meta = await annotate_titles_with_rip_history(api, label, titles)
+
     return {
         "device_path": dev,
         "disc_label": label,
         "disc_type": dtype or "DVD",
         "backend": backend,
+        "has_prior_rip": history_meta["has_prior_rip"],
+        "missing_count": history_meta["missing_count"],
+        "prior_job_id": history_meta["prior_job_id"],
         "titles": titles,
     }
 

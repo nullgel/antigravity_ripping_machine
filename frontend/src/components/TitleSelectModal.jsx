@@ -80,6 +80,7 @@ export default function TitleSelectModal({ isOpen, onClose, drive, onStartSelect
 
   const titles = scanData?.titles || [];
   const episodeIndices = titles.filter(t => !t.is_play_all).map(t => t.index);
+  const missingIndices = titles.filter(t => Boolean(t.is_missing)).map(t => t.index);
 
   const toggleTitle = (idx) => {
     setSelectedIndices(prev =>
@@ -195,6 +196,16 @@ export default function TitleSelectModal({ isOpen, onClose, drive, onStartSelect
                   </span>
                 </span>
                 <div className="flex items-center space-x-2">
+                  {missingIndices.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedIndices(missingIndices)}
+                      className="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/35 hover:border-rose-400/60 font-semibold transition"
+                      title="Select all titles that appear to be missing from staging and Plex"
+                    >
+                      Select Missing ({missingIndices.length})
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setSelectedIndices(episodeIndices)}
@@ -215,16 +226,21 @@ export default function TitleSelectModal({ isOpen, onClose, drive, onStartSelect
               <div className="space-y-2">
                 {titles.map((title) => {
                   const isChecked = selectedIndices.includes(title.index);
+                  const isMissing = Boolean(title.is_missing);
+                  const isOwned = title.rip_status === 'staged' || title.rip_status === 'in_plex';
+                  const rowToneClass = isChecked
+                    ? 'bg-purple-500/15 border-purple-500/50 text-white'
+                    : isMissing
+                    ? 'bg-rose-950/15 border-rose-500/35 hover:border-rose-400/60 text-slate-100'
+                    : isOwned
+                    ? 'bg-surface-950/50 border-slate-800/80 hover:border-slate-700 text-slate-400 opacity-80 hover:opacity-100'
+                    : 'bg-surface-950/80 border-slate-800 hover:border-slate-700 text-slate-300';
                   return (
                     <button
                       key={title.index}
                       type="button"
                       onClick={() => toggleTitle(title.index)}
-                      className={`w-full text-left px-3.5 py-2.5 rounded-xl border transition flex items-center justify-between gap-3 ${
-                        isChecked
-                          ? 'bg-purple-500/15 border-purple-500/50 text-white'
-                          : 'bg-surface-950/80 border-slate-800 hover:border-slate-700 text-slate-300'
-                      }`}
+                      className={`w-full text-left px-3.5 py-2.5 rounded-xl border transition flex items-center justify-between gap-3 ${rowToneClass}`}
                     >
                       <div className="flex items-center space-x-3 min-w-0">
                         {isChecked ? (
@@ -252,7 +268,57 @@ export default function TitleSelectModal({ isOpen, onClose, drive, onStartSelect
                                 {title.source_file || title.filename}
                               </span>
                             )}
+                            {isMissing && (
+                              <span
+                                className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                                title={title.status_reason || 'Missing from staging and Plex'}
+                              >
+                                Missing
+                              </span>
+                            )}
+                            {title.rip_status === 'staged' && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                Staged
+                              </span>
+                            )}
+                            {title.rip_status === 'in_plex' && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-blue-500/15 text-blue-300 border border-blue-500/30">
+                                In Plex
+                              </span>
+                            )}
+                            {title.rip_status === 'in_progress' && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-violet-500/15 text-violet-300 border border-violet-500/30">
+                                Queued
+                              </span>
+                            )}
+                            {title.rip_status === 'extra_skipped' && (
+                              <span
+                                className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-slate-800/90 text-slate-400 border border-slate-700/70"
+                                title={title.status_reason || 'Skipped bonus extra'}
+                              >
+                                Extra
+                              </span>
+                            )}
                           </div>
+                          {(title.likely_episode || title.matched_label || (isMissing && title.status_reason)) && (
+                            <p className="text-[11px] truncate mt-0.5">
+                              {isMissing ? (
+                                <>
+                                  {title.likely_episode && (
+                                    <span className="text-rose-200/90 font-medium">{title.likely_episode}</span>
+                                  )}
+                                  {title.likely_episode && title.status_reason && (
+                                    <span className="text-slate-500 mx-1.5">•</span>
+                                  )}
+                                  {title.status_reason && (
+                                    <span className="text-slate-400">{title.status_reason}</span>
+                                  )}
+                                </>
+                              ) : (
+                                <span className="text-slate-400">{title.matched_label}</span>
+                              )}
+                            </p>
+                          )}
                         </div>
                       </div>
 
