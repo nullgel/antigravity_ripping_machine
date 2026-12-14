@@ -1910,13 +1910,45 @@ async def test_unlock_dvd_css_terminates_early_on_cinfo_and_runs_for_hba_in_rip_
     proc.wait = AsyncMock(return_value=-15)
 
     with patch("backend.core.salvage_ripper.shutil.which", return_value="/usr/bin/makemkvcon"), \
-         patch("asyncio.create_subprocess_exec", return_value=proc):
+         patch("asyncio.create_subprocess_exec", return_value=proc) as mock_exec:
         unlocked = await sr.unlock_dvd_css("/dev/sr2")
 
     assert unlocked is True
     assert len(lines_seq) == 1  # Stopped immediately on CINFO without reading TINFO
+    assert mock_exec.call_args[0][:5] == ("/usr/bin/makemkvcon", "-r", "--noscan", "info", "dev:/dev/sr2")
     proc.terminate.assert_called_once()
     proc.wait.assert_awaited_once()
+
+    # Also verify MSG:3007 shrinks deadline to CSS_UNLOCK_POST_ACCESS_SECONDS when stream stalls before CINFO
+    import time
+    sr.CSS_UNLOCK_TIMEOUT_SECONDS = 45.0
+    sr.CSS_UNLOCK_POST_ACCESS_SECONDS = 0.05
+    post_lines = [b'MSG:3007,0,0,"Using direct disc access mode"\n']
+
+    async def blocking_after_access():
+        if post_lines:
+            return post_lines.pop(0)
+        await asyncio.sleep(5.0)
+        return b""
+
+    proc2 = AsyncMock()
+    proc2.returncode = None
+    proc2.stdout = AsyncMock()
+    proc2.stdout.readline = AsyncMock(side_effect=blocking_after_access)
+    proc2.terminate = MagicMock(side_effect=lambda: setattr(proc2, "returncode", -15))
+    proc2.kill = MagicMock(side_effect=lambda: setattr(proc2, "returncode", -9))
+    proc2.wait = AsyncMock(return_value=-15)
+
+    t0 = time.monotonic()
+    with patch("backend.core.salvage_ripper.shutil.which", return_value="/usr/bin/makemkvcon"), \
+         patch("asyncio.create_subprocess_exec", return_value=proc2):
+        unlocked2 = await sr.unlock_dvd_css("/dev/sr5")
+    elapsed2 = time.monotonic() - t0
+
+    assert unlocked2 is True
+    assert elapsed2 < 1.0
+    proc2.terminate.assert_called_once()
+    proc2.wait.assert_awaited_once()
 
     # Now verify rip_dvd_titles runs unlock_dvd_css only for HBA DVDs when css_pre_unlocked=False
     async def fake_encode(*args, **kwargs):

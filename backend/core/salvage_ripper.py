@@ -20,7 +20,8 @@ class HandBrakeSalvageRipper:
     OPEN_POLL_INTERVAL_SECONDS: float = 15.0
     CSS_SCRAMBLED_STALL_SECONDS: float = 60.0
     OPEN_STALL_TIMEOUT_SECONDS: float = 180.0
-    CSS_UNLOCK_TIMEOUT_SECONDS: float = 15.0
+    CSS_UNLOCK_TIMEOUT_SECONDS: float = 45.0
+    CSS_UNLOCK_POST_ACCESS_SECONDS: float = 5.0
     CSS_UNLOCK_SETTLE_SECONDS: float = 0.5
     _DMESG_TS_RE = re.compile(r"^\s*\[\s*(\d+(?:\.\d+)?)\s*\]")
 
@@ -122,6 +123,7 @@ class HandBrakeSalvageRipper:
         proc = await asyncio.create_subprocess_exec(
             makemkv_bin,
             "-r",
+            "--noscan",
             "info",
             f"dev:{device}",
             stdout=asyncio.subprocess.PIPE,
@@ -144,6 +146,7 @@ class HandBrakeSalvageRipper:
                 line = raw_line.decode("utf-8", errors="ignore").strip()
                 if "MSG:3007" in line:
                     saw_disc_access = True
+                    deadline = min(deadline, time.monotonic() + self.CSS_UNLOCK_POST_ACCESS_SECONDS)
                 if line.startswith("CINFO:") or line.startswith("TINFO:"):
                     saw_disc_access = True
                     break
