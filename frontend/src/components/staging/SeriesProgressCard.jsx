@@ -103,9 +103,14 @@ export default function SeriesProgressCard({ seriesList }) {
                         {showTitle}
                         {series.year ? ` (${series.year})` : ''}
                       </span>
-                      <span className={isComplete ? 'pill-emerald' : 'pill-sky'}>
+                      <span className="pill-emerald">
                         {series.covered_episodes}/{series.total_episodes} Episodes ({pct}%)
                       </span>
+                      {series.library_episodes > 0 && (
+                        <span className="pill-blue" title="Episodes already exported or present in your Plex TV library">
+                          {series.library_episodes} In Plex
+                        </span>
+                      )}
                       {series.missing_episodes > 0 && (
                         <button
                           type="button"
@@ -121,11 +126,6 @@ export default function SeriesProgressCard({ seriesList }) {
                         <span className="pill-amber" title="Unique episodes that currently have 2 or more staged copies">
                           <Copy className="w-3 h-3 shrink-0" />
                           <span>{series.duplicate_episodes} Dup</span>
-                        </span>
-                      )}
-                      {series.library_episodes > 0 && (
-                        <span className="pill-blue" title="Episodes already exported or present in your Plex TV library">
-                          {series.library_episodes} In Plex
                         </span>
                       )}
                     </div>
