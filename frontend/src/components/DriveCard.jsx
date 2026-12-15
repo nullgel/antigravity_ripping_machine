@@ -628,7 +628,7 @@ export default function DriveCard({ drive, driveStatus, activeJob, latestJob, on
                 <h3 className="text-sm sm:text-base font-bold text-white tracking-wide truncate">
                   Completed!
                 </h3>
-                <p className="text-xs text-slate-300 truncate mt-0.5 font-sans">
+                <p className="text-xs text-slate-400 truncate mt-0.5 font-sans">
                   Disc read finished • Tray ejected
                 </p>
               </>

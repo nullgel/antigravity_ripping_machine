@@ -170,7 +170,7 @@ export default function SeriesProgressCard({ seriesList }) {
                         </button>
                       )}
                     </div>
-                    <p className="text-[11px] text-slate-400 font-medium mt-0.5">
+                    <p className="text-xs text-slate-400 mt-0.5">
                       {seasonCount} {seasonCount === 1 ? 'Season' : 'Seasons'} • {series.total_episodes} {series.total_episodes === 1 ? 'Episode' : 'Episodes'}
                     </p>
                   </div>
