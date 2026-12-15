@@ -69,7 +69,10 @@ export default function SeriesProgressCard({ seriesList }) {
 
         let drawerTitle = '';
         let drawerEpisodes = [];
-        if (expandedTarget === 'library') {
+        if (expandedTarget === 'all') {
+          drawerTitle = `All Episodes Across All Seasons (${series.total_episodes})`;
+          drawerEpisodes = (series.seasons || []).flatMap(s => s.episodes || []);
+        } else if (expandedTarget === 'library') {
           drawerTitle = `In Plex Across All Seasons (${series.library_episodes})`;
           drawerEpisodes = (series.seasons || []).flatMap(s =>
             (s.episodes || []).filter(ep => Boolean(ep.in_library) || ep.status === 'library' || ep.status === 'staged_and_library')
@@ -78,6 +81,11 @@ export default function SeriesProgressCard({ seriesList }) {
           drawerTitle = `Staged Episodes Across All Seasons (${series.staged_episodes})`;
           drawerEpisodes = (series.seasons || []).flatMap(s =>
             (s.episodes || []).filter(ep => (ep.staged_copies || 0) > 0 || ep.status === 'staged' || ep.status === 'staged_and_library' || ep.status === 'duplicate')
+          );
+        } else if (expandedTarget === 'duplicate') {
+          drawerTitle = `Duplicate Episodes Across All Seasons (${series.duplicate_episodes})`;
+          drawerEpisodes = (series.seasons || []).flatMap(s =>
+            (s.episodes || []).filter(ep => ep.status === 'duplicate' || (ep.staged_copies || 0) >= 2)
           );
         } else if (expandedTarget === 'missing') {
           drawerTitle = `Missing Episodes Across All Seasons (${series.missing_episodes})`;
@@ -103,9 +111,18 @@ export default function SeriesProgressCard({ seriesList }) {
             <div className="bg-slate-900/90 border-b border-slate-800 px-5 py-3">
               <div className="flex items-center justify-between gap-3 flex-wrap">
                 <div className="flex items-center space-x-3 min-w-0">
-                  <div className="p-2 bg-purple-500/15 border border-purple-500/30 rounded-lg text-purple-300 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => toggleTarget(showTitle, 'all')}
+                    className={`p-2 rounded-lg border text-purple-300 shrink-0 transition cursor-pointer ${
+                      expandedTarget === 'all'
+                        ? 'bg-purple-500/25 border-purple-400/70 ring-1 ring-purple-400/70'
+                        : 'bg-purple-500/15 hover:bg-purple-500/25 border-purple-500/30 hover:border-purple-400/60'
+                    }`}
+                    title="Inspect all episodes across all seasons"
+                  >
                     <Tv className="w-4 h-4" />
-                  </div>
+                  </button>
                   <div className="min-w-0">
                     <div className="flex items-center space-x-2 flex-wrap gap-y-1">
                       <span className="text-sm font-bold text-white tracking-wide">
@@ -130,22 +147,27 @@ export default function SeriesProgressCard({ seriesList }) {
                       >
                         {series.staged_episodes} Staged
                       </button>
+                      {series.duplicate_episodes > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => toggleTarget(showTitle, 'duplicate')}
+                          className={`pill-amber cursor-pointer transition ${expandedTarget === 'duplicate' ? 'ring-1 ring-amber-400/70 brightness-110' : 'hover:brightness-110'}`}
+                          title="Inspect duplicate episodes across every season"
+                        >
+                          <Copy className="w-3 h-3 shrink-0" />
+                          <span>{series.duplicate_episodes} {series.duplicate_episodes === 1 ? 'Duplicate' : 'Duplicates'}</span>
+                        </button>
+                      )}
                       {series.missing_episodes > 0 && (
                         <button
                           type="button"
                           onClick={() => toggleTarget(showTitle, 'missing')}
-                          className={`pill-neutral cursor-pointer ${expandedTarget === 'missing' ? 'bg-slate-700/90 border-slate-500/80 text-white' : 'hover:bg-slate-700/80'}`}
+                          className={`pill-rose cursor-pointer transition ${expandedTarget === 'missing' ? 'ring-1 ring-rose-400/70 brightness-110' : 'hover:brightness-110'}`}
                           title="Inspect all missing episodes across every season"
                         >
                           <AlertCircle className="w-3 h-3 shrink-0" />
                           <span>{series.missing_episodes} Missing</span>
                         </button>
-                      )}
-                      {series.duplicate_episodes > 0 && (
-                        <span className="pill-amber" title="Unique episodes that currently have 2 or more staged copies">
-                          <Copy className="w-3 h-3 shrink-0" />
-                          <span>{series.duplicate_episodes} Dup</span>
-                        </span>
                       )}
                     </div>
                     <p className="text-[11px] text-slate-400 font-medium mt-0.5">
