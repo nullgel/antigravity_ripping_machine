@@ -59,8 +59,16 @@ export default function StagingQueue({
   const [isAiMatchAllModalOpen, setIsAiMatchAllModalOpen] = useState(false);
   const [isCatalogMatchAllModalOpen, setIsCatalogMatchAllModalOpen] = useState(false);
   const [showDuplicatesOnly, setShowDuplicatesOnly] = useState(false);
+  const [collapsedDiscs, setCollapsedDiscs] = useState({});
   const [seriesProgress, setSeriesProgress] = useState([]);
   const frozenTracksRef = React.useRef({});
+
+  const toggleDiscCollapse = (groupKey) => {
+    setCollapsedDiscs(prev => ({
+      ...prev,
+      [groupKey]: !prev[groupKey],
+    }));
+  };
 
   const tvSignature = useMemo(() => {
     return (tracks || [])
@@ -624,6 +632,8 @@ export default function StagingQueue({
               onSeasonLockChange={(k, val) => setDiscSeasonLocks(prev => ({ ...prev, [k]: val }))}
               onRequestApprove={setConfirmApproveModal}
               onDiscard={onDiscard}
+              isCollapsed={Boolean(collapsedDiscs[groupKey])}
+              onToggleCollapse={() => toggleDiscCollapse(groupKey)}
             />
           );
         })}

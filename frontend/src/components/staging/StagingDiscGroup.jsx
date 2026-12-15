@@ -1,5 +1,5 @@
 import React from 'react';
-import { Sparkles, Check, ListOrdered, Clapperboard, Tv, X, Copy, RotateCcw } from 'lucide-react';
+import { Sparkles, Check, ListOrdered, Clapperboard, Tv, X, Copy, RotateCcw, ChevronDown, ChevronUp } from 'lucide-react';
 import OpticalDiscIcon from '../icons/OpticalDiscIcon';
 import FilmCutIcon from '../icons/FilmCutIcon';
 import { DvdLogoIcon, BluRayLogoIcon, UltraHdLogoIcon } from '../icons/MediaFormatLogos';
@@ -51,6 +51,8 @@ export default function StagingDiscGroup({
   seasonLock,
   onSeasonLockChange,
   onOpenPreviewModal,
+  isCollapsed = false,
+  onToggleCollapse,
 }) {
   const firstTrack = discTracks[0];
   const isMovieDisc = discTracks.some(t => (t.media_type || '').toLowerCase() === 'movie');
@@ -121,9 +123,12 @@ export default function StagingDiscGroup({
   return (
     <div className="bg-surface-950/70 border border-slate-800/80 rounded-xl overflow-hidden shadow-md">
       {/* Disc Group Header */}
-      <div className="bg-slate-900/90 border-b border-slate-800 px-5 py-3 space-y-2.5">
-        {/* Top Row: Disc Title/Metadata on Left, Approve Disc Button on Far Right */}
-        <div className="flex items-center justify-between gap-3">
+      <div className={`bg-slate-900/90 px-5 py-3 ${!isCollapsed ? 'border-b border-slate-800 space-y-2.5' : ''}`}>
+        {/* Top Row: Disc Title/Metadata on Left, Approve Disc & Collapse Toggle on Far Right */}
+        <div
+          onClick={onToggleCollapse}
+          className={`flex items-center justify-between gap-3 ${onToggleCollapse ? 'cursor-pointer select-none' : ''}`}
+        >
           <div className="flex items-center space-x-3 min-w-0">
             {is4K ? (
               <UltraHdLogoIcon className="h-6 w-auto text-white/90 shrink-0" />
@@ -186,17 +191,20 @@ export default function StagingDiscGroup({
             </div>
           </div>
 
-          {/* Right Side: Approve Disc Button */}
-          <div className="flex items-center space-x-3.5 shrink-0">
+          {/* Right Side: Approve Disc Button + Collapse/Expand Toggle */}
+          <div className="flex items-center space-x-2 shrink-0">
             {canApproveAll && (
               <button
-                onClick={() => onRequestApprove({
-                  type: 'disc',
-                  groupKey,
-                  rawLabel,
-                  show,
-                  tracks: discTracks
-                })}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRequestApprove({
+                    type: 'disc',
+                    groupKey,
+                    rawLabel,
+                    show,
+                    tracks: discTracks
+                  });
+                }}
                 disabled={isQueueBusy}
                 className={`relative overflow-hidden flex items-center justify-center space-x-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg ${approveBtnColor} transition-all duration-200 min-w-[130px] disabled:opacity-50 disabled:cursor-not-allowed`}
                 title={`Export all ${discTracks.length} tracks on this disc to Plex`}
@@ -223,10 +231,28 @@ export default function StagingDiscGroup({
                 </span>
               </button>
             )}
+            {onToggleCollapse && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleCollapse();
+                }}
+                className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800/70 transition"
+                title={isCollapsed ? 'Expand disc tracks' : 'Collapse disc tracks'}
+              >
+                {isCollapsed ? (
+                  <ChevronDown className="w-4 h-4" />
+                ) : (
+                  <ChevronUp className="w-4 h-4" />
+                )}
+              </button>
+            )}
           </div>
         </div>
 
         {/* Bottom Row: Disc Actions Toolbar */}
+        {!isCollapsed && (
         <div className="flex flex-wrap items-center gap-2">
           {movieForm.isOpen ? (
             <div className="flex items-center space-x-2 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 shadow-inner">
@@ -484,10 +510,11 @@ export default function StagingDiscGroup({
             </>
           )}
         </div>
+        )}
       </div>
 
       {/* Track Cards Grid */}
-      {(() => {
+      {!isCollapsed && (() => {
         const { duplicateGroups, regularTracks } = partitionDiscTracksByDuplicates(discTracks, duplicateMap);
         const dupRecommendations = {};
         for (const group of duplicateGroups) {
