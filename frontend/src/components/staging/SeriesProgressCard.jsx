@@ -5,8 +5,6 @@ import {
   AlertCircle,
   Copy,
   X,
-  ChevronDown,
-  ChevronUp,
 } from 'lucide-react';
 
 const STATUS_STYLE = {
@@ -61,16 +59,27 @@ export default function SeriesProgressCard({ seriesList }) {
       {seriesList.map(series => {
         const showTitle = series.show_title;
         const total = Math.max(series.total_episodes || 0, 1);
-        const pct = Math.round(((series.covered_episodes || 0) / total) * 100);
-        const stagedPct = Math.min(100, ((series.staged_episodes || 0) / total) * 100);
-        const libOnlyPct = Math.min(Math.max(0, 100 - stagedPct), ((series.library_only_episodes || 0) / total) * 100);
+        const seasonCount = series.total_seasons || (series.seasons || []).length;
+        const libPct = Math.min(100, ((series.library_episodes || 0) / total) * 100);
+        const stagedOnlyCount = Math.max(0, (series.covered_episodes || 0) - (series.library_episodes || 0));
+        const stagedBarPct = Math.min(Math.max(0, 100 - libPct), (stagedOnlyCount / total) * 100);
         const expandedTarget = expandedByShow[showTitle] ?? null;
         const seasonFilter = seasonFilterByShow[showTitle] || 'all';
         const isComplete = (series.missing_episodes || 0) === 0;
 
         let drawerTitle = '';
         let drawerEpisodes = [];
-        if (expandedTarget === 'missing') {
+        if (expandedTarget === 'library') {
+          drawerTitle = `In Plex Across All Seasons (${series.library_episodes})`;
+          drawerEpisodes = (series.seasons || []).flatMap(s =>
+            (s.episodes || []).filter(ep => Boolean(ep.in_library) || ep.status === 'library' || ep.status === 'staged_and_library')
+          );
+        } else if (expandedTarget === 'staged') {
+          drawerTitle = `Staged Episodes Across All Seasons (${series.staged_episodes})`;
+          drawerEpisodes = (series.seasons || []).flatMap(s =>
+            (s.episodes || []).filter(ep => (ep.staged_copies || 0) > 0 || ep.status === 'staged' || ep.status === 'staged_and_library' || ep.status === 'duplicate')
+          );
+        } else if (expandedTarget === 'missing') {
           drawerTitle = `Missing Episodes Across All Seasons (${series.missing_episodes})`;
           drawerEpisodes = (series.seasons || []).flatMap(s =>
             (s.episodes || []).filter(ep => ep.status === 'missing')
@@ -103,14 +112,24 @@ export default function SeriesProgressCard({ seriesList }) {
                         {showTitle}
                         {series.year ? ` (${series.year})` : ''}
                       </span>
-                      <span className="pill-emerald">
-                        {series.covered_episodes}/{series.total_episodes} Episodes ({pct}%)
-                      </span>
                       {series.library_episodes > 0 && (
-                        <span className="pill-blue" title="Episodes already exported or present in your Plex TV library">
+                        <button
+                          type="button"
+                          onClick={() => toggleTarget(showTitle, 'library')}
+                          className={`pill-blue cursor-pointer transition ${expandedTarget === 'library' ? 'ring-1 ring-blue-400/70 brightness-110' : 'hover:brightness-110'}`}
+                          title="Inspect all episodes currently in your Plex TV library"
+                        >
                           {series.library_episodes} In Plex
-                        </span>
+                        </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => toggleTarget(showTitle, 'staged')}
+                        className={`pill-emerald cursor-pointer transition ${expandedTarget === 'staged' ? 'ring-1 ring-emerald-400/70 brightness-110' : 'hover:brightness-110'}`}
+                        title="Inspect all staged episodes across every season"
+                      >
+                        {series.staged_episodes} Staged
+                      </button>
                       {series.missing_episodes > 0 && (
                         <button
                           type="button"
@@ -129,48 +148,34 @@ export default function SeriesProgressCard({ seriesList }) {
                         </span>
                       )}
                     </div>
+                    <p className="text-[11px] text-slate-400 font-medium mt-0.5">
+                      {seasonCount} {seasonCount === 1 ? 'Season' : 'Seasons'} • {series.total_episodes} {series.total_episodes === 1 ? 'Episode' : 'Episodes'}
+                    </p>
                   </div>
                 </div>
 
-                <div className="flex items-center space-x-2 shrink-0">
-                  {isComplete ? (
+                {isComplete && (
+                  <div className="flex items-center space-x-2 shrink-0">
                     <span className="pill-emerald">
                       <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                       <span>Complete Series ✓</span>
                     </span>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => toggleTarget(showTitle, 'missing')}
-                      className={`flex items-center space-x-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border transition cursor-pointer ${
-                        expandedTarget === 'missing'
-                          ? 'bg-rose-500/30 border-rose-400/70 text-rose-100'
-                          : 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border-rose-500/30'
-                      }`}
-                    >
-                      <span>{expandedTarget === 'missing' ? 'Hide Missing' : `View Missing (${series.missing_episodes})`}</span>
-                      {expandedTarget === 'missing' ? (
-                        <ChevronUp className="w-3.5 h-3.5" />
-                      ) : (
-                        <ChevronDown className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                  )}
-                </div>
+                  </div>
+                )}
               </div>
 
-              {/* Overall Progress Bar (emerald = staged, blue = Plex-only) */}
-              <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden flex mt-2.5" title={`Staged: ${series.staged_episodes} • Plex-only: ${series.library_only_episodes} • Missing: ${series.missing_episodes}`}>
-                {stagedPct > 0 && (
-                  <div
-                    className="h-full bg-emerald-500 transition-all duration-300"
-                    style={{ width: `${stagedPct}%` }}
-                  />
-                )}
-                {libOnlyPct > 0 && (
+              {/* Overall Progress Bar (blue = In Plex, emerald = Staged) */}
+              <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden flex mt-2.5" title={`In Plex: ${series.library_episodes} • Staged: ${series.staged_episodes} • Missing: ${series.missing_episodes}`}>
+                {libPct > 0 && (
                   <div
                     className="h-full bg-blue-500 transition-all duration-300"
-                    style={{ width: `${libOnlyPct}%` }}
+                    style={{ width: `${libPct}%` }}
+                  />
+                )}
+                {stagedBarPct > 0 && (
+                  <div
+                    className="h-full bg-emerald-500 transition-all duration-300"
+                    style={{ width: `${stagedBarPct}%` }}
                   />
                 )}
               </div>
@@ -245,8 +250,8 @@ export default function SeriesProgressCard({ seriesList }) {
                   </div>
 
                   <div className="flex items-center space-x-3 text-[10px] font-mono text-slate-400">
-                    <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-emerald-400 inline-block" /><span>Staged</span></span>
                     <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-blue-400 inline-block" /><span>In Plex</span></span>
+                    <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-emerald-400 inline-block" /><span>Staged</span></span>
                     <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-amber-400 inline-block" /><span>Duplicate</span></span>
                     <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-rose-400 inline-block" /><span>Missing</span></span>
                     <button
@@ -262,7 +267,7 @@ export default function SeriesProgressCard({ seriesList }) {
 
                 {drawerEpisodes.length === 0 ? (
                   <p className="text-xs text-slate-400 py-2">
-                    No missing episodes in this view.
+                    No matching episodes in this view.
                   </p>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 max-h-72 overflow-y-auto custom-scrollbar pr-1">
