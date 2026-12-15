@@ -9,8 +9,8 @@ import {
 
 const STATUS_STYLE = {
   missing: {
-    chip: 'bg-rose-950/25 border-rose-500/35 text-rose-100',
-    badge: 'text-rose-300 bg-rose-500/15 border-rose-500/30',
+    chip: 'bg-slate-900/70 border-slate-700/70 text-slate-300',
+    badge: 'text-slate-400 bg-slate-800/90 border-slate-700/80',
     label: () => 'Missing',
   },
   duplicate: {
@@ -55,10 +55,10 @@ const SEASON_CATEGORY_PALETTE = {
     checkClass: 'text-amber-400',
   },
   missing: {
-    fill: 'rgba(244, 63, 94, 0.14)',
-    border: 'rgba(244, 63, 94, 0.40)',
-    textClass: 'text-rose-200',
-    checkClass: 'text-rose-400',
+    fill: 'rgba(100, 116, 139, 0.14)',
+    border: 'rgba(100, 116, 139, 0.35)',
+    textClass: 'text-slate-300',
+    checkClass: 'text-slate-400',
   },
 };
 
@@ -266,7 +266,7 @@ export default function SeriesProgressCard({ seriesList }) {
                         <button
                           type="button"
                           onClick={() => toggleTarget(showTitle, 'missing')}
-                          className={`pill-rose cursor-pointer transition ${expandedTarget === 'missing' ? 'ring-1 ring-rose-400/70 brightness-110' : 'hover:brightness-110'}`}
+                          className={`pill-neutral cursor-pointer transition ${expandedTarget === 'missing' ? 'bg-slate-700/90 border-slate-500/80 text-white' : 'hover:bg-slate-700/80'}`}
                           title="Inspect all missing episodes across every season"
                         >
                           <AlertCircle className="w-3 h-3 shrink-0" />
@@ -331,7 +331,7 @@ export default function SeriesProgressCard({ seriesList }) {
                     {sComplete ? (
                       <CheckCircle2 className={`w-3.5 h-3.5 shrink-0 ${marker.checkClass}`} />
                     ) : (
-                      <span className="text-[10px] text-rose-300 font-semibold">
+                      <span className="text-[10px] text-slate-400 font-semibold">
                         -{season.missing_episodes}
                       </span>
                     )}
@@ -364,7 +364,7 @@ export default function SeriesProgressCard({ seriesList }) {
                           type="button"
                           onClick={() => setSeasonFilter(showTitle, 'missing')}
                           className={`px-2 py-0.5 font-medium transition ${
-                            seasonFilter === 'missing' ? 'bg-rose-950/60 text-rose-200' : 'bg-slate-950 text-slate-400 hover:text-white'
+                            seasonFilter === 'missing' ? 'bg-slate-700 text-white' : 'bg-slate-950 text-slate-400 hover:text-white'
                           }`}
                         >
                           Missing Only
@@ -377,7 +377,7 @@ export default function SeriesProgressCard({ seriesList }) {
                     <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-blue-400 inline-block" /><span>In Plex</span></span>
                     <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-emerald-400 inline-block" /><span>Staged</span></span>
                     <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-amber-400 inline-block" /><span>Duplicate</span></span>
-                    <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-rose-400 inline-block" /><span>Missing</span></span>
+                    <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-slate-400 inline-block" /><span>Missing</span></span>
                     <button
                       type="button"
                       onClick={() => toggleTarget(showTitle, expandedTarget)}
