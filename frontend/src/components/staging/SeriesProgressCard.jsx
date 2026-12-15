@@ -35,6 +35,110 @@ const STATUS_STYLE = {
   },
 };
 
+const SEASON_CATEGORY_PALETTE = {
+  plex: {
+    fill: 'rgba(59, 130, 246, 0.16)',
+    border: 'rgba(59, 130, 246, 0.45)',
+    textClass: 'text-blue-200',
+    checkClass: 'text-blue-400',
+  },
+  staged: {
+    fill: 'rgba(16, 185, 129, 0.16)',
+    border: 'rgba(16, 185, 129, 0.45)',
+    textClass: 'text-emerald-200',
+    checkClass: 'text-emerald-400',
+  },
+  duplicate: {
+    fill: 'rgba(245, 158, 11, 0.18)',
+    border: 'rgba(245, 158, 11, 0.50)',
+    textClass: 'text-amber-200',
+    checkClass: 'text-amber-400',
+  },
+  missing: {
+    fill: 'rgba(244, 63, 94, 0.14)',
+    border: 'rgba(244, 63, 94, 0.40)',
+    textClass: 'text-rose-200',
+    checkClass: 'text-rose-400',
+  },
+};
+
+function getSeasonMarkerStyle(season) {
+  const plexCount = season.library_episodes || 0;
+  const dupCount = season.duplicate_episodes || 0;
+  const stagedNonDupCount = Math.max(0, (season.staged_episodes || 0) - dupCount);
+  const missingCount = season.missing_episodes || 0;
+
+  const hasPlex = plexCount > 0;
+  const hasStaged = stagedNonDupCount > 0;
+  const hasDup = dupCount > 0;
+  const hasMissing = missingCount > 0;
+
+  const cats = [];
+  const breakdown = [];
+  if (hasPlex) {
+    cats.push('plex');
+    breakdown.push(`${plexCount} In Plex`);
+  }
+  if (hasStaged) {
+    cats.push('staged');
+    breakdown.push(`${stagedNonDupCount} Staged`);
+  }
+  if (hasDup) {
+    cats.push('duplicate');
+    breakdown.push(`${dupCount} ${dupCount === 1 ? 'Duplicate' : 'Duplicates'}`);
+  }
+  if (hasMissing) {
+    cats.push('missing');
+    breakdown.push(`${missingCount} Missing`);
+  }
+
+  const tooltip = breakdown.length > 0
+    ? `Click to inspect Season ${season.season} (${breakdown.join(', ')})`
+    : `Click to inspect Season ${season.season} episodes`;
+
+  if (cats.length === 0) {
+    return {
+      style: {},
+      className: 'bg-slate-900/80 border-slate-800 text-slate-300',
+      checkClass: 'text-slate-400',
+      tooltip,
+    };
+  }
+
+  if (cats.length === 1) {
+    const p = SEASON_CATEGORY_PALETTE[cats[0]];
+    return {
+      style: {
+        backgroundColor: p.fill,
+        borderColor: p.border,
+      },
+      className: p.textClass,
+      checkClass: p.checkClass,
+      tooltip,
+    };
+  }
+
+  const fillStops = cats.map(c => SEASON_CATEGORY_PALETTE[c].fill).join(', ');
+  const borderStops = cats.map(c => SEASON_CATEGORY_PALETTE[c].border).join(', ');
+  const checkClass = hasDup
+    ? 'text-amber-400'
+    : (hasPlex && hasStaged)
+    ? 'text-cyan-300'
+    : SEASON_CATEGORY_PALETTE[cats[0]].checkClass;
+
+  return {
+    style: {
+      backgroundImage: `linear-gradient(90deg, ${fillStops}), linear-gradient(90deg, #11161f, #11161f), linear-gradient(90deg, ${borderStops})`,
+      backgroundOrigin: 'border-box',
+      backgroundClip: 'padding-box, padding-box, border-box',
+      borderColor: 'transparent',
+    },
+    className: 'text-white',
+    checkClass,
+    tooltip,
+  };
+}
+
 export default function SeriesProgressCard({ seriesList }) {
   const [expandedByShow, setExpandedByShow] = useState({});
   const [seasonFilterByShow, setSeasonFilterByShow] = useState({});
@@ -208,26 +312,24 @@ export default function SeriesProgressCard({ seriesList }) {
               {(series.seasons || []).map(season => {
                 const isSelected = expandedTarget === season.season;
                 const sComplete = season.missing_episodes === 0;
+                const marker = getSeasonMarkerStyle(season);
                 return (
                   <button
                     key={season.season}
                     type="button"
                     onClick={() => toggleTarget(showTitle, season.season)}
-                    className={`flex items-center space-x-2 px-2.5 py-1 rounded-lg border text-xs font-mono transition ${
-                      isSelected
-                        ? 'bg-slate-800 border-slate-500 text-white shadow-sm'
-                        : sComplete
-                        ? 'bg-emerald-950/20 border-emerald-500/30 text-emerald-200 hover:border-emerald-400/50'
-                        : 'bg-slate-900/80 border-slate-800 text-slate-300 hover:border-slate-600'
+                    style={marker.style}
+                    className={`flex items-center space-x-2 px-2.5 py-1 rounded-lg border text-xs font-mono transition cursor-pointer ${marker.className} ${
+                      isSelected ? 'ring-1 ring-white/50 brightness-125 shadow-sm' : 'hover:brightness-110'
                     }`}
-                    title={`Click to inspect Season ${season.season} episodes`}
+                    title={marker.tooltip}
                   >
                     <span className="font-bold">S{String(season.season).padStart(2, '0')}</span>
-                    <span className="text-slate-400">
+                    <span className="text-slate-300/80">
                       {season.covered_episodes}/{season.total_episodes}
                     </span>
                     {sComplete ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <CheckCircle2 className={`w-3.5 h-3.5 shrink-0 ${marker.checkClass}`} />
                     ) : (
                       <span className="text-[10px] text-rose-300 font-semibold">
                         -{season.missing_episodes}
