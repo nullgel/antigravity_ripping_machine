@@ -904,7 +904,13 @@ async def run_disc_pipeline(
                                 def _sel_progress(pct, op, eta=None, speed_mb=None, speed_mult=None, _pos=title_pos):
                                     scaled_pct = min(99.0, ((_pos + (float(pct or 0.0) / 100.0)) / total_sel) * 100.0)
                                     label_op = f"Title {_pos + 1}/{total_sel}: {op}" if total_sel > 1 else op
-                                    rip_progress(scaled_pct, label_op, eta=eta, speed_mb=speed_mb, speed_mult=speed_mult)
+                                    rip_progress(
+                                        scaled_pct,
+                                        label_op,
+                                        eta=eta,
+                                        read_speed_mb=speed_mb,
+                                        read_speed_multiplier=speed_mult,
+                                    )
 
                                 batch = await api.ripper.rip_disc(
                                     device=dev,

@@ -960,5 +960,34 @@ async def test_ripper_selective_title_spec_and_disc_info_enrichment(tmp_path):
     assert [p.name for p in saved] == ["title_t03.mkv"]
 
 
+@pytest.mark.asyncio
+async def test_ripper_kills_subprocess_if_initial_progress_callback_raises(tmp_path):
+    ripper = MakeMKVRipper()
+    mock_proc = MagicMock()
+    mock_proc.pid = 88811
+    mock_proc.returncode = None
+    mock_proc.stdout = AsyncMock()
+    mock_proc.kill = MagicMock()
+
+    async def wait_after_kill():
+        mock_proc.returncode = -9
+        return -9
+
+    mock_proc.wait = AsyncMock(side_effect=wait_after_kill)
+
+    def bad_callback(_pct, _op, _eta):
+        raise RuntimeError("boom in progress callback")
+
+    with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=mock_proc)), \
+         patch("asyncio.sleep", new=AsyncMock()), \
+         patch("backend.core.ripper.MakeMKVRipper._resolve_binary", return_value="makemkvcon"):
+        with pytest.raises(RuntimeError, match="boom in progress callback"):
+            await ripper.rip_disc("/dev/sr5", tmp_path, progress_callback=bad_callback)
+
+    mock_proc.kill.assert_called_once()
+    mock_proc.wait.assert_awaited_once()
+    assert "/dev/sr5" not in ripper._active_processes
+
+
 
 

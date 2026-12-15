@@ -1350,6 +1350,87 @@ def test_pipeline_selective_hba_dvd_uses_makemkv_and_preserves_selected_tracks(t
     asyncio.run(verify_selective_staging())
 
 
+def test_pipeline_selective_makemkv_progress_callback_with_speed_args(tmp_path):
+    import asyncio
+    from contextlib import ExitStack
+    from unittest.mock import AsyncMock, MagicMock
+    from backend.api import main as api_main
+    from backend.api.schemas import DriveInfo
+    from backend.core.job_store import JobStore
+    from backend.core.ripper import MakeMKVRipper
+    from backend.services.pipeline import run_disc_pipeline
+
+    async def verify_progress_callback():
+        dev = "/dev/sr5"
+        ripper = MakeMKVRipper()
+        drv = DriveInfo(
+            device_path=dev,
+            state=DriveState.DISC_DETECTED.value,
+            disc_label="REGULAR_SHOW_SEASON_4_DISC_2",
+            disc_type="DVD",
+        )
+        local_store = JobStore(tmp_path / "sel_prog.db")
+        await local_store.init_db()
+        out_mkv = tmp_path / "raw" / "sel_mkv" / "C3_t03.mkv"
+        out_mkv.parent.mkdir(parents=True, exist_ok=True)
+        out_mkv.write_bytes(b"\x00" * 1024)
+
+        async def fake_rip_disc(*, progress_callback=None, **_kwargs):
+            assert progress_callback is not None
+            progress_callback(50.0, "Saving...", 10, 8.2, 5.9)
+            return [out_mkv]
+
+        process_mock = AsyncMock()
+        ws_mock = AsyncMock()
+        def capture_spawn(coro, **_kw):
+            if asyncio.iscoroutine(coro):
+                return asyncio.get_running_loop().create_task(coro)
+            return None
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(api_main, "job_store", local_store))
+            stack.enter_context(patch.object(api_main, "ripper", ripper))
+            stack.enter_context(patch.object(api_main, "active_pipeline_drives", set()))
+            stack.enter_context(patch.object(api_main, "_is_drive_ejected", return_value=False))
+            stack.enter_context(patch.object(api_main.settings, "staging_dir", tmp_path))
+            stack.enter_context(patch.object(api_main.settings, "max_read_speed", 0))
+            stack.enter_context(patch.object(api_main.drive_manager, "_drives", {dev: drv}))
+            stack.enter_context(patch.object(api_main.drive_manager, "get_disc_fingerprint", return_value="fp-rs4d2"))
+            stack.enter_context(patch.object(api_main.drive_manager, "lock_tray", return_value=True))
+            stack.enter_context(patch.object(api_main.drive_manager, "unlock_tray", return_value=True))
+            stack.enter_context(patch.object(api_main.drive_manager, "set_drive_busy"))
+            stack.enter_context(patch.object(api_main.drive_manager, "ensure_dvd_region", return_value=True))
+            stack.enter_context(patch.object(api_main.drive_manager, "set_drive_read_speed", return_value=True))
+            stack.enter_context(patch.object(api_main.drive_manager, "record_completed_disc", new=MagicMock()))
+            stack.enter_context(patch.object(api_main.drive_manager, "unlock_and_eject", return_value=True))
+            stack.enter_context(patch.object(api_main.drive_manager, "clear_drive_error"))
+            stack.enter_context(patch.object(api_main.metadata_fetcher, "clean_disc_title", return_value=("Regular Show", 4, 2)))
+            stack.enter_context(patch("backend.services.pipeline._check_pre_rip_animated", new=AsyncMock(return_value=True)))
+            stack.enter_context(patch("backend.services.pipeline._validate_or_salvage_boxset_rip", new=AsyncMock()))
+            stack.enter_context(patch("backend.services.pipeline.process_ripped_tracks", new=process_mock))
+            stack.enter_context(patch.object(api_main.job_store, "record_drive_rip_result", new=AsyncMock()))
+            stack.enter_context(patch.object(api_main, "emit_log", new=AsyncMock()))
+            stack.enter_context(patch.object(api_main, "broadcast_ws", new=ws_mock))
+            stack.enter_context(patch.object(ripper, "rip_disc", side_effect=fake_rip_disc))
+            stack.enter_context(patch("backend.services.pipeline.spawn", side_effect=capture_spawn))
+            await run_disc_pipeline(
+                "REGULAR_SHOW_SEASON_4_DISC_2",
+                "DVD",
+                dev,
+                selected_titles=[3],
+                title_backend="makemkv",
+            )
+
+        process_mock.assert_awaited_once()
+        progress_msgs = [
+            call.args[1] for call in ws_mock.call_args_list
+            if call.args and call.args[0] == "job_progress"
+        ]
+        assert any(msg.get("read_speed_mb") == 8.2 and msg.get("read_speed_multiplier") == 5.9 for msg in progress_msgs)
+
+    asyncio.run(verify_progress_callback())
+
+
 
 
 

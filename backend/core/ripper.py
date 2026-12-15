@@ -237,16 +237,35 @@ class MakeMKVRipper:
 
         dmesg_baseline = len(self._get_dmesg_lines())
 
+        import inspect as _inspect
+
+        proc = None
+
+        async def _cleanup_proc() -> None:
+            self._active_processes.pop(device, None)
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    wait_res = proc.wait()
+                    if _inspect.isawaitable(wait_res):
+                        await asyncio.wait_for(wait_res, timeout=5.0)
+                except Exception:
+                    pass
+
         # Stagger concurrent starts by 8.0s so drives don't contend for initial SCSI probe
-        async with self._launch_lock:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                env=self._makemkv_env(),
-            )
-            self._active_processes[device] = proc
-            await asyncio.sleep(8.0)
+        try:
+            async with self._launch_lock:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    env=self._makemkv_env(),
+                )
+                self._active_processes[device] = proc
+                await asyncio.sleep(8.0)
+        except BaseException:
+            await _cleanup_proc()
+            raise
 
         ripped_files = []
         current_title_progress = 0.0
@@ -304,9 +323,6 @@ class MakeMKVRipper:
                     progress_callback(pct, op, eta, current_read_speed_mb, current_read_speed_mult)
                 except TypeError:
                     progress_callback(pct, op, eta)
-
-        # Notify initial opening state so UI immediately reflects active work
-        _notify_progress(0.0, "Opening disc & reading TOC...", None)
 
         def _output_mkv_bytes() -> int:
             try:
@@ -371,6 +387,8 @@ class MakeMKVRipper:
         open_phase_start = time.monotonic()
 
         try:
+            # Notify initial opening state so UI immediately reflects active work
+            _notify_progress(0.0, "Opening disc & reading TOC...", None)
             assert proc.stdout is not None
             while True:
                 # Dynamic timeout based on phase
@@ -671,12 +689,7 @@ class MakeMKVRipper:
             await proc.wait()
             rc = proc.returncode
         finally:
-            self._active_processes.pop(device, None)
-            if proc.returncode is None:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+            await _cleanup_proc()
 
         was_cancelled = (device in self._cancelled_devices) or (rc in (-15, -9, 143, 137))
         if was_cancelled:
