@@ -212,9 +212,6 @@ export default function SeriesProgressCard({ seriesList }) {
                   </button>
                 );
               })}
-              <span className="text-[11px] text-slate-500 ml-auto">
-                Click a season to inspect episodes
-              </span>
             </div>
 
             {/* Expandable Episode Drawer */}
