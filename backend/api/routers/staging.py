@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from backend.api.schemas import (
     ApprovalRequest,
@@ -1022,12 +1022,67 @@ async def cleanup_superseded_staged_tracks(exported_track_ids: list[str]):
         await db.commit()
 
 
+def _resolve_track_export_meta(track: dict, req: Optional[ApprovalRequest] = None) -> dict:
+    media_type = ((req.media_type if req else None) or track.get("media_type") or "tv").lower()
+    year = req.year if (req and req.year is not None) else track.get("year")
+    show = (req.show_title if req else None) or track.get("canonical_show") or "Unknown Title"
+    season = (req.season if req else None) or track.get("canonical_season") or 1
+    episode = req.episode if (req and req.episode is not None) else track.get("canonical_episode")
+    title = (req.episode_title if req else None) or track.get("canonical_title") or (
+        f"Episode {episode}" if episode else ("Movie" if media_type == "movie" else "Special Feature")
+    )
+    second_episode = (
+        req.second_episode if (req and req.second_episode is not None) else track.get("second_episode")
+    )
+    second_title = (req.second_title if req else None) or track.get("second_title")
+    return {
+        "media_type": media_type,
+        "year": year,
+        "show": show,
+        "season": season,
+        "episode": episode,
+        "title": title,
+        "second_episode": second_episode,
+        "second_title": second_title,
+    }
+
+
+def _format_conflict_entry(api, track: dict, dest: Path, src_file: Path, *, title: str) -> dict:
+    try:
+        rel_dest = dest.relative_to(api.file_organizer.media_dir).as_posix()
+    except ValueError:
+        rel_dest = str(dest)
+
+    existing_size_bytes = None
+    try:
+        existing_size_bytes = dest.stat().st_size
+    except OSError:
+        pass
+
+    new_size_bytes = None
+    try:
+        new_size_bytes = src_file.stat().st_size
+    except OSError:
+        pass
+
+    return {
+        "track_id": track["id"],
+        "disc_label": track.get("disc_label"),
+        "track_index": track.get("track_index"),
+        "title": title,
+        "destination": rel_dest,
+        "filename": dest.name,
+        "existing_size_bytes": existing_size_bytes,
+        "new_size_bytes": new_size_bytes,
+    }
+
+
 @router.post("/api/staging/approve")
 async def approve_staged_track(req: ApprovalRequest):
     api = _api()
     async with api.job_store.get_connection() as db:
         async with db.execute("""
-            SELECT t.*, j.disc_type, j.active_profile
+            SELECT t.*, j.disc_label, j.disc_type, j.active_profile
             FROM tracks t
             LEFT JOIN jobs j ON t.job_id = j.id
             WHERE t.id = ?
@@ -1037,16 +1092,15 @@ async def approve_staged_track(req: ApprovalRequest):
                 raise HTTPException(status_code=404, detail="Track not found")
             track = dict(row)
 
-    media_type = (req.media_type or track.get("media_type") or "tv").lower()
-    year = req.year if req.year is not None else track.get("year")
-    show = req.show_title or track.get("canonical_show") or "Unknown Title"
-    season = req.season or track.get("canonical_season") or 1
-    episode = req.episode if req.episode is not None else track.get("canonical_episode")
-    title = req.episode_title or track.get("canonical_title") or (
-        f"Episode {episode}" if episode else ("Movie" if media_type == "movie" else "Special Feature")
-    )
-    second_episode = req.second_episode if req.second_episode is not None else track.get("second_episode")
-    second_title = req.second_title or track.get("second_title")
+    meta = _resolve_track_export_meta(track, req)
+    media_type = meta["media_type"]
+    year = meta["year"]
+    show = meta["show"]
+    season = meta["season"]
+    episode = meta["episode"]
+    title = meta["title"]
+    second_episode = meta["second_episode"]
+    second_title = meta["second_title"]
 
     src_file = Path(track.get("transcode_path") or track["raw_path"])
     if not src_file.exists():
@@ -1063,6 +1117,19 @@ async def approve_staged_track(req: ApprovalRequest):
         media_type=media_type,
         disc_type=track.get("disc_type") or track.get("active_profile"),
     )
+    if dest.exists() and not req.overwrite_existing:
+        conflict = _format_conflict_entry(api, track, dest, src_file, title=title)
+        return JSONResponse(
+            status_code=409,
+            content={
+                "status": "overwrite_confirmation_required",
+                "detail": f"File already exists in Plex: {conflict['destination']}",
+                "total_tracks": 1,
+                "non_conflicting_count": 0,
+                "conflicts": [conflict],
+            },
+        )
+
     exported = await asyncio.to_thread(api.file_organizer.move_to_library, src_file, dest)
 
     await api.job_store.update_track(
@@ -1200,7 +1267,79 @@ async def approve_all_staged(req: Optional[BulkApproveRequest] = None):
             unique_tracks.append(t)
     tracks = unique_tracks
 
-    total = len(tracks)
+    prepared = []
+    conflicts = []
+    for track in tracks:
+        meta = _resolve_track_export_meta(track)
+        src_file = Path(track.get("transcode_path") or track["raw_path"])
+        src_exists = src_file.exists()
+        dest = None
+        exists_in_plex = False
+        if src_exists:
+            dest = api.file_organizer.build_destination_path(
+                show_title=meta["show"],
+                season=meta["season"],
+                episode=meta["episode"],
+                episode_title=meta["title"],
+                year=meta["year"],
+                second_episode=meta["second_episode"],
+                second_title=meta["second_title"],
+                media_type=meta["media_type"],
+                disc_type=track.get("disc_type") or track.get("active_profile"),
+            )
+            exists_in_plex = dest.exists()
+            if exists_in_plex:
+                conflicts.append(_format_conflict_entry(api, track, dest, src_file, title=meta["title"]))
+
+        prepared.append({
+            "track": track,
+            "meta": meta,
+            "src_file": src_file,
+            "src_exists": src_exists,
+            "dest": dest,
+            "exists_in_plex": exists_in_plex,
+        })
+
+    non_conflicting_count = sum(
+        1 for item in prepared if item["src_exists"] and not item["exists_in_plex"]
+    )
+    overwrite_all = bool(req and req.overwrite_existing)
+    has_selective = bool(req and (req.overwrite_track_ids is not None or req.skip_existing))
+    allowed_overwrite_ids = set(req.overwrite_track_ids or []) if req else set()
+
+    if conflicts and not overwrite_all and not has_selective:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "status": "overwrite_confirmation_required",
+                "detail": f"{len(conflicts)} destination file(s) already exist in Plex.",
+                "total_tracks": len(tracks),
+                "non_conflicting_count": non_conflicting_count,
+                "conflicts": conflicts,
+            },
+        )
+
+    export_items = []
+    skipped_existing_count = 0
+    for item in prepared:
+        if item["exists_in_plex"] and not overwrite_all and item["track"]["id"] not in allowed_overwrite_ids:
+            skipped_existing_count += 1
+            continue
+        export_items.append(item)
+
+    if not export_items:
+        await api.emit_log(
+            f"Bulk export skipped {skipped_existing_count} track(s) already in Plex.",
+            "info",
+        )
+        return {
+            "status": "skipped_existing",
+            "exported_count": 0,
+            "skipped_existing_count": skipped_existing_count,
+            "errors": [],
+        }
+
+    total = len(export_items)
     await api.emit_log(f"Starting bulk export for {total} staged tracks...", "info")
     exported_count = 0
     exported_track_ids = []
@@ -1218,36 +1357,17 @@ async def approve_all_staged(req: Optional[BulkApproveRequest] = None):
         "job_id": job_id_target,
     })
 
-    for track in tracks:
+    for item in export_items:
+        track = item["track"]
         track_id = track["id"]
-        media_type = (track.get("media_type") or "tv").lower()
-        year = track.get("year")
-        show = track.get("canonical_show") or "Unknown Title"
-        season = track.get("canonical_season") or 1
-        episode = track.get("canonical_episode")
-        title = track.get("canonical_title") or (
-            f"Episode {episode}" if episode else ("Movie" if media_type == "movie" else "Special Feature")
-        )
-        second_episode = track.get("second_episode")
-        second_title = track.get("second_title")
-
-        src_file = Path(track.get("transcode_path") or track["raw_path"])
-        if not src_file.exists():
+        title = item["meta"]["title"]
+        src_file = item["src_file"]
+        if not item["src_exists"]:
             errors.append(f"Track {track_id} ('{title}'): source file missing ({src_file.name})")
             continue
 
         try:
-            dest = api.file_organizer.build_destination_path(
-                show_title=show,
-                season=season,
-                episode=episode,
-                episode_title=title,
-                year=year,
-                second_episode=second_episode,
-                second_title=second_title,
-                media_type=media_type,
-                disc_type=track.get("disc_type") or track.get("active_profile"),
-            )
+            dest = item["dest"]
             await api.broadcast_ws("bulk_export_progress", {
                 "current": exported_count,
                 "total": total,
@@ -1293,6 +1413,11 @@ async def approve_all_staged(req: Optional[BulkApproveRequest] = None):
         "job_id": job_id_target,
     })
 
+    if skipped_existing_count > 0:
+        await api.emit_log(
+            f"Bulk export left {skipped_existing_count} existing track(s) in staging untouched.",
+            "info",
+        )
     if errors:
         await api.emit_log(
             f"Bulk export skipped {len(errors)} track(s) due to missing staging files: {'; '.join(errors[:3])}",
@@ -1302,7 +1427,12 @@ async def approve_all_staged(req: Optional[BulkApproveRequest] = None):
     staged = await api.job_store.get_staged_tracks()
     await api.broadcast_ws("staging_update", [TrackResponse(**t).model_dump() for t in staged])
 
-    return {"status": "completed", "exported_count": exported_count, "errors": errors}
+    return {
+        "status": "completed",
+        "exported_count": exported_count,
+        "skipped_existing_count": skipped_existing_count,
+        "errors": errors,
+    }
 
 
 @router.post("/api/staging/bulk_assign")

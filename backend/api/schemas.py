@@ -228,6 +228,7 @@ class ApprovalRequest(BaseModel):
     second_title: Optional[str] = None
     media_type: Optional[str] = None
     year: Optional[int] = None
+    overwrite_existing: bool = False
 
 
 class TrackUpdateRequest(BaseModel):
@@ -365,6 +366,9 @@ class BulkApproveRequest(BaseModel):
     disc_label: Optional[str] = None
     job_id: Optional[str] = None
     track_ids: Optional[list[str]] = None
+    overwrite_existing: bool = False
+    overwrite_track_ids: Optional[list[str]] = None
+    skip_existing: bool = False
 
 
 class StorageFileItem(BaseModel):

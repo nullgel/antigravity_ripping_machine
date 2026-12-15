@@ -3,6 +3,7 @@ import { Sparkles, CheckCheck, ListOrdered, Copy, RotateCcw } from 'lucide-react
 import MovieTicketIcon from './icons/MovieTicketIcon';
 import SplitTrackModal from './SplitTrackModal';
 import ApproveConfirmModal from './staging/ApproveConfirmModal';
+import OverwriteConfirmModal from './staging/OverwriteConfirmModal';
 import AiMatchAllModal from './staging/AiMatchAllModal';
 import CatalogMatchAllModal from './staging/CatalogMatchAllModal';
 import SeriesProgressCard from './staging/SeriesProgressCard';
@@ -56,6 +57,7 @@ export default function StagingQueue({
   const [splittingDisc, setSplittingDisc] = useState(null);
   const [previewTrack, setPreviewTrack] = useState(null);
   const [confirmApproveModal, setConfirmApproveModal] = useState(null);
+  const [overwriteModal, setOverwriteModal] = useState(null);
   const [isAiMatchAllModalOpen, setIsAiMatchAllModalOpen] = useState(false);
   const [isCatalogMatchAllModalOpen, setIsCatalogMatchAllModalOpen] = useState(false);
   const [showDuplicatesOnly, setShowDuplicatesOnly] = useState(false);
@@ -290,7 +292,7 @@ export default function StagingQueue({
     }
   };
 
-  const handleApproveDisc = async (groupKey) => {
+  const handleApproveDisc = async (groupKey, extraOptions = null) => {
     const discTracks = discs[groupKey] || [];
     if (onApproveAll && discTracks.length > 0) {
       const firstTrack = discTracks[0];
@@ -302,11 +304,19 @@ export default function StagingQueue({
         discLabel: firstTrack?.disc_label
       });
       try {
-        await onApproveAll({
+        const result = await onApproveAll({
           disc_label: firstTrack?.disc_label,
           job_id: firstTrack?.job_id,
-          track_ids: discTracks.map(t => t.id)
+          track_ids: discTracks.map(t => t.id),
+          ...(extraOptions || {})
         });
+        if (result?.conflict) {
+          setOverwriteModal({
+            type: 'disc',
+            groupKey,
+            conflict: result.conflict
+          });
+        }
       } finally {
         setIsBulkApproving(false);
         setBulkApproveScope(null);
@@ -314,13 +324,23 @@ export default function StagingQueue({
     }
   };
 
-  const handleApproveAllTracks = async () => {
+  const handleApproveAllTracks = async (extraOptions = null) => {
     if (onApproveAll) {
       setIsBulkApproving(true);
       setBulkApproveScope({ type: 'all' });
       try {
         const allUniqueTrackIds = allUniqueTracks.map(t => t.id);
-        await onApproveAll(allUniqueTrackIds.length > 0 ? { track_ids: allUniqueTrackIds } : null);
+        const payload = {
+          ...(allUniqueTrackIds.length > 0 ? { track_ids: allUniqueTrackIds } : {}),
+          ...(extraOptions || {})
+        };
+        const result = await onApproveAll(Object.keys(payload).length > 0 ? payload : null);
+        if (result?.conflict) {
+          setOverwriteModal({
+            type: 'all',
+            conflict: result.conflict
+          });
+        }
       } finally {
         setIsBulkApproving(false);
         setBulkApproveScope(null);
@@ -328,16 +348,61 @@ export default function StagingQueue({
     }
   };
 
-  const handleConfirmApprove = () => {
+  const handleConfirmApprove = async () => {
     const pending = confirmApproveModal;
     setConfirmApproveModal(null);
     if (!pending) return;
     if (pending.type === 'all') {
-      handleApproveAllTracks();
+      await handleApproveAllTracks();
     } else if (pending.type === 'disc') {
-      handleApproveDisc(pending.groupKey);
+      await handleApproveDisc(pending.groupKey);
     } else if (pending.type === 'track') {
-      onApprove(pending.track.id, pending.payload);
+      const result = await onApprove(pending.track.id, pending.payload);
+      if (result?.conflict) {
+        setOverwriteModal({
+          type: 'track',
+          track: pending.track,
+          payload: pending.payload,
+          conflict: result.conflict
+        });
+      }
+    }
+  };
+
+  const handleOverwriteAcceptAll = async () => {
+    const pending = overwriteModal;
+    setOverwriteModal(null);
+    if (!pending) return;
+    if (pending.type === 'track') {
+      await onApprove(pending.track.id, { ...(pending.payload || {}), overwrite_existing: true });
+    } else if (pending.type === 'disc') {
+      await handleApproveDisc(pending.groupKey, { overwrite_existing: true });
+    } else if (pending.type === 'all') {
+      await handleApproveAllTracks({ overwrite_existing: true });
+    }
+  };
+
+  const handleOverwriteSelected = async (selectedTrackIds) => {
+    const pending = overwriteModal;
+    setOverwriteModal(null);
+    if (!pending) return;
+    const opts = { overwrite_track_ids: selectedTrackIds, skip_existing: true };
+    if (pending.type === 'disc') {
+      await handleApproveDisc(pending.groupKey, opts);
+    } else if (pending.type === 'all') {
+      await handleApproveAllTracks(opts);
+    }
+  };
+
+  const handleOverwriteSkipExisting = async () => {
+    const pending = overwriteModal;
+    setOverwriteModal(null);
+    if (!pending) return;
+    const opts = { overwrite_track_ids: [], skip_existing: true };
+    if (pending.type === 'disc') {
+      await handleApproveDisc(pending.groupKey, opts);
+    } else if (pending.type === 'all') {
+      await handleApproveAllTracks(opts);
     }
   };
 
@@ -664,6 +729,14 @@ export default function StagingQueue({
         modal={confirmApproveModal}
         onClose={() => setConfirmApproveModal(null)}
         onConfirm={handleConfirmApprove}
+      />
+
+      <OverwriteConfirmModal
+        modal={overwriteModal}
+        onClose={() => setOverwriteModal(null)}
+        onAcceptAll={handleOverwriteAcceptAll}
+        onOverwriteSelected={handleOverwriteSelected}
+        onSkipExisting={handleOverwriteSkipExisting}
       />
 
       <AiMatchAllModal

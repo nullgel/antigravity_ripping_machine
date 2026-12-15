@@ -727,16 +727,23 @@ export default function App() {
     try {
       const res = await approveTrackApi(trackId, formOverrides);
       const data = await res.json();
+      if (res.status === 409 && data?.status === 'overwrite_confirmation_required') {
+        addLog(`Overwrite confirmation needed: ${data.detail}`, 'warning');
+        return { conflict: data };
+      }
       if (res.ok) {
         recentlyExportedIdsRef.current.set(trackId, Date.now());
         setStagingTracks(prev => prev.filter(t => t.id !== trackId));
         addLog(`Successfully exported to: ${data.destination}`, 'ai');
         refreshData();
+        return { ok: true, data };
       } else {
         addLog(`Export failed: ${data.detail}`, 'error');
+        return { ok: false, data };
       }
     } catch (err) {
       addLog(`Approval error: ${err}`, 'error');
+      return { ok: false, error: err };
     } finally {
       updateExportingTrackIds(s => s.delete(trackId));
     }
@@ -924,18 +931,28 @@ export default function App() {
     try {
       const res = await approveAllStagingApi(filter);
       const data = await res.json();
+      if (res.status === 409 && data?.status === 'overwrite_confirmation_required') {
+        addLog(`Overwrite confirmation needed: ${data.detail}`, 'warning');
+        return { conflict: data };
+      }
       if (res.ok) {
+        const skippedNote = data.skipped_existing_count > 0
+          ? ` (skipped ${data.skipped_existing_count} existing)`
+          : '';
         if (Array.isArray(data.errors) && data.errors.length > 0) {
-          addLog(`Bulk export: ${data.exported_count} track(s) exported, ${data.errors.length} skipped (${data.errors.join('; ')})`, 'warning');
+          addLog(`Bulk export: ${data.exported_count} track(s) exported${skippedNote}, ${data.errors.length} skipped (${data.errors.join('; ')})`, 'warning');
         } else {
-          addLog(`Bulk export complete: ${data.exported_count} track(s) exported to Plex.`, 'ai');
+          addLog(`Bulk export complete: ${data.exported_count} track(s) exported to Plex${skippedNote}.`, 'ai');
         }
         refreshData();
+        return { ok: true, data };
       } else {
         addLog(`Bulk export failed: ${data.detail}`, 'error');
+        return { ok: false, data };
       }
     } catch (err) {
       addLog(`Bulk export error: ${err}`, 'error');
+      return { ok: false, error: err };
     } finally {
       setIsBulkExporting(false);
       updateExportingTrackIds(s => {
