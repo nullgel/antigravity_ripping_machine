@@ -1080,9 +1080,9 @@ export default function App() {
     : 'Antigravity Ripping Machine — Idle';
 
   return (
-    <div className="min-h-screen bg-surface-950 text-slate-100 flex flex-col font-sans selection:bg-[#5e6068] selection:text-white">
+    <div className="min-h-screen bg-surface-975 text-slate-100 flex flex-col font-sans selection:bg-[#5e6068] selection:text-white">
       {/* Header */}
-      <header className="border-b border-slate-800/80 bg-surface-900/60 backdrop-blur sticky top-0 z-40">
+      <header className="border-b border-slate-800/80 bg-surface-925/85 backdrop-blur sticky top-0 z-40">
         <div className="max-w-[1680px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
           <div className="flex items-center space-x-3">
             <LogoIcon isWorking={isAgrmWorking} isSpinning={isAgrmWorking} title={workingStatusDescription} />
@@ -1141,7 +1141,7 @@ export default function App() {
       {/* Main Content */}
       <main className="max-w-[1680px] mx-auto px-4 sm:px-6 py-6 flex-1 w-full flex flex-col space-y-6">
         {/* Tier 1: Optical Ingestion Drives (Grouped Container) */}
-        <section className="bg-surface-900/90 border border-slate-800/90 rounded-2xl p-5 shadow-xl backdrop-blur-sm space-y-4 flex-shrink-0">
+        <section className="bg-surface-925/95 border border-slate-800/90 rounded-2xl p-5 shadow-xl backdrop-blur-sm space-y-4 flex-shrink-0">
           <div className="flex items-center justify-between pb-3 border-b border-slate-800/60 flex-wrap gap-3">
             <div className="flex items-center space-x-3">
               {(() => {

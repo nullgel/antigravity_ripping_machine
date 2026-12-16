@@ -133,7 +133,7 @@ export default function StagingQueue({
 
   if (!tracks || tracks.length === 0) {
     return (
-      <section className="bg-surface-900/90 border border-slate-800/90 rounded-2xl p-5 shadow-xl backdrop-blur-sm space-y-4">
+      <section className="bg-surface-925/95 border border-slate-800/90 rounded-2xl p-5 shadow-xl backdrop-blur-sm space-y-4">
         <div className="flex items-center justify-between pb-3 border-b border-slate-800/60 flex-wrap gap-3">
           <div className="flex items-center space-x-3">
             <div className="p-2 bg-surface-800 rounded-xl border border-slate-700/60 text-slate-400 shrink-0 flex items-center justify-center">
@@ -426,7 +426,7 @@ export default function StagingQueue({
   };
 
   return (
-    <section className="bg-surface-900/90 border border-slate-800/90 rounded-2xl p-5 shadow-xl backdrop-blur-sm space-y-4">
+    <section className="bg-surface-925/95 border border-slate-800/90 rounded-2xl p-5 shadow-xl backdrop-blur-sm space-y-4">
       {/* Global Queue Header */}
       <div className="flex items-center justify-between pb-3 border-b border-slate-800/60 flex-wrap gap-3">
         <div className="flex items-center space-x-3">
