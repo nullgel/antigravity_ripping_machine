@@ -394,7 +394,7 @@ export default function SeriesProgressCard({ seriesList }) {
                     No matching episodes in this view.
                   </p>
                 ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 max-h-72 overflow-y-auto custom-scrollbar pr-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 max-h-[48rem] overflow-y-auto custom-scrollbar pr-1">
                     {drawerEpisodes.map(ep => {
                       const st = STATUS_STYLE[ep.status] || STATUS_STYLE.missing;
                       const epCode = `S${String(ep.season).padStart(2, '0')}E${String(ep.episode).padStart(2, '0')}`;
