@@ -373,7 +373,7 @@ export default function SeriesProgressCard({ seriesList }) {
                     )}
                   </div>
 
-                  <div className="flex items-center space-x-3 text-[10px] font-mono text-slate-400">
+                  <div className="flex items-center space-x-3 text-[10px] text-slate-400">
                     <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-blue-400 inline-block" /><span>In Plex</span></span>
                     <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-emerald-400 inline-block" /><span>Staged</span></span>
                     <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-amber-400 inline-block" /><span>Duplicate</span></span>
