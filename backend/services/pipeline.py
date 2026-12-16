@@ -354,6 +354,7 @@ async def _auto_ai_match_transcoded_track(
     frames: list[Path],
     subtitles: str,
     dev_tag: str,
+    collision_context: Optional[str] = None,
 ) -> dict[str, Any]:
     """Runs Gemini per-track matching under caller coordination and snaps TV results to catalog."""
     from backend.services.reidentifier import (
@@ -387,12 +388,15 @@ async def _auto_ai_match_transcoded_track(
     )
 
     sibling_tracks = _exclude_split_parent_tracks(await api.job_store.get_tracks_for_job(job_id))
-    identified_siblings = [
-        tr for tr in sibling_tracks
-        if tr.get("id") != track_id
-        and not _is_unidentified_placeholder_track(tr)
-        and (tr.get("canonical_episode") is not None or tr.get("media_type") == "movie")
-    ]
+    identified_siblings = sorted(
+        (
+            tr for tr in sibling_tracks
+            if tr.get("id") != track_id
+            and not _is_unidentified_placeholder_track(tr)
+            and (tr.get("canonical_episode") is not None or tr.get("media_type") == "movie")
+        ),
+        key=lambda tr: int(tr.get("track_index") or 0),
+    )
     already_claimed = [
         claimed
         for tr in identified_siblings
@@ -434,6 +438,8 @@ async def _auto_ai_match_transcoded_track(
     }
     if library_summary and _callable_accepts_kwarg(api.gemini_matcher.match_track, "already_in_library"):
         track_kwargs["already_in_library"] = library_summary
+    if collision_context and _callable_accepts_kwarg(api.gemini_matcher.match_track, "collision_context"):
+        track_kwargs["collision_context"] = collision_context
 
     match = await api.gemini_matcher.match_track(**track_kwargs)
     classified = _resolve_ai_match_classification(match, explicit_season, api.settings.exclude_extras)
@@ -485,6 +491,256 @@ async def _auto_ai_match_transcoded_track(
         "is_extra": is_extra,
         "canonical_eps": eval_canonical_eps,
     }
+
+
+_CONCRETE_EVIDENCE_MARKERS = (
+    "frame",
+    "subtitle",
+    "dialogue",
+    "title card",
+    "scene",
+    "depict",
+    "shows ",
+    "showing ",
+    "mentions ",
+    "referencing ",
+)
+_POSITIONAL_GUESS_MARKERS = (
+    "corresponds to",
+    "placement on the disc",
+    "track index",
+    "sequential",
+    "process of elimination",
+)
+
+
+def _collision_anchor_score(track: dict) -> tuple[int, int, float, int]:
+    """Ranks colliding TV tracks so concrete visual/dialogue evidence beats positional guesses."""
+    reasoning_low = str(track.get("reasoning") or "").lower()
+    has_concrete = any(marker in reasoning_low for marker in _CONCRETE_EVIDENCE_MARKERS)
+    positional_only = (not has_concrete) and any(
+        marker in reasoning_low for marker in _POSITIONAL_GUESS_MARKERS
+    )
+    confidence = float(track.get("confidence") or 0.0)
+    track_idx = int(track.get("track_index") or 0)
+    return (1 if has_concrete else 0, 0 if positional_only else 1, confidence, -track_idx)
+
+
+async def _reconcile_auto_ai_disc_collisions(
+    *,
+    api: Any,
+    job_id: str,
+    disc_label: str,
+    show_hint: str,
+    season_hint: Optional[int],
+    show_year: Optional[int],
+    boxset_matched: bool,
+    triage_plan: Any,
+    canonical_eps: list[dict],
+    dev_tag: str,
+) -> int:
+    """Re-evaluates accidental duplicate TV episode claims after all disc tracks finish transcoding."""
+    if (
+        not getattr(api.settings, "auto_ai_match_after_transcode", False)
+        or boxset_matched
+        or getattr(triage_plan, "is_movie_disc", False)
+        or not getattr(api.settings, "gemini_api_key", "")
+        or getattr(api, "gemini_matcher", None) is None
+        or not canonical_eps
+    ):
+        return 0
+
+    from backend.services.reidentifier import _exclude_split_parent_tracks
+
+    job_tracks = _exclude_split_parent_tracks(await api.job_store.get_tracks_for_job(job_id))
+    claimed_ep_keys: set[tuple[int, int]] = set()
+    for tr in job_tracks:
+        if tr.get("status") == "ignored":
+            continue
+        if (tr.get("media_type") or "tv").lower() != "tv":
+            continue
+        ep_num = tr.get("canonical_episode")
+        if ep_num is None:
+            continue
+        s_num = int(tr.get("canonical_season") or season_hint or 1)
+        claimed_ep_keys.add((s_num, int(ep_num)))
+        if tr.get("second_episode") is not None:
+            claimed_ep_keys.add((s_num, int(tr["second_episode"])))
+
+    eligible = [
+        tr for tr in job_tracks
+        if tr.get("status") in ("staged", "identified")
+        and (tr.get("media_type") or "tv").lower() == "tv"
+        and int(tr.get("ai_matched") or 0) == 1
+        and tr.get("canonical_episode") is not None
+    ]
+
+    groups: dict[tuple[int, int, Optional[int]], list[dict]] = {}
+    for tr in eligible:
+        s_num = int(tr.get("canonical_season") or season_hint or 1)
+        ep_num = int(tr["canonical_episode"])
+        sec_ep = tr.get("second_episode")
+        groups.setdefault((s_num, ep_num, int(sec_ep) if sec_ep is not None else None), []).append(tr)
+
+    resolved_count = 0
+    for (s_num, ep_num, _sec_ep), group in groups.items():
+        if len(group) < 2:
+            continue
+
+        unclaimed_in_season = sorted(
+            (
+                ce for ce in canonical_eps
+                if int(ce.get("season") or s_num) == s_num
+                and ce.get("episode") is not None
+                and (s_num, int(ce["episode"])) not in claimed_ep_keys
+            ),
+            key=lambda ce: int(ce["episode"]),
+        )
+        if not unclaimed_in_season:
+            continue
+
+        ranked = sorted(group, key=_collision_anchor_score, reverse=True)
+        anchor = ranked[0]
+        anchor_idx = int(anchor.get("track_index") or 0)
+        anchor_conf = float(anchor.get("confidence") or 0.0) * 100
+        anchor_title = anchor.get("canonical_title") or f"Episode {ep_num}"
+
+        for suspect in ranked[1:]:
+            s_idx = int(suspect.get("track_index") or 0)
+            media_path_str = suspect.get("transcode_path") or suspect.get("raw_path")
+            if not media_path_str:
+                continue
+            media_file = Path(media_path_str)
+            if not media_file.exists():
+                continue
+
+            current_unclaimed = sorted(
+                (
+                    ce for ce in canonical_eps
+                    if int(ce.get("season") or s_num) == s_num
+                    and ce.get("episode") is not None
+                    and (s_num, int(ce["episode"])) not in claimed_ep_keys
+                ),
+                key=lambda ce: int(ce["episode"]),
+            )
+            if not current_unclaimed:
+                break
+
+            frames: list[Path] = []
+            subtitles = ""
+            try:
+                frames = await api.media_analyzer.extract_title_card_frames(
+                    media_file, api.settings.staging_dir / "frames"
+                )
+            except Exception as frame_err:
+                logger.debug("Reconciliation frame extraction skipped for %s: %s", suspect.get("id"), frame_err)
+            try:
+                subtitles = await api.media_analyzer.extract_subtitles_sample(media_file)
+            except Exception as sub_err:
+                logger.debug("Reconciliation subtitle extraction skipped for %s: %s", suspect.get("id"), sub_err)
+
+            unclaimed_lines = "\n".join(
+                f"- S{s_num:02d}E{int(ce['episode']):02d}: '{ce.get('title') or 'Episode ' + str(ce['episode'])}'"
+                for ce in current_unclaimed
+            )
+            collision_context = (
+                f"Track #{s_idx + 1} currently collided with anchor Track #{anchor_idx + 1} on "
+                f"S{s_num:02d}E{ep_num:02d} '{anchor_title}' (anchor confidence {anchor_conf:.0f}%). "
+                f"Keep S{s_num:02d}E{ep_num:02d} ONLY if the frames, title card, or dialogue UNMISTAKABLY prove "
+                f"Track #{s_idx + 1} is literally the exact same episode cut as Track #{anchor_idx + 1}. "
+                f"Otherwise match Track #{s_idx + 1} to the true episode among these currently unclaimed episodes in Season {s_num}:\n"
+                f"{unclaimed_lines}"
+            )
+
+            raw_name = suspect.get("raw_filename") or Path(suspect.get("raw_path") or media_file).name
+            try:
+                recheck = await _auto_ai_match_transcoded_track(
+                    api=api,
+                    job_id=job_id,
+                    track_id=suspect["id"],
+                    actual_track_idx=s_idx,
+                    raw_filename=raw_name,
+                    dur=int(suspect.get("duration_seconds") or 0),
+                    disc_label=disc_label,
+                    show_hint=show_hint,
+                    season_hint=season_hint,
+                    show_year=show_year,
+                    boxset_matched=boxset_matched,
+                    triage_plan=triage_plan,
+                    canonical_eps=canonical_eps,
+                    frames=frames,
+                    subtitles=subtitles,
+                    dev_tag=dev_tag,
+                    collision_context=collision_context,
+                )
+            except Exception as err:
+                logger.warning("Auto AI collision re-check failed for %s: %s", suspect.get("id"), err)
+                continue
+
+            new_season = recheck.get("season")
+            new_ep = recheck.get("episode")
+            if (
+                not recheck.get("is_extra")
+                and recheck.get("media_type") == "tv"
+                and new_ep is not None
+                and new_season is not None
+                and (int(new_season), int(new_ep)) not in claimed_ep_keys
+                and (int(new_season), int(new_ep)) != (s_num, ep_num)
+            ):
+                new_s = int(new_season)
+                new_e = int(new_ep)
+                new_title = recheck.get("title")
+                new_sec = recheck.get("second_episode")
+                new_sec_title = recheck.get("second_title")
+                new_year = recheck.get("year") or suspect.get("year") or show_year
+                new_conf = float(recheck.get("confidence") or 0.0)
+                new_reasoning = recheck.get("reasoning")
+                snap = build_ai_match_snapshot(
+                    canonical_show=recheck["show"],
+                    canonical_season=new_s,
+                    canonical_episode=new_e,
+                    canonical_title=new_title,
+                    second_episode=new_sec,
+                    second_title=new_sec_title,
+                    media_type="tv",
+                    year=new_year,
+                    confidence=new_conf,
+                    reasoning=new_reasoning,
+                    status=suspect.get("status") or "staged",
+                )
+                await api.job_store.update_track(
+                    suspect["id"],
+                    canonical_show=recheck["show"],
+                    canonical_season=new_s,
+                    canonical_episode=new_e,
+                    canonical_title=new_title,
+                    second_episode=new_sec,
+                    second_title=new_sec_title,
+                    media_type="tv",
+                    year=new_year,
+                    confidence=new_conf,
+                    reasoning=new_reasoning,
+                    ai_matched=1,
+                    ai_match_snapshot=snap,
+                )
+                claimed_ep_keys.add((new_s, new_e))
+                if new_sec is not None:
+                    claimed_ep_keys.add((new_s, int(new_sec)))
+                resolved_count += 1
+                await api.emit_log(
+                    f"{dev_tag}Auto AI reconciliation resolved duplicate on Track #{s_idx+1}: "
+                    f"S{s_num:02d}E{ep_num:02d} -> S{new_s:02d}E{new_e:02d} '{new_title}' "
+                    f"(Confidence: {new_conf*100:.0f}%)",
+                    "ai",
+                )
+            else:
+                await api.emit_log(
+                    f"{dev_tag}Auto AI reconciliation re-checked Track #{s_idx+1}; "
+                    f"still matches S{s_num:02d}E{ep_num:02d} and remains flagged as duplicate for review.",
+                    "info",
+                )
+
+    return resolved_count
 
 
 async def _probe_duration_seconds(file_path: Path) -> int:
@@ -2901,6 +3157,19 @@ async def process_ripped_tracks(
             if isinstance(res, Exception):
                 track_errors.append((idx + 1, res))
                 await api.emit_log(f"{dev_tag}Track {idx+1} encountered an error during processing: {res}", "error")
+
+        await _reconcile_auto_ai_disc_collisions(
+            api=api,
+            job_id=job_id,
+            disc_label=disc_label,
+            show_hint=show_hint,
+            season_hint=season_hint,
+            show_year=show_year,
+            boxset_matched=boxset_matched,
+            triage_plan=triage_plan,
+            canonical_eps=canonical_eps,
+            dev_tag=dev_tag,
+        )
 
         if not track_errors and api.settings.transcode_enabled:
             shutil.rmtree(raw_output_dir, ignore_errors=True)

@@ -129,6 +129,7 @@ class GeminiMatcher:
         raw_filename: Optional[str] = None,
         already_claimed_episodes: Optional[list[str]] = None,
         already_in_library: Optional[list[str]] = None,
+        collision_context: Optional[str] = None,
     ) -> IdentificationResult:
         """
         Uses Gemini Vision + Text Multimodal capabilities to identify the exact episode or movie.
@@ -145,11 +146,14 @@ class GeminiMatcher:
         if already_claimed_episodes:
             claimed_lines = "\n".join(f"- {item}" for item in already_claimed_episodes)
             claimed_block = (
-                "\nEPISODES ALREADY CLAIMED BY EARLIER TRACKS ON THIS DISC "
-                "(ONLY reuse a claimed episode if this track genuinely depicts the EXACT SAME story/title card as that earlier track — "
-                "e.g., a split segment and a standalone DVD cut of the identical episode. "
-                "If the scenes, title card, or plot depict a DIFFERENT story, DO NOT reuse the claimed episode; "
-                "select the distinct unclaimed episode from the catalog that matches this track's plot):\n"
+                "\nEPISODES ALREADY CLAIMED BY SIBLING TRACKS ON THIS DISC "
+                "(claimed items use the same 1-based Track #N numbering as Disc Track Position above — "
+                "ONLY reuse a claimed episode if attached frames, title cards, or subtitle dialogue UNMISTAKABLY prove "
+                "this track depicts the EXACT SAME episode cut/story as that sibling track. "
+                "NEVER select an already-claimed episode based on track index/position alone — "
+                "if the scenes, title card, or plot depict a DIFFERENT story, DO NOT reuse the claimed episode; "
+                "select the distinct unclaimed episode from the catalog that matches this track, "
+                "using neighboring Track # positions as a tiebreaker when clues are sparse):\n"
                 f"{claimed_lines}\n"
             )
 
@@ -164,6 +168,10 @@ class GeminiMatcher:
                 "of one of those episodes, strongly prefer matching to an UNOWNED season/episode from the catalog.\n"
             )
 
+        collision_block = ""
+        if collision_context:
+            collision_block = f"\nDUPLICATE COLLISION RE-CHECK:\n{collision_context.strip()}\n"
+
         prompt = f"""
 You are an expert media library identifier for Plex. Your job is to identify the EXACT title, media type, and episode/movie corresponding to a ripped video track.
 
@@ -171,12 +179,12 @@ CONTEXT:
 - Likely Title / Series: {show_hint}
 - Season Hint: {season_hint if season_hint else 'Unknown (or Movie)'}
 - Raw MKV Filename: {safe_raw_filename}
-- Track Index on disc: {track_index}
+- Disc Track Position: Track #{track_index + 1} (0-based index {track_index})
 - Duration: {duration_seconds // 60} minutes ({duration_seconds}s)
 
 CANONICAL EPISODES (IF TV SERIES):
 {canon_text}
-{claimed_block}{library_block}
+{claimed_block}{library_block}{collision_block}
 SUBTITLE DIALOGUE SAMPLE:
 \"\"\"
 {(subtitles_sample or '')[:4000] if subtitles_sample else "No text subtitles available."}
