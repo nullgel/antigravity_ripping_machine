@@ -55,8 +55,8 @@ const SEASON_CATEGORY_PALETTE = {
     checkClass: 'text-amber-400',
   },
   missing: {
-    fill: 'rgba(100, 116, 139, 0.14)',
-    border: 'rgba(100, 116, 139, 0.35)',
+    fill: 'rgba(115, 115, 115, 0.18)',
+    border: 'rgba(115, 115, 115, 0.42)',
     textClass: 'text-slate-300',
     checkClass: 'text-slate-400',
   },
@@ -128,7 +128,7 @@ function getSeasonMarkerStyle(season) {
 
   return {
     style: {
-      backgroundImage: `linear-gradient(90deg, ${fillStops}), linear-gradient(90deg, #11161f, #11161f), linear-gradient(90deg, ${borderStops})`,
+      backgroundImage: `linear-gradient(90deg, ${fillStops}), linear-gradient(90deg, #17171a, #17171a), linear-gradient(90deg, ${borderStops})`,
       backgroundOrigin: 'border-box',
       backgroundClip: 'padding-box, padding-box, border-box',
       borderColor: 'transparent',
