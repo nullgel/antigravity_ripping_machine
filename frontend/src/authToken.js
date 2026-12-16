@@ -105,7 +105,7 @@ export function showAuthModal() {
     'position: fixed',
     'inset: 0',
     'z-index: 999999',
-    'background: rgba(11, 15, 25, 0.88)',
+    'background: rgba(15, 15, 17, 0.88)',
     'backdrop-filter: blur(8px)',
     'display: flex',
     'align-items: center',
@@ -116,21 +116,21 @@ export function showAuthModal() {
   ].join(';');
 
   modal.innerHTML = `
-    <div style="background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 28px; width: 100%; max-width: 440px; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.5); text-align: center; color: #f8fafc; box-sizing: border-box;">
+    <div style="background: #17171a; border: 1px solid #3f3f46; border-radius: 16px; padding: 28px; width: 100%; max-width: 440px; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.5); text-align: center; color: #f4f4f5; box-sizing: border-box;">
       <div style="width: 48px; height: 48px; border-radius: 12px; background: rgba(59, 130, 246, 0.15); border: 1px solid rgba(59, 130, 246, 0.3); display: inline-flex; align-items: center; justify-content: center; color: #60a5fa; margin-bottom: 16px;">
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
           <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
         </svg>
       </div>
-      <h2 style="margin: 0 0 8px 0; font-size: 20px; font-weight: 600; color: #f8fafc;">Authentication Required</h2>
-      <p style="margin: 0 0 20px 0; font-size: 14px; color: #94a3b8; line-height: 1.5;">This AGRM server requires an API token. Enter your access token below to connect:</p>
-      <input type="password" id="agrm-auth-input" placeholder="Enter AGRM API Token..." style="width: 100%; box-sizing: border-box; background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 12px 14px; color: #f8fafc; font-size: 15px; margin-bottom: 16px; outline: none;" />
+      <h2 style="margin: 0 0 8px 0; font-size: 20px; font-weight: 600; color: #f4f4f5;">Authentication Required</h2>
+      <p style="margin: 0 0 20px 0; font-size: 14px; color: #a1a1aa; line-height: 1.5;">This AGRM server requires an API token. Enter your access token below to connect:</p>
+      <input type="password" id="agrm-auth-input" placeholder="Enter AGRM API Token..." style="width: 100%; box-sizing: border-box; background: #0f0f11; border: 1px solid #3f3f46; border-radius: 8px; padding: 12px 14px; color: #f4f4f5; font-size: 15px; margin-bottom: 16px; outline: none;" />
       <div style="display: flex; gap: 10px;">
         <button type="button" id="agrm-auth-submit" style="flex: 1; background: #2563eb; color: #ffffff; border: none; border-radius: 8px; padding: 12px; font-size: 15px; font-weight: 600; cursor: pointer; transition: background 0.2s;">Log In</button>
-        <button type="button" id="agrm-auth-cancel" style="background: transparent; color: #94a3b8; border: 1px solid #334155; border-radius: 8px; padding: 12px 18px; font-size: 14px; font-weight: 500; cursor: pointer;">Cancel</button>
+        <button type="button" id="agrm-auth-cancel" style="background: transparent; color: #a1a1aa; border: 1px solid #3f3f46; border-radius: 8px; padding: 12px 18px; font-size: 14px; font-weight: 500; cursor: pointer;">Cancel</button>
       </div>
-      <p style="margin: 16px 0 0 0; font-size: 12px; color: #64748b; line-height: 1.4;">
+      <p style="margin: 16px 0 0 0; font-size: 12px; color: #71717a; line-height: 1.4;">
         Tip for TV browsers: You can also open <br/><code style="color: #93c5fd; word-break: break-all;">${typeof window !== 'undefined' ? window.location.origin : ''}/?token=YOUR_TOKEN</code>
       </p>
     </div>

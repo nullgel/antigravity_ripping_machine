@@ -1146,7 +1146,7 @@ export default function App() {
             <div className="flex items-center space-x-3">
               {(() => {
                 const palette = {
-                  white: { hex: '#ffffff', hexAlt: '#e2e8f0', fill: '#464d59', fillAlt: '#404855', border: 'rgba(255, 255, 255, 0.50)', borderAlt: 'rgba(226, 232, 240, 0.45)', glow: 'rgba(255, 255, 255, 0.15)' },
+                  white: { hex: '#ffffff', hexAlt: '#e4e4e7', fill: '#46464b', fillAlt: '#3e3e43', border: 'rgba(255, 255, 255, 0.50)', borderAlt: 'rgba(228, 228, 231, 0.45)', glow: 'rgba(255, 255, 255, 0.15)' },
                   sky: { hex: '#38bdf8', hexAlt: '#0ea5e9', fill: '#0c2f49', fillAlt: '#08273e', border: 'rgba(56, 189, 248, 0.45)', borderAlt: 'rgba(14, 165, 233, 0.40)', glow: 'rgba(14, 165, 233, 0.18)' },
                   amber: { hex: '#fbbf24', hexAlt: '#f59e0b', fill: '#452a0d', fillAlt: '#3b2109', border: 'rgba(251, 191, 36, 0.45)', borderAlt: 'rgba(245, 158, 11, 0.40)', glow: 'rgba(245, 158, 11, 0.18)' },
                   blue: { hex: '#60a5fa', hexAlt: '#3b82f6', fill: '#1a2f56', fillAlt: '#15294e', border: 'rgba(96, 165, 250, 0.45)', borderAlt: 'rgba(59, 130, 246, 0.40)', glow: 'rgba(59, 130, 246, 0.15)' },

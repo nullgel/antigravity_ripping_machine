@@ -157,7 +157,7 @@ export function AlreadyRippedDiscIcon({ className = "w-6 h-6", ...props }) {
     >
       <circle cx="12" cy="12" r="10" strokeDasharray="16.94 4" strokeLinecap="round" />
       <circle cx="12" cy="12" r="3" strokeWidth="1.75" opacity="0.5" />
-      <circle cx="17.5" cy="17.5" r="5" fill="#10b981" stroke="#0f172a" strokeWidth="1.5" />
+      <circle cx="17.5" cy="17.5" r="5" fill="#10b981" stroke="#17171a" strokeWidth="1.5" />
       <polyline points="15.5 17.5 17 19 19.5 16" stroke="#ffffff" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" fill="none" />
     </svg>
   );
