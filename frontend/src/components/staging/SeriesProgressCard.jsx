@@ -218,10 +218,10 @@ export default function SeriesProgressCard({ seriesList }) {
                   <button
                     type="button"
                     onClick={() => toggleTarget(showTitle, 'all')}
-                    className={`p-2 rounded-lg border text-purple-300 shrink-0 transition cursor-pointer ${
+                    className={`p-2 rounded-lg border text-white shrink-0 transition cursor-pointer ${
                       expandedTarget === 'all'
-                        ? 'bg-purple-500/25 border-purple-400/70 ring-1 ring-purple-400/70'
-                        : 'bg-purple-500/15 hover:bg-purple-500/25 border-purple-500/30 hover:border-purple-400/60'
+                        ? 'bg-white/15 border-white/50 ring-1 ring-white/50'
+                        : 'bg-white/5 hover:bg-white/15 border-white/20 hover:border-white/40'
                     }`}
                     title="Inspect all episodes across all seasons"
                   >
