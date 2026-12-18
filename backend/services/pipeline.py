@@ -2005,6 +2005,18 @@ async def process_ripped_tracks(
                 "ai",
             )
         else:
+            clean_hint_alnum = re.sub(r"[^A-Za-z0-9]", "", show_hint or "")
+            hint_is_generic_or_numeric = (
+                api.is_generic_disc_label(show_hint)
+                or (bool(clean_hint_alnum) and clean_hint_alnum.isdigit())
+            )
+            if triage_plan.title_override and hint_is_generic_or_numeric:
+                prev_hint = show_hint
+                show_hint = triage_plan.title_override
+                await api.emit_log(
+                    f"{dev_tag}Adopted AI triage show title '{show_hint}' (replacing generic/numeric label '{prev_hint or disc_label}').",
+                    "ai",
+                )
             bs_registry = getattr(api.metadata_fetcher, "boxset_registry", None)
             if bs_registry is not None:
                 boxset_hit = bs_registry.match_disc(

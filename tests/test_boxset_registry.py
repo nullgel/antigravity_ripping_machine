@@ -421,5 +421,128 @@ def test_prepare_boxset_reidentify_tracks_and_persisted_fingerprint(registry):
     ]
 
 
+def test_generic_disc_label_does_not_false_match_parks_and_recreation(registry):
+    # Simulates an unrelated 9-track Flintstones DVD with generic label "DISC"
+    tracks = [
+        {"id": f"trk_{i}", "track_index": i, "duration_seconds": 1570}
+        for i in range(9)
+    ]
+    assert registry.find_disc_by_fingerprint("Disc", "DISC", tracks) is None
+    assert registry.find_disc_by_fingerprint("", "DISC", tracks) is None
+    assert registry.map_tracks("Disc", "DISC", None, None, tracks) is None
+    assert registry.map_tracks("", "DISC", None, None, tracks) is None
+
+
+@pytest.mark.asyncio
+async def test_process_ripped_tracks_adopts_ai_triage_before_catalog_lookup_on_generic_disc(registry, tmp_path):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    import backend.api.main as api_main
+    from backend.core.job_store import JobStore
+    from backend.intelligence.gemini_matcher import DiscTriageResult, IdentificationResult
+    from backend.services.pipeline import process_ripped_tracks
+
+    test_job_store = JobStore(tmp_path / "test_generic_disc.db")
+    await test_job_store.init_db()
+
+    flintstones_eps = [
+        {"season": 2, "episode": 9, "title": "The House Guest", "runtime": 26},
+        {"season": 2, "episode": 10, "title": "The X-Ray Story", "runtime": 26},
+    ]
+
+    for disc_lbl, job_id in (("DISC", "gen_disc_1"), ("7000080018_1", "num_disc_1")):
+        raw_dir = tmp_path / "raw" / f"{job_id}_{disc_lbl}"
+        raw_dir.mkdir(parents=True)
+        for i in range(9):
+            (raw_dir / f"title_t{i:02d}.mkv").write_bytes(b"0" * 1024)
+
+        await test_job_store.create_job(job_id=job_id, disc_label=disc_lbl, disc_type="DVD", device="/dev/sr3")
+
+        catalog_queries = []
+
+        async def fake_get_canonical(show_title, season=None):
+            catalog_queries.append(show_title)
+            if "flintstones" in (show_title or "").lower():
+                return flintstones_eps
+            return [{"season": 1, "episode": i, "title": f"False Hit {i}"} for i in range(1, 20)]
+
+        fake_triage = DiscTriageResult(
+            media_type="tv",
+            canonical_title="The Flintstones",
+            year=1960,
+            season=2,
+            is_animated=True,
+            animation_style="2d",
+            confidence=0.95,
+            reasoning="Classic 1960 cartoon frames showing Fred and Wilma.",
+        )
+
+        orig_staging = api_main.settings.staging_dir
+        orig_transcode = api_main.settings.transcode_enabled
+        orig_triage = api_main.settings.pre_transcode_ai_triage
+        orig_auto_ai = api_main.settings.auto_ai_match_after_transcode
+        orig_key = api_main.settings.gemini_api_key
+        orig_review = api_main.settings.review_mode
+
+        try:
+            api_main.settings.staging_dir = tmp_path / "staging"
+            api_main.settings.staging_dir.mkdir(parents=True, exist_ok=True)
+            api_main.settings.transcode_enabled = False
+            api_main.settings.pre_transcode_ai_triage = True
+            api_main.settings.auto_ai_match_after_transcode = False
+            api_main.settings.gemini_api_key = "test-gemini-key"
+            api_main.settings.review_mode = True
+
+            fake_matcher = SimpleNamespace(
+                api_key="test-gemini-key",
+                client=MagicMock(),
+                model_name="gemini-test",
+                triage_disc=AsyncMock(return_value=fake_triage),
+                match_track=AsyncMock(
+                    return_value=IdentificationResult(
+                        show_title="The Flintstones",
+                        season=2,
+                        episode=9,
+                        episode_title="The House Guest",
+                        confidence=0.95,
+                        media_type="tv",
+                    )
+                ),
+            )
+
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(api_main, "job_store", test_job_store))
+                stack.enter_context(patch.object(api_main, "gemini_matcher", fake_matcher))
+                stack.enter_context(patch.object(api_main.metadata_fetcher, "boxset_registry", registry))
+                stack.enter_context(patch.object(api_main.media_analyzer, "get_duration", new_callable=AsyncMock, return_value=1570))
+                stack.enter_context(patch.object(api_main.media_analyzer, "probe", new_callable=AsyncMock, return_value={"streams": [{"codec_type": "video", "width": 720, "height": 480}]}))
+                stack.enter_context(patch.object(api_main.media_analyzer, "extract_thumbnail", new_callable=AsyncMock))
+                stack.enter_context(patch.object(api_main.media_analyzer, "extract_title_card_frames", new_callable=AsyncMock, return_value=[]))
+                stack.enter_context(patch.object(api_main.media_analyzer, "extract_subtitles_sample", new_callable=AsyncMock, return_value=""))
+                stack.enter_context(patch.object(api_main.metadata_fetcher, "get_canonical_episodes", side_effect=fake_get_canonical))
+                stack.enter_context(patch.object(api_main.metadata_fetcher, "search_show", new_callable=AsyncMock, return_value={"title": "The Flintstones", "year": 1960}))
+                stack.enter_context(patch.object(api_main.metadata_fetcher, "is_show_animated", new_callable=AsyncMock, return_value=True))
+                stack.enter_context(patch.object(api_main, "broadcast_ws", new_callable=AsyncMock))
+                stack.enter_context(patch.object(api_main, "emit_log", new_callable=AsyncMock))
+
+                await process_ripped_tracks(job_id, disc_lbl, "DVD", raw_dir, device_path="/dev/sr3")
+
+            assert catalog_queries == ["The Flintstones"]
+            tracks = await test_job_store.get_tracks_for_job(job_id)
+            assert tracks
+            assert all(t["canonical_show"] != "Parks and Recreation" for t in tracks)
+            assert all(t["canonical_show"] == "The Flintstones" for t in tracks)
+        finally:
+            api_main.settings.staging_dir = orig_staging
+            api_main.settings.transcode_enabled = orig_transcode
+            api_main.settings.pre_transcode_ai_triage = orig_triage
+            api_main.settings.auto_ai_match_after_transcode = orig_auto_ai
+            api_main.settings.gemini_api_key = orig_key
+            api_main.settings.review_mode = orig_review
+
+
+
 
 

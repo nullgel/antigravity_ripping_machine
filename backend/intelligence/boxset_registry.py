@@ -186,17 +186,10 @@ class BoxSetRegistry:
                (clean_lbl and any(clean_lbl in a or a in clean_lbl for a in aliases)):
                 candidate_profiles.append(profile)
 
-        # If no profile matched label or hint:
-        # ONLY check all profiles if label and hint are truly generic disc volume names (e.g. "DISC", "DVD")
-        # If the caller passed a specific show name that does not match any profile, return None!
+        # If no profile matched label or hint, do not guess blindly across unrelated box sets
+        # just because track indices happen to be a subset of another show's disc.
         if not candidate_profiles:
-            generic_words = {"", "DISC", "DVD", "DVDVIDEO", "UNKNOWN", "MEDIA", "VOLUME", "TITLE"}
-            h_is_gen = not clean_hint or any(clean_hint == g or clean_hint.startswith("DISC") for g in generic_words)
-            l_is_gen = not clean_lbl or any(clean_lbl == g or clean_lbl.startswith("DISC") or clean_lbl.startswith("DVD") for g in generic_words)
-            if h_is_gen and l_is_gen:
-                candidate_profiles = self.profiles
-            else:
-                return None
+            return None
 
         rip_indices = [t.get("track_index") for t in tracks if t.get("track_index") is not None]
         rip_set = set(rip_indices)
