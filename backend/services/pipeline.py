@@ -13,8 +13,19 @@ from typing import Any, Callable, Optional
 
 from backend.api.schemas import DriveInfo, TrackResponse
 from backend.core.ai_snapshot import build_ai_match_snapshot
-from backend.core.drive_manager import DriveState
-from backend.core.ripper import MAKEMKV_META_FILENAME, PartialExtractionError, RipCancelledError
+from backend.core.drive_manager import (
+    CDS_DISC_OK,
+    CDS_DRIVE_NOT_READY,
+    CDS_NO_DISC,
+    CDS_TRAY_OPEN,
+    DriveState,
+)
+from backend.core.ripper import (
+    MAKEMKV_META_FILENAME,
+    HardwareCSSError,
+    PartialExtractionError,
+    RipCancelledError,
+)
 from backend.core.tasks import spawn
 from backend.intelligence.play_all_detector import detect_play_all_tracks, filter_protected_skip_indices
 
@@ -256,8 +267,38 @@ def _is_drive_ejected(dev: str) -> bool:
     cooldown = api.drive_manager._eject_cooldown.get(dev, 0)
     if time.time() < cooldown:
         return True
-    hw_st, _, _ = api.drive_manager.get_hardware_status(dev)
+    drv = api.drive_manager.get_drive(dev)
+    cached_label = (drv.disc_label if drv and drv.disc_label else None) or "DISC"
+    cached_type = (drv.disc_type if drv and drv.disc_type else None) or "DVD"
+    try:
+        hw_st, _, _ = api.drive_manager.get_hardware_status(
+            dev, cached_label=cached_label, cached_type=cached_type
+        )
+    except TypeError:
+        hw_st, _, _ = api.drive_manager.get_hardware_status(dev)
     return hw_st in (DriveState.TRAY_OPEN, DriveState.EMPTY)
+
+
+async def _wait_for_drive_ready(
+    api: Any,
+    dev: str,
+    timeout_s: float = 15.0,
+    poll_s: float = 1.0,
+) -> bool:
+    """Waits up to timeout_s for an optical drive to transition out of CDS_DRIVE_NOT_READY."""
+    get_status = getattr(api.drive_manager, "get_drive_ioctl_status", None)
+    if not callable(get_status):
+        return True
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        status = get_status(dev)
+        if status is None or status == CDS_DISC_OK:
+            return True
+        if status in (CDS_TRAY_OPEN, CDS_NO_DISC):
+            return False
+        if status != CDS_DRIVE_NOT_READY or time.monotonic() >= deadline:
+            return status == CDS_DISC_OK
+        await asyncio.sleep(poll_s)
 
 
 def _is_movie_extra_track(
@@ -940,6 +981,7 @@ async def run_disc_pipeline(
         salvaged_filenames: set[str] = set()
         last_extract_err = None
         last_error_was_open_timeout = False
+        css_retry_used = False
 
         def rip_progress(
             pct: float,
@@ -1195,8 +1237,13 @@ async def run_disc_pipeline(
                     if isinstance(makemkv_err, RipCancelledError):
                         raise makemkv_err
                     err_msg = str(makemkv_err).lower()
-                    if disc_type == "DVD" and ("hardware css" in err_msg or "scrambled" in err_msg):
+                    if isinstance(makemkv_err, HardwareCSSError) or (
+                        disc_type == "DVD" and ("hardware css" in err_msg or "scrambled" in err_msg)
+                    ):
                         raise makemkv_err
+                    is_open_failure = (
+                        "failed to open disc" in err_msg or "could not open drive" in err_msg
+                    ) and not getattr(makemkv_err, "saved_files", None)
                     if disc_type == "DVD" and ("css" in err_msg or "rpc-2" in err_msg):
                         disc_profile, show_hint_prof = await _resolve_extraction_profile()
                         await api.emit_log(
@@ -1219,8 +1266,9 @@ async def run_disc_pipeline(
                         )
                         salvaged_filenames.update(p.name for p in ripped_files)
                     else:
-                        is_salvage_eligible = isinstance(makemkv_err, PartialExtractionError) or any(
-                            k in err_msg for k in ("read error", "failed to save", "incomplete extraction")
+                        is_salvage_eligible = (not is_open_failure) and (
+                            isinstance(makemkv_err, PartialExtractionError)
+                            or any(k in err_msg for k in ("read error", "failed to save", "incomplete extraction"))
                         )
                         if rip_attempt >= max_rip_attempts and is_salvage_eligible and not api._is_drive_ejected(dev):
                             healthy_files = list(getattr(makemkv_err, "saved_files", []) or [])
@@ -1298,29 +1346,54 @@ async def run_disc_pipeline(
                 if isinstance(extract_err, RipCancelledError) or api.ripper.is_cancelled(dev):
                     raise last_extract_err
 
-                if any(k in str(extract_err).lower() for k in ("hardware rpc-2", "hardware css", "scrambled")):
-                    raise last_extract_err
-
                 if api._is_drive_ejected(dev):
                     raise last_extract_err
 
+                err_low = str(extract_err).lower()
+                is_hardware_css = isinstance(extract_err, HardwareCSSError) or any(
+                    k in err_low for k in ("hardware rpc-2", "hardware css", "scrambled")
+                )
+                if is_hardware_css:
+                    if not css_retry_used and rip_attempt < max_rip_attempts:
+                        css_retry_used = True
+                        last_error_was_open_timeout = False
+                        extracted_before = len(getattr(extract_err, "saved_files", []) or [])
+                        await api.emit_log(
+                            f"[{dev}] Hardware CSS error for '{disc_label}' "
+                            f"({extracted_before} file(s) extracted before CSS drop). "
+                            "Waiting 5s to retry once with a fresh CSS handshake...",
+                            "warning",
+                        )
+                        await asyncio.sleep(5.0)
+                        await _wait_for_drive_ready(api, dev, timeout_s=12.0)
+                        continue
+                    raise last_extract_err
+
                 if rip_attempt < max_rip_attempts:
-                    err_low = str(extract_err).lower()
-                    last_error_was_open_timeout = (
+                    is_open_failure = (
+                        "failed to open disc" in err_low or "could not open drive" in err_low
+                    ) and not getattr(extract_err, "saved_files", None)
+                    last_error_was_open_timeout = is_open_failure or (
                         ("makemkv stalled" in err_low or "opening disc exceeded" in err_low)
                         and not any(k in err_low for k in ("read error", "failed to save", "incomplete extraction"))
                     )
                     retry_mode_msg = (
-                        "Retrying at full read speed..."
-                        if last_error_was_open_timeout
-                        else "Retrying at throttled read speed..."
+                        "Waiting for drive readiness before retrying at full read speed..."
+                        if is_open_failure
+                        else (
+                            "Retrying at full read speed..."
+                            if last_error_was_open_timeout
+                            else "Retrying at throttled read speed..."
+                        )
                     )
                     await api.emit_log(
                         f"[{dev}] Extraction attempt {rip_attempt}/{max_rip_attempts} failed: {extract_err}. "
                         f"{retry_mode_msg}",
                         "warning",
                     )
-                    await asyncio.sleep(2.0)
+                    await asyncio.sleep(8.0 if is_open_failure else 2.0)
+                    if is_open_failure:
+                        await _wait_for_drive_ready(api, dev, timeout_s=15.0)
                 else:
                     raise last_extract_err
 

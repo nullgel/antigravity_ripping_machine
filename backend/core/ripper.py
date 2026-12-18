@@ -34,6 +34,10 @@ class PartialExtractionError(RuntimeError):
         self.is_read_error = is_read_error
 
 
+class HardwareCSSError(PartialExtractionError):
+    """Raised when drive hardware rejects encrypted DVD sectors due to CSS auth loss or failure."""
+
+
 class RipCancelledError(RuntimeError):
     """Raised when MakeMKV extraction is explicitly cancelled by user/eject."""
 
@@ -41,6 +45,7 @@ class RipCancelledError(RuntimeError):
 class MakeMKVRipper:
     """Manages MakeMKV robotic-mode disc ripping with isolated per-drive process tracking."""
 
+    _DMESG_TS_RE = re.compile(r"^\s*\[\s*(\d+(?:\.\d+)?)\s*\]")
     DISC_OPEN_TIMEOUT: float = 120.0          # Max seconds without stdout while opening disc / analyzing DVD VM
     MAX_DISC_OPEN_DURATION: float = 300.0     # Hard cap at 0.0% open phase with zero output even if stdout trickles
     ACTIVE_RIP_TIMEOUT: float = 360.0         # Max seconds without stdout while actively writing MKVs
@@ -109,11 +114,47 @@ class MakeMKVRipper:
         except Exception:
             return []
 
-    def check_scrambled_errors(self, device: str, since_line_count: int = 0) -> bool:
+    @classmethod
+    def _parse_dmesg_timestamp(cls, line: str) -> Optional[float]:
+        """Parses the leading kernel monotonic timestamp from a dmesg line."""
+        m = cls._DMESG_TS_RE.match(line)
+        if not m:
+            return None
+        try:
+            return float(m.group(1))
+        except ValueError:
+            return None
+
+    @classmethod
+    def _get_dmesg_marker(cls, lines: list[str]) -> tuple[Optional[float], int]:
+        """Captures the latest kernel timestamp and line count before an operation."""
+        for line in reversed(lines):
+            ts = cls._parse_dmesg_timestamp(line)
+            if ts is not None:
+                return ts, len(lines)
+        return None, len(lines)
+
+    def check_scrambled_errors(
+        self,
+        device: str,
+        since_line_count: int | tuple[Optional[float], int] = 0,
+    ) -> bool:
         """Checks kernel logs for SCSI sense errors indicating CSS scrambled sector read rejections."""
         dev_name = Path(device).name
         lines = self._get_dmesg_lines()
-        new_lines = lines[since_line_count:] if 0 <= since_line_count < len(lines) else []
+        if isinstance(since_line_count, tuple):
+            since_ts, since_count = since_line_count
+        else:
+            since_ts, since_count = None, since_line_count
+
+        if since_ts is not None:
+            new_lines = [
+                line for line in lines
+                if (ts := self._parse_dmesg_timestamp(line)) is not None and ts > since_ts
+            ]
+        else:
+            new_lines = lines[since_count:] if 0 <= since_count < len(lines) else []
+
         for line in new_lines:
             if f"[{dev_name}]" in line or f"{dev_name}:" in line or f"dev {dev_name}" in line:
                 if "scrambled sector" in line.lower() or "read of scrambled sector" in line.lower():
@@ -235,7 +276,7 @@ class MakeMKVRipper:
         ]
         logger.info("Starting MakeMKV rip on %s: %s", device, " ".join(cmd))
 
-        dmesg_baseline = len(self._get_dmesg_lines())
+        dmesg_baseline = self._get_dmesg_marker(self._get_dmesg_lines())
 
         import inspect as _inspect
 
@@ -338,10 +379,16 @@ class MakeMKVRipper:
                 pass
             if is_scrambled:
                 logger.error("MakeMKV hung due to hardware CSS scrambled sector rejection on %s. Terminating process.", device)
-                raise RuntimeError(
+                partial_files = [
+                    f for f in output_dir.glob("*.mkv")
+                    if f.is_file() and not f.name.startswith(".") and f.stat().st_size > 10 * 1024 * 1024
+                ]
+                raise HardwareCSSError(
                     f"Hardware CSS Error on {device}: The drive hardware rejected reading encrypted DVD sectors "
                     "('Read of scrambled sector without authentication'). This drive enforces RPC-2 region restrictions "
-                    "and cannot authenticate CSS for this disc. Please use a LibreDrive-enabled optical drive (e.g. /dev/sr7)."
+                    "and cannot authenticate CSS for this disc. The tray will remain closed; please try another drive bay.",
+                    saved_files=partial_files,
+                    is_read_error=True,
                 )
             logger.warning("%s", log_msg)
             raise RuntimeError(err_msg)
@@ -742,11 +789,16 @@ class MakeMKVRipper:
         if has_failures or has_missing or is_empty or (rc != 0 and not actual_files):
             is_scrambled = has_scrambled_error or self.check_scrambled_errors(device, dmesg_baseline)
             if is_scrambled:
-                raise RuntimeError(
+                raise HardwareCSSError(
                     f"Hardware CSS Error on {device}: Drive hardware rejected reading encrypted DVD sectors "
                     f"('Read of scrambled sector without authentication'). Extracted {len(actual_files)} file(s) before "
                     "read failure. This drive enforces RPC-2 region restrictions and could not authenticate CSS keys. "
-                    "The tray will remain closed; please try another drive bay (e.g. /dev/sr0 or /dev/sr1)."
+                    "The tray will remain closed; please try another drive bay.",
+                    saved_files=actual_files,
+                    failed_count=failed_title_count,
+                    total_titles=total_qualifying_titles,
+                    makemkv_titles=makemkv_titles,
+                    is_read_error=True,
                 )
 
             if has_failures:

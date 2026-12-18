@@ -856,6 +856,25 @@ class DriveManager:
                 shutil.rmtree(tmpdir, ignore_errors=True)
         return None
 
+    def get_drive_ioctl_status(self, device_path: Optional[str] = None) -> Optional[int]:
+        """Queries pure kernel CDROM_DRIVE_STATUS ioctl without triggering blkid or media reads."""
+        dev = device_path or self.device_path
+        if not dev or not os.path.exists(dev):
+            return None
+        fd: Optional[int] = None
+        try:
+            import fcntl
+            fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+            return int(fcntl.ioctl(fd, CDROM_DRIVE_STATUS, 0))
+        except Exception:
+            return None
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
     def get_hardware_status(
         self,
         device_path: Optional[str] = None,
