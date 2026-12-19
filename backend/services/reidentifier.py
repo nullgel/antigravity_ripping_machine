@@ -49,38 +49,63 @@ async def _resolve_canonical_episodes_for_disc(
     tracks: list[dict],
 ) -> tuple[str, list[dict]]:
     """
-    Fetches canonical episodes for `show_hint`, falling back to a known non-generic
-    `canonical_show` already assigned on the disc's tracks when `show_hint` yields no catalog.
+    Fetches canonical episodes for `show_hint`, preferring a known non-generic
+    `canonical_show` already assigned on the disc's tracks when `show_hint` is
+    explicitly generic or numeric, or falling back to track candidates when
+    `show_hint` yields no catalog.
     """
     api = _api()
-    canonical_eps = await api.metadata_fetcher.get_canonical_episodes(show_hint, None)
-    if canonical_eps:
-        return show_hint, canonical_eps
-
-    hint_lower = (show_hint or "").strip().lower()
+    hint_stripped = (show_hint or "").strip()
+    hint_lower = hint_stripped.lower()
+    hint_alnum = re.sub(r"[^a-zA-Z0-9]", "", hint_stripped)
+    generic_labels = getattr(api, "GENERIC_DISC_LABELS", set())
+    is_explicitly_generic = (
+        not hint_stripped
+        or hint_lower in _GENERIC_SHOW_NAMES
+        or hint_alnum.upper() in generic_labels
+        or (len(hint_alnum) >= 5 and hint_alnum.isdigit())
+    )
 
     def _valid_candidates(subset: list[dict]) -> list[str]:
         out = []
         for t in subset:
             s = str(t.get("canonical_show") or "").strip()
+            s_alnum = re.sub(r"[^a-zA-Z0-9]", "", s)
             if not s or s.lower() == hint_lower or s.lower() in _GENERIC_SHOW_NAMES:
                 continue
-            if len(re.sub(r'[^a-zA-Z0-9]', '', s)) < 3:
+            if s_alnum.upper() in generic_labels or (len(s_alnum) >= 5 and s_alnum.isdigit()):
+                continue
+            if len(s_alnum) < 3:
                 continue
             out.append(s)
         return out
 
-    non_placeholder = [t for t in tracks if not _is_unidentified_placeholder_track(t)]
-    candidates = _valid_candidates(non_placeholder) or _valid_candidates(tracks)
-    if not candidates:
-        return show_hint, []
+    async def _try_track_candidates() -> tuple[Optional[str], list[dict], list[str]]:
+        non_placeholder = [t for t in tracks if not _is_unidentified_placeholder_track(t)]
+        candidates = _valid_candidates(non_placeholder) or _valid_candidates(tracks)
+        if not candidates:
+            return None, [], []
+        for fallback_show, _cnt in Counter(candidates).most_common():
+            fallback_eps = await api.metadata_fetcher.get_canonical_episodes(fallback_show, None)
+            if fallback_eps:
+                return fallback_show, fallback_eps, candidates
+        return None, [], candidates
 
-    for fallback_show, _cnt in Counter(candidates).most_common():
-        fallback_eps = await api.metadata_fetcher.get_canonical_episodes(fallback_show, None)
-        if fallback_eps:
+    if is_explicitly_generic:
+        fallback_show, fallback_eps, candidates = await _try_track_candidates()
+        if fallback_eps and fallback_show:
             return fallback_show, fallback_eps
+        return (Counter(candidates).most_common(1)[0][0] if candidates else show_hint), []
 
-    if len(re.sub(r'[^a-zA-Z0-9]', '', show_hint or "")) <= 2:
+    canonical_eps = await api.metadata_fetcher.get_canonical_episodes(show_hint, None)
+    if canonical_eps:
+        return show_hint, canonical_eps
+
+    fallback_show, fallback_eps, candidates = await _try_track_candidates()
+    if fallback_eps and fallback_show:
+        return fallback_show, fallback_eps
+
+    if candidates and len(hint_alnum) <= 2:
         return Counter(candidates).most_common(1)[0][0], []
 
     return show_hint, []
