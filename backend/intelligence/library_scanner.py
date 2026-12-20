@@ -52,8 +52,11 @@ async def get_owned_episodes_for_show(
     job_store,
     media_dir: Path,
     show_names: list[str],
+    *,
+    exclude_job_id: Optional[str] = None,
+    include_staged: bool = True,
 ) -> set[tuple[int, int]]:
-    """Collects all exported and on-disk library `(season, episode)` pairs for a TV show."""
+    """Collects exported, on-disk library, and confidently-staged `(season, episode)` pairs for a TV show."""
     match_keys = {norm_series_key(s) for s in show_names if norm_series_key(s)}
     if not match_keys:
         return set()
@@ -62,15 +65,33 @@ async def get_owned_episodes_for_show(
     if job_store is not None:
         try:
             async with job_store.get_connection() as db:
-                async with db.execute(
+                if include_staged:
+                    query = """
+                        SELECT canonical_show, canonical_season, canonical_episode, second_episode
+                        FROM tracks
+                        WHERE COALESCE(LOWER(media_type), 'tv') != 'movie'
+                          AND canonical_episode IS NOT NULL
+                          AND (
+                              status = 'exported'
+                              OR (
+                                  status IN ('staged', 'identified')
+                                  AND (? IS NULL OR job_id != ?)
+                                  AND (COALESCE(ai_matched, 0) = 1 OR COALESCE(confidence, 0) >= 0.85)
+                              )
+                          )
                     """
-                    SELECT canonical_show, canonical_season, canonical_episode, second_episode
-                    FROM tracks
-                    WHERE status = 'exported'
-                      AND COALESCE(LOWER(media_type), 'tv') != 'movie'
-                      AND canonical_episode IS NOT NULL
+                    params: tuple = (exclude_job_id, exclude_job_id)
+                else:
+                    query = """
+                        SELECT canonical_show, canonical_season, canonical_episode, second_episode
+                        FROM tracks
+                        WHERE status = 'exported'
+                          AND COALESCE(LOWER(media_type), 'tv') != 'movie'
+                          AND canonical_episode IS NOT NULL
                     """
-                ) as cursor:
+                    params = ()
+
+                async with db.execute(query, params) as cursor:
                     rows = await cursor.fetchall()
                     for row in rows:
                         s_key = norm_series_key(row["canonical_show"] or "")
@@ -81,7 +102,7 @@ async def get_owned_episodes_for_show(
                         if row["second_episode"] is not None:
                             owned.add((season, row["second_episode"]))
         except Exception as exc:
-            logger.debug("DB exported TV query skipped for %s: %s", match_keys, exc)
+            logger.debug("DB exported/staged TV query skipped for %s: %s", match_keys, exc)
 
     if media_dir:
         owned |= scan_library_episodes_for_show(media_dir, match_keys)

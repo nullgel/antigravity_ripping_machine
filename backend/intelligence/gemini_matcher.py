@@ -905,7 +905,7 @@ INSTRUCTIONS:
         library_block = ""
         if already_in_library:
             lib_lines = "\n".join(f"- {item}" for item in already_in_library)
-            library_block = f"\nEPISODES ALREADY IN USER'S PLEX LIBRARY:\n{lib_lines}\n"
+            library_block = f"\nEPISODES ALREADY IN USER'S PLEX LIBRARY OR STAGING:\n{lib_lines}\n"
 
         prompt = f"""
 You are auditing and reconciling ALL ripped tracks on a single TV DVD/Blu-ray disc as a complete set for Plex.
@@ -927,6 +927,7 @@ RECONCILIATION INSTRUCTIONS:
 3. Watch carefully for:
    - Serialized arc overlap where Episode k introduces/pitches an event or visits a location that gives Episode k+1 its title (check which track matches the full plot of Episode k vs Episode k+1).
    - Off-by-one cascades where one early collision shifted subsequent tracks by +1 or -1.
+   - Sequence outliers where most tracks on the disc are unowned consecutive episodes from one season, while a single track was assigned to an episode already in Plex/staging or breaking the sequence (e.g., E03 -> E17 -> E05): carefully re-evaluate that track against the missing slot at its position.
    - Clues in the track's dialogue excerpt AND initial reasoning (visual frame descriptions from per-track matching are summarized there!).
 4. Preserve tracks that are already correct, genuine extras (`"episode": null`), or movies unchanged. Return an assignment entry for EVERY `track_id` listed above.
 5. Output ONLY valid JSON matching this schema:
