@@ -1227,6 +1227,58 @@ def test_cbr_consecutive_vts_blocks_not_marked_duplicate_regular_show_s4d2():
     assert all(m.get("canonical_episode") is not None for m in mapped)
 
 
+def test_flintstones_cross_vts_c6_after_b5_not_marked_duplicate():
+    """
+    Mirrors The Flintstones S04 Disc 1 (4cd94d0a): B2..B5 followed by C6, C1..C3 where
+    B5_t04.mkv and C6_t05.mkv share the exact same 1522s runtime. C6_t05.mkv starts the
+    C-VTS block and must not be dropped as a duplicate cut unless streams are identical.
+    """
+    fetcher = MetadataFetcher()
+    catalog = [
+        {"season": 4, "episode": ep, "title": f"S04E{ep:02d}", "runtime": 25}
+        for ep in range(1, 27)
+    ]
+
+    base_tracks = [
+        {"id": "f_t02", "track_index": 1, "duration_seconds": 1522, "raw_filename": "B2_t01.mkv"},
+        {"id": "f_t03", "track_index": 2, "duration_seconds": 1524, "raw_filename": "B3_t02.mkv"},
+        {"id": "f_t04", "track_index": 3, "duration_seconds": 1522, "raw_filename": "B4_t03.mkv"},
+        {"id": "f_t05", "track_index": 4, "duration_seconds": 1522, "raw_filename": "B5_t04.mkv"},
+        {"id": "f_t06", "track_index": 5, "duration_seconds": 1522, "raw_filename": "C6_t05.mkv"},
+        {"id": "f_t07", "track_index": 6, "duration_seconds": 1520, "raw_filename": "C1_t06.mkv"},
+        {"id": "f_t08", "track_index": 7, "duration_seconds": 1522, "raw_filename": "C2_t07.mkv"},
+        {"id": "f_t09", "track_index": 8, "duration_seconds": 1522, "raw_filename": "C3_t08.mkv"},
+    ]
+
+    # 1. No stream byte/frame tags available
+    assert fetcher._find_duplicate_title_cuts(base_tracks) == set()
+    mapped = fetcher.map_disc_tracks_deterministically(
+        "The Flintstones", 4, 1, base_tracks, catalog, raw_label="7000080024_1"
+    )
+    assert [(m["canonical_season"], m["canonical_episode"]) for m in mapped] == [
+        (4, ep) for ep in range(1, 9)
+    ]
+    assert all(not m.get("is_duplicate_cut") for m in mapped)
+
+    # 2. Close CBR video_bytes differing by <0.1%
+    cbr_tracks = [dict(t) for t in base_tracks]
+    cbr_tracks[3].update({"video_frames": 36528, "video_bytes": 950_000_000})
+    cbr_tracks[4].update({"video_frames": 36528, "video_bytes": 950_500_000})
+    assert fetcher._find_duplicate_title_cuts(cbr_tracks) == set()
+
+    # 3. Distinct raw_size_bytes (>1% difference) without video_bytes/video_frames
+    raw_size_tracks = [dict(t) for t in base_tracks]
+    raw_size_tracks[3]["raw_size_bytes"] = 980_000_000
+    raw_size_tracks[4]["raw_size_bytes"] = 955_000_000
+    assert fetcher._find_duplicate_title_cuts(raw_size_tracks) == set()
+
+    # 4. Exact identical video_bytes & video_frames must still be flagged as a duplicate cut
+    identical_tracks = [dict(t) for t in base_tracks]
+    identical_tracks[3].update({"video_frames": 36528, "video_bytes": 950_000_000})
+    identical_tracks[4].update({"video_frames": 36528, "video_bytes": 950_000_000})
+    assert fetcher._find_duplicate_title_cuts(identical_tracks) == {4}
+
+
 
 
 

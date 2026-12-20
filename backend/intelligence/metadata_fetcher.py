@@ -1147,6 +1147,9 @@ class MetadataFetcher:
             f1, f2 = t1.get("video_frames") or 0, t2.get("video_frames") or 0
             if b1 > 0 and b2 > 0 and f1 > 0 and f2 > 0:
                 return abs(f1 - f2) > 5 or (abs(b1 - b2) / max(b1, b2)) > 0.002
+            r1, r2 = t1.get("raw_size_bytes") or 0, t2.get("raw_size_bytes") or 0
+            if r1 > 0 and r2 > 0:
+                return (abs(r1 - r2) / max(r1, r2)) > 0.01
             return False
 
         parsed_entries: dict[int, tuple[str, int, str, int]] = {}
@@ -1167,6 +1170,7 @@ class MetadataFetcher:
                 consecutive_same_vts_indices.add(idx)
 
         duplicates: set[int] = set()
+        group_primary_idx: Optional[int] = None
         group_primary_dur: Optional[int] = None
         group_primary_letter: Optional[str] = None
         group_primary_num: Optional[int] = None
@@ -1178,6 +1182,7 @@ class MetadataFetcher:
         for idx, track in enumerate(tracks):
             p = parsed_entries.get(idx)
             if not p:
+                group_primary_idx = None
                 group_primary_dur = None
                 group_primary_letter = None
                 group_primary_num = None
@@ -1215,7 +1220,18 @@ class MetadataFetcher:
             # 2. Adjacent multi-playlist group (e.g. B1_t00 / D1_t01 / C1_t04 or A12_t10 / C4_t11).
             # Sequential single-title VTS episodes (e.g. C4, D4, E4, F4) each have unique prefixes
             # and identical title index and must NOT be treated as duplicates of one another.
-            starts_new_consecutive_block = idx in consecutive_same_vts_indices and num == 1
+            next_p = parsed_entries.get(idx + 1)
+            starts_new_vts_block = (
+                (idx in consecutive_same_vts_indices and num == 1)
+                or (
+                    group_primary_idx is not None
+                    and group_primary_idx in consecutive_same_vts_indices
+                    and (
+                        (next_p is not None and next_p[0] == letter)
+                        or num == (group_primary_num or 0) + 1
+                    )
+                )
+            )
             if (
                 group_primary_dur is not None
                 and group_primary_letter is not None
@@ -1223,7 +1239,7 @@ class MetadataFetcher:
                 and abs(dur - group_primary_dur) <= 1
                 and letter != group_primary_letter
                 and not _streams_prove_distinct(track, group_primary_track)
-                and (not starts_new_consecutive_block or _streams_exact_identical(track, group_primary_track))
+                and (not starts_new_vts_block or _streams_exact_identical(track, group_primary_track))
             ):
                 is_multi_playlist = (
                     _streams_match_identical(track, group_primary_track)
@@ -1248,6 +1264,7 @@ class MetadataFetcher:
                 duplicates.add(idx)
                 continue
 
+            group_primary_idx = idx
             group_primary_dur = dur
             group_primary_letter = letter
             group_primary_num = num
