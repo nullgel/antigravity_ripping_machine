@@ -121,7 +121,7 @@ def test_build_destination_path_movie_4k_multi_version():
     assert path == expected
 
 
-def test_build_destination_path_movie_collision_avoidance(tmp_path: Path):
+def test_build_destination_path_movie_preserves_canonical_name_when_existing(tmp_path: Path):
     media_dir = tmp_path / "media"
     movies_dir = media_dir / "Movies"
     movies_dir.mkdir(parents=True, exist_ok=True)
@@ -134,7 +134,7 @@ def test_build_destination_path_movie_collision_avoidance(tmp_path: Path):
         media_type="movie",
         disc_type="BD"
     )
-    assert bd_path == movies_dir / "Oppenheimer (2023) - BD.mkv"
+    assert bd_path == movies_dir / "Oppenheimer (2023).mkv"
 
     dvd_path = organizer.build_destination_path(
         show_title="Oppenheimer",
@@ -142,7 +142,15 @@ def test_build_destination_path_movie_collision_avoidance(tmp_path: Path):
         media_type="movie",
         disc_type="DVD"
     )
-    assert dvd_path == movies_dir / "Oppenheimer (2023) - DVD.mkv"
+    assert dvd_path == movies_dir / "Oppenheimer (2023).mkv"
+
+    uhd_path = organizer.build_destination_path(
+        show_title="Oppenheimer",
+        year=2023,
+        media_type="movie",
+        disc_type="4K"
+    )
+    assert uhd_path == movies_dir / "Oppenheimer (2023) - 4K.mkv"
 
 
 def test_build_destination_path_single_episode_with_second_title():

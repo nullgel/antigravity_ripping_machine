@@ -225,3 +225,75 @@ async def test_bulk_approve_conflict_selective_and_accept_all(tmp_path: Path):
             assert all_body["exported_count"] == 1
             assert dests["trk_2"].read_bytes() == b"new-ep2-data"
             assert await job_store.get_staged_tracks() == []
+
+
+@pytest.mark.asyncio
+async def test_movie_bd_rerip_triggers_overwrite_instead_of_bd_suffix(tmp_path: Path):
+    media_dir, staging_dir, job_store, organizer = await _setup_test_env(tmp_path)
+
+    movies_dir = media_dir / "Movies"
+    movies_dir.mkdir(parents=True, exist_ok=True)
+    existing_dest = movies_dir / "Apollo 13 (1995).mkv"
+    old_bytes = b"old-apollo-13-content"
+    existing_dest.write_bytes(old_bytes)
+    bd_suffix_dest = movies_dir / "Apollo 13 (1995) - BD.mkv"
+
+    src = staging_dir / "apollo13_rerip.mkv"
+    new_bytes = b"new-apollo-13-rerip-content"
+    src.write_bytes(new_bytes)
+
+    job_id = "job_apollo_bd_ow"
+    track_id = "trk_apollo_bd_ow"
+    await job_store.create_job(job_id, "APOLLO_13", "BD", "/dev/sr6")
+    await job_store.add_track(
+        track_id=track_id,
+        job_id=job_id,
+        track_index=0,
+        duration_sec=8400,
+        raw_filename="apollo13_rerip.mkv",
+        raw_path=str(src),
+    )
+    await job_store.update_track(
+        track_id,
+        transcode_path=str(src),
+        status="staged",
+        media_type="movie",
+        canonical_show="Apollo 13",
+        canonical_title="Apollo 13",
+        year=1995,
+    )
+
+    with (
+        patch.object(api_main, "job_store", job_store),
+        patch.object(api_main, "file_organizer", organizer),
+        patch.object(api_main, "broadcast_ws", new=AsyncMock()),
+        patch.object(api_main, "emit_log", new=AsyncMock()),
+        patch.object(api_main.settings, "plex_refresh_on_export", False),
+    ):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api_main.app),
+            base_url="http://test",
+        ) as client:
+            res_single = await client.post("/api/staging/approve", json={"track_id": track_id})
+            assert res_single.status_code == 409
+            single_body = res_single.json()
+            assert single_body["status"] == "overwrite_confirmation_required"
+            assert single_body["conflicts"][0]["destination"] == "Movies/Apollo 13 (1995).mkv"
+            assert not bd_suffix_dest.exists()
+            assert existing_dest.read_bytes() == old_bytes
+
+            res_bulk = await client.post("/api/staging/approve_all", json={"job_id": job_id})
+            assert res_bulk.status_code == 409
+            bulk_body = res_bulk.json()
+            assert bulk_body["status"] == "overwrite_confirmation_required"
+            assert bulk_body["conflicts"][0]["destination"] == "Movies/Apollo 13 (1995).mkv"
+            assert not bd_suffix_dest.exists()
+
+            res_ok = await client.post(
+                "/api/staging/approve",
+                json={"track_id": track_id, "overwrite_existing": True},
+            )
+            assert res_ok.status_code == 200
+            assert res_ok.json()["status"] == "exported"
+            assert existing_dest.read_bytes() == new_bytes
+            assert not bd_suffix_dest.exists()

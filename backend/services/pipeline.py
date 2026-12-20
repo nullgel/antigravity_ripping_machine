@@ -3196,7 +3196,8 @@ async def process_ripped_tracks(
                     "warning",
                 )
 
-            if not api.settings.review_mode and match_confidence >= api.settings.auto_export_threshold and not is_suspiciously_short and not is_salvaged_track:
+            dest_exists = isinstance(dest, Path) and dest.exists()
+            if not api.settings.review_mode and match_confidence >= api.settings.auto_export_threshold and not is_suspiciously_short and not is_salvaged_track and not dest_exists:
                 exported = await asyncio.to_thread(api.file_organizer.move_to_library, processed_file, dest)
                 await api.job_store.update_track(
                     track_id, export_path=str(exported), status="exported", reasoning=match_reasoning
@@ -3206,7 +3207,12 @@ async def process_ripped_tracks(
                 await api.job_store.update_track(
                     track_id, status="staged", reasoning=match_reasoning, confidence=match_confidence
                 )
-                if is_salvaged_track:
+                if dest_exists:
+                    await api.emit_log(
+                        f"{dev_tag}Destination file '{dest.name}' already exists in Plex. Placed Track {idx+1} in Staging Review Queue for overwrite confirmation.",
+                        "warning",
+                    )
+                elif is_salvaged_track:
                     await api.emit_log(
                         f"{dev_tag}HandBrake-salvaged Track {idx+1} placed in Staging Review Queue for spot-check.",
                         "warning",

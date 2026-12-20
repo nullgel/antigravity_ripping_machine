@@ -78,16 +78,6 @@ class FileOrganizer:
                     filename = f"{movie_str} - 4K.mkv"
                 else:
                     filename = f"{movie_str}.mkv"
-                    movies_dir = self.media_dir / "Movies"
-                    if (movies_dir / filename).exists() and disc_fmt:
-                        if disc_fmt in ("BD", "BLURAY", "BLU-RAY") or "BD" in disc_fmt or "BLURAY" in disc_fmt or "BLU-RAY" in disc_fmt:
-                            suffix = "BD"
-                        elif "DVD" in disc_fmt:
-                            suffix = "DVD"
-                        else:
-                            suffix = self.sanitize_filename(disc_fmt)
-                        if suffix:
-                            filename = f"{movie_str} - {suffix}.mkv"
 
             return self.media_dir / "Movies" / filename
 
