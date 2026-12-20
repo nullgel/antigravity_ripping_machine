@@ -58,8 +58,9 @@ export default function App() {
   const [completedDrives, setCompletedDrives] = useState({});
   const [abortedDrives, setAbortedDrives] = useState({});
   const [isRefreshingDrives, setIsRefreshingDrives] = useState(false);
-  const [bulkExportProgress, setBulkExportProgress] = useState(null);
+  const [bulkExportProgressByKey, setBulkExportProgressByKey] = useState({});
   const [isBulkExporting, setIsBulkExporting] = useState(false);
+  const activeBulkExportsRef = React.useRef(0);
   const [exportingTrackIds, setExportingTrackIds] = useState(new Set());
   const exportingTrackIdsRef = React.useRef(new Set());
   const recentlyExportedIdsRef = React.useRef(new Map());
@@ -495,7 +496,8 @@ export default function App() {
       }
     } else if (msg.type === 'bulk_export_progress') {
       if (msg.data) {
-        setBulkExportProgress(msg.data);
+        const progressKey = msg.data.job_id || msg.data.disc_label || '__all__';
+        setBulkExportProgressByKey(prev => ({ ...prev, [progressKey]: msg.data }));
         if (msg.data.exported_track_id) {
           const doneId = msg.data.exported_track_id;
           recentlyExportedIdsRef.current.set(doneId, Date.now());
@@ -504,7 +506,13 @@ export default function App() {
         }
         if (msg.data.is_complete) {
           setTimeout(() => {
-            setBulkExportProgress(null);
+            setBulkExportProgressByKey(prev => {
+              const cur = prev[progressKey];
+              if (!cur || !cur.is_complete) return prev;
+              const next = { ...prev };
+              delete next[progressKey];
+              return next;
+            });
           }, 2500);
         }
       }
@@ -925,6 +933,7 @@ export default function App() {
     updateExportingTrackIds(s => {
       targetIds.forEach(id => s.add(id));
     });
+    activeBulkExportsRef.current += 1;
     setIsBulkExporting(true);
     const label = filter?.job_id ? `disc ${filter.disc_label || ''} (${filter.job_id.slice(0, 8)})` : filter?.disc_label ? `disc ${filter.disc_label}` : 'all staged tracks';
     addLog(`Exporting ${label} to Plex...`, 'ai');
@@ -954,7 +963,8 @@ export default function App() {
       addLog(`Bulk export error: ${err}`, 'error');
       return { ok: false, error: err };
     } finally {
-      setIsBulkExporting(false);
+      activeBulkExportsRef.current = Math.max(0, activeBulkExportsRef.current - 1);
+      setIsBulkExporting(activeBulkExportsRef.current > 0);
       updateExportingTrackIds(s => {
         targetIds.forEach(id => s.delete(id));
       });
@@ -1034,7 +1044,7 @@ export default function App() {
 
   const isExportingActive = Boolean(
     isBulkExporting ||
-    (bulkExportProgress && !bulkExportProgress.is_complete) ||
+    Object.values(bulkExportProgressByKey).some(p => p && !p.is_complete) ||
     exportingTrackIds.size > 0
   );
 
@@ -1466,7 +1476,7 @@ export default function App() {
             onBulkAssign={handleBulkAssign}
             onApproveAll={handleApproveAll}
             onUpdate={handleTrackUpdate}
-            exportProgress={bulkExportProgress}
+            exportProgressMap={bulkExportProgressByKey}
             exportingTrackIds={exportingTrackIds}
             settings={settings}
             onUpdateSettings={handleSaveSettings}

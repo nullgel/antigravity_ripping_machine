@@ -31,6 +31,7 @@ export default function StagingQueue({
   onDiscard,
   onUpdate,
   exportProgress,
+  exportProgressMap,
   exportingTrackIds,
   isReidentifying: externalIsReidentifying,
   reidentifyProgress,
@@ -52,12 +53,15 @@ export default function StagingQueue({
   const [discMovieForms, setDiscMovieForms] = useState({});
   const [discSeasonLocks, setDiscSeasonLocks] = useState({});
   const [episodesCatalog, setEpisodesCatalog] = useState({});
-  const [isBulkApproving, setIsBulkApproving] = useState(false);
-  const [bulkApproveScope, setBulkApproveScope] = useState(null);
+  const [approvingDiscKeys, setApprovingDiscKeys] = useState(() => new Set());
+  const [isGlobalApproving, setIsGlobalApproving] = useState(false);
   const [splittingDisc, setSplittingDisc] = useState(null);
   const [previewTrack, setPreviewTrack] = useState(null);
   const [confirmApproveModal, setConfirmApproveModal] = useState(null);
-  const [overwriteModal, setOverwriteModal] = useState(null);
+  const [overwriteModalQueue, setOverwriteModalQueue] = useState([]);
+  const overwriteModal = overwriteModalQueue[0] || null;
+  const enqueueOverwriteModal = (entry) => setOverwriteModalQueue(prev => [...prev, entry]);
+  const dismissOverwriteModal = () => setOverwriteModalQueue(prev => prev.slice(1));
   const [isAiMatchAllModalOpen, setIsAiMatchAllModalOpen] = useState(false);
   const [isCatalogMatchAllModalOpen, setIsCatalogMatchAllModalOpen] = useState(false);
   const [showDuplicatesOnly, setShowDuplicatesOnly] = useState(false);
@@ -161,12 +165,22 @@ export default function StagingQueue({
   const totalUniqueTracks = allUniqueTracks.length;
   const revertableCount = allUniqueTracks.filter(t => Boolean(t.can_revert_ai_match)).length;
   const { duplicateMap, duplicateTrackCount, duplicateEpisodeCount } = computeDuplicateTracksMap(allUniqueTracks);
-  const isAnyExporting = Boolean(isBulkApproving || (exportProgress && !exportProgress.is_complete));
-  const isQueueBusy = Boolean(isReidentifying || isRevertingAi || isAnyExporting);
-  const isGlobalExporting = Boolean(
-    bulkApproveScope?.type === 'all' ||
-    (exportProgress && !exportProgress.disc_label && !exportProgress.job_id && !exportProgress.is_complete)
+  const resolvedProgressMap = exportProgressMap || (
+    exportProgress
+      ? { [exportProgress.job_id || exportProgress.disc_label || '__all__']: exportProgress }
+      : {}
   );
+  const globalExportProgress = resolvedProgressMap.__all__ || null;
+  const isGlobalExporting = Boolean(
+    isGlobalApproving ||
+    (globalExportProgress && !globalExportProgress.is_complete)
+  );
+  const hasActiveDiscExports = Boolean(
+    approvingDiscKeys.size > 0 ||
+    Object.entries(resolvedProgressMap).some(([k, v]) => k !== '__all__' && v && !v.is_complete)
+  );
+  const isAnyExporting = isGlobalExporting || hasActiveDiscExports;
+  const isGlobalBusy = Boolean(isReidentifying || isRevertingAi || isAnyExporting);
 
   const handleEditChange = (trackId, field, val) => {
     setEditForms(prev => ({
@@ -296,12 +310,10 @@ export default function StagingQueue({
     const discTracks = discs[groupKey] || [];
     if (onApproveAll && discTracks.length > 0) {
       const firstTrack = discTracks[0];
-      setIsBulkApproving(true);
-      setBulkApproveScope({
-        type: 'disc',
-        groupKey,
-        jobId: firstTrack?.job_id,
-        discLabel: firstTrack?.disc_label
+      setApprovingDiscKeys(prev => {
+        const next = new Set(prev);
+        next.add(groupKey);
+        return next;
       });
       try {
         const result = await onApproveAll({
@@ -311,23 +323,25 @@ export default function StagingQueue({
           ...(extraOptions || {})
         });
         if (result?.conflict) {
-          setOverwriteModal({
+          enqueueOverwriteModal({
             type: 'disc',
             groupKey,
             conflict: result.conflict
           });
         }
       } finally {
-        setIsBulkApproving(false);
-        setBulkApproveScope(null);
+        setApprovingDiscKeys(prev => {
+          const next = new Set(prev);
+          next.delete(groupKey);
+          return next;
+        });
       }
     }
   };
 
   const handleApproveAllTracks = async (extraOptions = null) => {
     if (onApproveAll) {
-      setIsBulkApproving(true);
-      setBulkApproveScope({ type: 'all' });
+      setIsGlobalApproving(true);
       try {
         const allUniqueTrackIds = allUniqueTracks.map(t => t.id);
         const payload = {
@@ -336,14 +350,13 @@ export default function StagingQueue({
         };
         const result = await onApproveAll(Object.keys(payload).length > 0 ? payload : null);
         if (result?.conflict) {
-          setOverwriteModal({
+          enqueueOverwriteModal({
             type: 'all',
             conflict: result.conflict
           });
         }
       } finally {
-        setIsBulkApproving(false);
-        setBulkApproveScope(null);
+        setIsGlobalApproving(false);
       }
     }
   };
@@ -359,7 +372,7 @@ export default function StagingQueue({
     } else if (pending.type === 'track') {
       const result = await onApprove(pending.track.id, pending.payload);
       if (result?.conflict) {
-        setOverwriteModal({
+        enqueueOverwriteModal({
           type: 'track',
           track: pending.track,
           payload: pending.payload,
@@ -371,7 +384,7 @@ export default function StagingQueue({
 
   const handleOverwriteAcceptAll = async () => {
     const pending = overwriteModal;
-    setOverwriteModal(null);
+    dismissOverwriteModal();
     if (!pending) return;
     if (pending.type === 'track') {
       await onApprove(pending.track.id, { ...(pending.payload || {}), overwrite_existing: true });
@@ -384,7 +397,7 @@ export default function StagingQueue({
 
   const handleOverwriteSelected = async (selectedTrackIds) => {
     const pending = overwriteModal;
-    setOverwriteModal(null);
+    dismissOverwriteModal();
     if (!pending) return;
     const opts = { overwrite_track_ids: selectedTrackIds, skip_existing: true };
     if (pending.type === 'disc') {
@@ -396,7 +409,7 @@ export default function StagingQueue({
 
   const handleOverwriteSkipExisting = async () => {
     const pending = overwriteModal;
-    setOverwriteModal(null);
+    dismissOverwriteModal();
     if (!pending) return;
     const opts = { overwrite_track_ids: [], skip_existing: true };
     if (pending.type === 'disc') {
@@ -472,7 +485,7 @@ export default function StagingQueue({
             <button
               type="button"
               onClick={() => triggerRevertAiMatch({})}
-              disabled={isQueueBusy}
+              disabled={isGlobalBusy}
               className="h-8 flex items-center justify-center space-x-1.5 px-3 text-xs font-medium rounded-lg bg-violet-500/15 hover:bg-violet-500/25 text-violet-200 border border-violet-500/40 hover:border-violet-400/70 transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
               title={`Restore ${revertableCount} staged track(s) back to their saved Gemini AI match (0 API calls)`}
             >
@@ -513,7 +526,7 @@ export default function StagingQueue({
                 <>
                   <button
                     onClick={() => setIsCatalogMatchAllModalOpen(true)}
-                    disabled={isCatalogMatching || isQueueBusy}
+                    disabled={isCatalogMatching || isGlobalBusy}
                     className="h-8 relative overflow-hidden flex items-center justify-center space-x-1.5 px-3 text-xs font-medium first:rounded-l-lg last:rounded-r-lg rounded-none bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 transition shadow-sm min-w-[130px] disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
                     title="Re-run deterministic TVMaze catalog matching across all staged discs (0 API calls, free local catalog)"
                   >
@@ -541,7 +554,7 @@ export default function StagingQueue({
 
                   <button
                     onClick={() => setIsAiMatchAllModalOpen(true)}
-                    disabled={isAiMatching || isQueueBusy}
+                    disabled={isAiMatching || isGlobalBusy}
                     className="h-8 relative overflow-hidden flex items-center justify-center space-x-1.5 px-3 text-xs font-medium first:rounded-l-lg last:rounded-r-lg rounded-none bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 transition shadow-sm min-w-[120px] disabled:opacity-50 disabled:cursor-not-allowed hover:z-10 focus:z-10"
                     title="Query Gemini AI across new tracks or all staged discs"
                   >
@@ -609,24 +622,24 @@ export default function StagingQueue({
                   tracks: allUniqueTracks,
                   discCount: Object.keys(discs).length
                 })}
-                disabled={isGlobalExporting || isQueueBusy}
+                disabled={isGlobalExporting || isGlobalBusy}
                 className={`relative overflow-hidden bg-origin-border flex items-center justify-center space-x-1.5 px-4 py-1.5 text-xs font-semibold rounded-lg ${approveAllColor} transition-all duration-200 min-w-[150px] disabled:opacity-50 disabled:cursor-not-allowed`}
                 title="Export all staged tracks to Plex in one click"
               >
-                {(isGlobalExporting || (exportProgress && !exportProgress.disc_label && !exportProgress.job_id)) && (
+                {(isGlobalExporting || globalExportProgress) && (
                   <div
                     className={`absolute inset-y-0 left-0 ${approveAllProgressFill} transition-all duration-300 ease-out`}
-                    style={{ width: `${exportProgress?.percentage ?? (isGlobalExporting ? 10 : 0)}%` }}
+                    style={{ width: `${globalExportProgress?.percentage ?? (isGlobalExporting ? 10 : 0)}%` }}
                   />
                 )}
                 <span className="relative z-10 flex items-center space-x-1.5 font-medium">
                   <CheckCheck className={`w-4 h-4 shrink-0 ${isGlobalExporting ? 'animate-pulse' : ''}`} />
                   <span>
-                    {exportProgress && exportProgress.is_complete && !exportProgress.disc_label && !exportProgress.job_id ? (
+                    {globalExportProgress && globalExportProgress.is_complete ? (
                       '✓ Export Complete!'
                     ) : isGlobalExporting ? (
-                      exportProgress?.total
-                        ? `Exporting (${exportProgress.current || 0}/${exportProgress.total}) • ${Math.round(exportProgress.percentage || 0)}%`
+                      globalExportProgress?.total
+                        ? `Exporting (${globalExportProgress.current || 0}/${globalExportProgress.total}) • ${Math.round(globalExportProgress.percentage || 0)}%`
                         : 'Exporting...'
                     ) : (
                       `Approve All (${totalUniqueTracks})`
@@ -650,7 +663,12 @@ export default function StagingQueue({
             : discTracks;
           if (visibleTracks.length === 0) return null;
           const rawLabel = visibleTracks[0]?.disc_label || 'Unlabeled Disc';
+          const discJobId = visibleTracks[0]?.job_id;
           const isMultiJob = (jobsByLabel[rawLabel]?.size || 0) > 1;
+          const discExportProgress = (discJobId && resolvedProgressMap[discJobId]) || resolvedProgressMap[rawLabel] || null;
+          const isDiscApproving = approvingDiscKeys.has(groupKey);
+          const isDiscExporting = Boolean(isDiscApproving || (discExportProgress && !discExportProgress.is_complete));
+          const isDiscBusy = Boolean(isReidentifying || isRevertingAi || isGlobalExporting || isDiscExporting);
           return (
             <StagingDiscGroup
               key={groupKey}
@@ -666,9 +684,9 @@ export default function StagingQueue({
               reidentifyingTarget={reidentifyingTarget}
               reidentifyProgress={reidentifyProgress}
               isReidentifying={isReidentifying}
-              exportProgress={exportProgress}
-              bulkApproveScope={bulkApproveScope}
-              isQueueBusy={isQueueBusy}
+              exportProgress={discExportProgress}
+              isDiscExporting={isDiscExporting}
+              isQueueBusy={isDiscBusy}
               isGlobalExporting={isGlobalExporting}
               exportingTrackIds={exportingTrackIds}
               frozenTracksRef={frozenTracksRef}
@@ -733,7 +751,7 @@ export default function StagingQueue({
 
       <OverwriteConfirmModal
         modal={overwriteModal}
-        onClose={() => setOverwriteModal(null)}
+        onClose={dismissOverwriteModal}
         onAcceptAll={handleOverwriteAcceptAll}
         onOverwriteSelected={handleOverwriteSelected}
         onSkipExisting={handleOverwriteSkipExisting}

@@ -19,6 +19,7 @@ export default function StagingDiscGroup({
   reidentifyProgress,
   isReidentifying,
   exportProgress,
+  isDiscExporting: propIsDiscExporting,
   bulkApproveScope,
   isQueueBusy,
   isGlobalExporting,
@@ -106,10 +107,12 @@ export default function StagingDiscGroup({
         : exportProgress.disc_label === rawLabel
     )
   );
-  const isDiscExporting = Boolean(
-    (bulkApproveScope?.type === 'disc' && bulkApproveScope.groupKey === groupKey) ||
-    (matchesDiscProgress && !exportProgress?.is_complete)
-  );
+  const isDiscExporting = propIsDiscExporting !== undefined
+    ? propIsDiscExporting
+    : Boolean(
+        (bulkApproveScope?.type === 'disc' && bulkApproveScope.groupKey === groupKey) ||
+        (matchesDiscProgress && !exportProgress?.is_complete)
+      );
 
   const approveBtnColor = is4K
     ? 'bg-sky-900/90 hover:bg-sky-800 text-sky-100 hover:text-white border border-sky-700/60 shadow-sm'
