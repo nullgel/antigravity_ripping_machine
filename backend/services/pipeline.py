@@ -825,7 +825,10 @@ async def _run_post_transcode_auto_ai_disc_match(
             match_media_type = item.get("media_type") or "tv"
             match_confidence = float(item.get("confidence") or 0.0)
             match_reasoning = item.get("reasoning") or ""
-            is_extra = match_episode is None or (bool(match_title) and "Special Feature" in match_title)
+            if match_media_type == "movie":
+                is_extra = _is_movie_extra_track(match_show, match_title, match_reasoning)
+            else:
+                is_extra = (match_episode is None) or (bool(match_title) and "Special Feature" in match_title)
 
             track_year = item.get("year") if (match_media_type == "movie" and item.get("year")) else show_year
             if (

@@ -287,3 +287,109 @@ async def test_post_transcode_auto_ai_runs_disc_level_in_order_with_staged_conte
         api_main.settings.gemini_api_key = orig_key
         api_main.settings.review_mode = orig_review
         api_main.settings.media_dir = orig_media
+
+
+@pytest.mark.asyncio
+async def test_post_transcode_auto_ai_stages_movie_feature_with_exclude_extras(tmp_path: Path):
+    js = JobStore(tmp_path / "post_disc_movie.db")
+    await js.init_db()
+
+    raw_dir = tmp_path / "raw" / "encanto_job"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "Encanto_t00.mkv").write_bytes(b"0" * 1024)
+    (raw_dir / "Encanto_t01.mkv").write_bytes(b"0" * 1024)
+
+    job_id = "encanto_job"
+    await js.create_job(job_id=job_id, disc_label="ENCANTO", disc_type="BD", device="/dev/sr7")
+
+    async def fake_get_duration(path):
+        return 6127 if str(path).endswith("Encanto_t00.mkv") else 1433
+
+    async def fake_batch(**kwargs):
+        track_ids = [t["track_id"] for t in kwargs["tracks"]]
+        return [
+            IdentificationResult(
+                track_id=track_ids[0],
+                show_title="Encanto",
+                season=None,
+                episode=None,
+                episode_title="Encanto",
+                year=2021,
+                confidence=1.0,
+                media_type="movie",
+                reasoning="2021 Disney feature film",
+            ),
+            IdentificationResult(
+                track_id=track_ids[1],
+                show_title="Encanto",
+                season=None,
+                episode=None,
+                episode_title="Behind the Scenes Featurette",
+                year=2021,
+                confidence=0.95,
+                media_type="movie",
+                reasoning="Bonus featurette",
+            ),
+        ]
+
+    fake_matcher = SimpleNamespace(
+        model_name="gemini-test",
+        match_tracks_batch=AsyncMock(side_effect=fake_batch),
+        match_track=AsyncMock(),
+    )
+
+    orig_staging = api_main.settings.staging_dir
+    orig_transcode = api_main.settings.transcode_enabled
+    orig_triage = api_main.settings.pre_transcode_ai_triage
+    orig_auto_ai = api_main.settings.auto_ai_match_after_transcode
+    orig_key = api_main.settings.gemini_api_key
+    orig_review = api_main.settings.review_mode
+    orig_exclude_extras = api_main.settings.exclude_extras
+    orig_media = api_main.settings.media_dir
+
+    try:
+        api_main.settings.staging_dir = tmp_path / "staging"
+        api_main.settings.staging_dir.mkdir(parents=True, exist_ok=True)
+        api_main.settings.media_dir = tmp_path / "media"
+        api_main.settings.media_dir.mkdir(parents=True, exist_ok=True)
+        api_main.settings.transcode_enabled = False
+        api_main.settings.pre_transcode_ai_triage = False
+        api_main.settings.auto_ai_match_after_transcode = True
+        api_main.settings.gemini_api_key = "test-key"
+        api_main.settings.review_mode = True
+        api_main.settings.exclude_extras = True
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(api_main, "job_store", js))
+            stack.enter_context(patch.object(api_main, "gemini_matcher", fake_matcher))
+            stack.enter_context(patch.object(api_main.media_analyzer, "get_duration", side_effect=fake_get_duration))
+            stack.enter_context(patch.object(api_main.media_analyzer, "probe", new_callable=AsyncMock, return_value={"streams": [{"codec_type": "video", "width": 1920, "height": 1080}]}))
+            stack.enter_context(patch.object(api_main.media_analyzer, "extract_thumbnail", new_callable=AsyncMock))
+            stack.enter_context(patch.object(api_main.media_analyzer, "extract_title_card_frames", new_callable=AsyncMock, return_value=[tmp_path / "f.jpg"]))
+            stack.enter_context(patch.object(api_main.media_analyzer, "extract_subtitles_sample", new_callable=AsyncMock, return_value="dialogue"))
+            stack.enter_context(patch.object(api_main.metadata_fetcher, "clean_disc_title", return_value=("Encanto", None, None)))
+            stack.enter_context(patch.object(api_main.metadata_fetcher, "get_canonical_episodes", new_callable=AsyncMock, return_value=[]))
+            stack.enter_context(patch.object(api_main.metadata_fetcher, "search_show", new_callable=AsyncMock, return_value=None))
+            stack.enter_context(patch.object(api_main.metadata_fetcher, "is_show_animated", new_callable=AsyncMock, return_value=True))
+            stack.enter_context(patch.object(api_main.metadata_fetcher, "map_disc_tracks_deterministically", return_value=[]))
+            stack.enter_context(patch.object(api_main, "broadcast_ws", new_callable=AsyncMock))
+            stack.enter_context(patch.object(api_main, "emit_log", new_callable=AsyncMock))
+
+            await process_ripped_tracks(job_id, "ENCANTO", "BD", raw_dir, device_path="/dev/sr7")
+
+        tracks = sorted(await js.get_tracks_for_job(job_id), key=lambda t: t["track_index"])
+        assert len(tracks) == 2
+        assert tracks[0]["status"] == "staged"
+        assert tracks[0]["ai_matched"] == 1
+        assert tracks[0]["canonical_show"] == "Encanto"
+        assert tracks[0]["year"] == 2021
+        assert tracks[1]["status"] == "ignored"
+    finally:
+        api_main.settings.staging_dir = orig_staging
+        api_main.settings.transcode_enabled = orig_transcode
+        api_main.settings.pre_transcode_ai_triage = orig_triage
+        api_main.settings.auto_ai_match_after_transcode = orig_auto_ai
+        api_main.settings.gemini_api_key = orig_key
+        api_main.settings.review_mode = orig_review
+        api_main.settings.exclude_extras = orig_exclude_extras
+        api_main.settings.media_dir = orig_media
