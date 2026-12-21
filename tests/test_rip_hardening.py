@@ -398,3 +398,38 @@ async def test_run_disc_pipeline_salvages_immediately_on_mid_rip_stall(tmp_path:
     assert salvage_kwargs["saved_files"] == [f1, f2]
     assert salvage_kwargs["makemkv_titles"] == {0: 1375, 1: 1375, 2: 1380}
     assert f1.exists() and f2.exists() and f3.exists()
+
+
+@pytest.mark.asyncio
+async def test_makemkv_error_summary_filters_startup_and_version_banners(tmp_path: Path):
+    ripper = MakeMKVRipper(makemkvcon_bin="/usr/bin/makemkvcon")
+
+    fake_proc = MagicMock()
+    fake_proc.pid = 77901
+    fake_proc.returncode = 1
+    fake_proc.wait = AsyncMock(return_value=1)
+    fake_proc.stdout = AsyncMock()
+    fake_proc.stdout.readline = AsyncMock(
+        side_effect=[
+            b'MSG:1005,0,1,"MakeMKV v1.18.4 linux(x64-release) started"\n',
+            b'MSG:5042,0,0,"The new version 2.1.0 is available for download at http://www.makemkv.com/download/"\n',
+            b'MSG:3007,0,0,"Using direct disc access mode"\n',
+            b'MSG:5010,0,0,"Failed to open disc"\n',
+            b"",
+        ]
+    )
+
+    with (
+        patch.object(ripper, "_resolve_binary", return_value="/usr/bin/makemkvcon"),
+        patch.object(ripper, "_get_dmesg_lines", return_value=[]),
+        patch.object(ripper, "check_scrambled_errors", return_value=False),
+        patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=fake_proc)),
+        patch("asyncio.sleep", new=AsyncMock()),
+    ):
+        with pytest.raises(PartialExtractionError) as exc_info:
+            await ripper.rip_disc("/dev/sr3", tmp_path)
+
+    msg = str(exc_info.value)
+    assert "Failed to open disc" in msg
+    assert "started" not in msg.lower()
+    assert "is available for download" not in msg.lower()

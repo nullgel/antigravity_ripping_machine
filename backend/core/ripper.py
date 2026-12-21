@@ -25,6 +25,27 @@ def _track_sort_key(p: Path) -> int:
     return int(m.group(1)) if m else 999
 
 
+_MAKEMKV_BANNER_RE = re.compile(
+    r"^(?:"
+    r"makemkv\s+v[\d.]+\s+.*\bstarted\b|"
+    r"the\s+new\s+version\s+[\d.]+\s+is\s+available\s+for\s+download|"
+    r"using\s+direct\s+disc\s+access\s+mode|"
+    r"using\s+libre\s?drive\s+mode|"
+    r"opening\s+(?:dvd|blu-?ray)\s+disc"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _summarize_makemkv_errors(error_messages: list[str], fallback: str) -> str:
+    """Joins the last 3 meaningful MakeMKV messages, excluding routine startup/update banners."""
+    if not error_messages:
+        return fallback
+    filtered = [m for m in error_messages if m and not _MAKEMKV_BANNER_RE.search(m.strip())]
+    chosen = filtered[-3:] if filtered else error_messages[-3:]
+    return "; ".join(chosen) if chosen else fallback
+
+
 def _write_makemkv_meta_sidecar(
     output_dir: Path,
     actual_files: list[Path],
@@ -939,7 +960,7 @@ class MakeMKVRipper:
                 )
 
             if has_failures:
-                err_summary = "; ".join(error_messages[-3:]) if error_messages else "One or more titles failed during extraction"
+                err_summary = _summarize_makemkv_errors(error_messages, "One or more titles failed during extraction")
                 raise PartialExtractionError(
                     f"MakeMKV extraction failure on {device}: {failed_title_count} title(s) failed to save. "
                     f"Extracted {len(actual_files)} file(s). Error: {err_summary}",
@@ -952,7 +973,7 @@ class MakeMKVRipper:
 
             if has_missing:
                 missing_count = total_qualifying_titles - len(actual_files)
-                err_summary = "; ".join(error_messages[-3:]) if error_messages else "Incomplete disc extraction"
+                err_summary = _summarize_makemkv_errors(error_messages, "Incomplete disc extraction")
                 raise PartialExtractionError(
                     f"Incomplete extraction on {device}: MakeMKV detected {total_qualifying_titles} title(s) but only "
                     f"extracted {len(actual_files)} ({missing_count} missing). Error: {err_summary}",
@@ -964,7 +985,7 @@ class MakeMKVRipper:
                 )
 
             if rc != 0 and not actual_files:
-                err_summary = "; ".join(error_messages[-3:]) if error_messages else f"MakeMKV exited with return code {rc}"
+                err_summary = _summarize_makemkv_errors(error_messages, f"MakeMKV exited with return code {rc}")
                 raise PartialExtractionError(
                     f"MakeMKV failed on {device}: {err_summary}",
                     saved_files=actual_files,

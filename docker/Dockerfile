@@ -54,8 +54,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && dpkg-reconfigure -f noninteractive libdvd-pkg \
     && rm -rf /var/lib/apt/lists/*
 
-# Install MakeMKV v1.18.4
-ENV MAKEMKV_VERSION=1.18.4
+# Install MakeMKV v2.1.0
+ENV MAKEMKV_VERSION=2.1.0
 WORKDIR /tmp/makemkv
 RUN apt-get update && apt-get install -y --no-install-recommends libavcodec-dev libavutil-dev libavformat-dev && rm -rf /var/lib/apt/lists/* && \
     (curl -fsSL -o "makemkv-oss-${MAKEMKV_VERSION}.tar.gz" "https://www.makemkv.com/download/makemkv-oss-${MAKEMKV_VERSION}.tar.gz" || \
