@@ -14,6 +14,49 @@ logger = logging.getLogger("agrm.ripper")
 MAKEMKV_META_FILENAME = ".agrm_makemkv_meta.json"
 
 
+def _track_sort_key(p: Path) -> int:
+    m = re.search(r'_t(\d+)', p.stem)
+    if m:
+        return int(m.group(1))
+    m = re.search(r'title_(\d+)', p.stem)
+    if m:
+        return int(m.group(1))
+    m = re.search(r'(\d+)', p.stem)
+    return int(m.group(1)) if m else 999
+
+
+def _write_makemkv_meta_sidecar(
+    output_dir: Path,
+    actual_files: list[Path],
+    makemkv_title_meta: dict[int, dict],
+    is_selective: bool,
+) -> None:
+    if not makemkv_title_meta:
+        return
+    try:
+        sidecar_path = output_dir / MAKEMKV_META_FILENAME
+        meta_by_filename: dict[str, dict] = {}
+        if is_selective and sidecar_path.exists():
+            try:
+                loaded = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta_by_filename.update(loaded)
+            except Exception:
+                pass
+        file_by_idx = {_track_sort_key(f): f.name for f in actual_files}
+        for t_idx, meta in makemkv_title_meta.items():
+            fname = meta.get("filename") or file_by_idx.get(t_idx)
+            if fname:
+                meta_by_filename[fname] = {"title_idx": t_idx, **meta}
+        if meta_by_filename:
+            sidecar_path.write_text(
+                json.dumps(meta_by_filename, indent=2),
+                encoding="utf-8",
+            )
+    except Exception as meta_err:
+        logger.debug("Could not write MakeMKV metadata sidecar in %s: %s", output_dir, meta_err)
+
+
 class PartialExtractionError(RuntimeError):
     """Raised when MakeMKV hits non-CSS extraction failures or incomplete title counts."""
 
@@ -63,6 +106,104 @@ class MakeMKVRipper:
         """Returns True when MakeMKV is in a known long-running decryption or seamless-segment scan stage."""
         op_l = (op_name or "").lower()
         return any(tok in op_l for tok in cls.HEAVY_OPEN_STAGES)
+
+    @staticmethod
+    def _probe_mkv_duration(path: Path) -> Optional[float]:
+        """Returns MKV duration in seconds, -1.0 if ffprobe is unavailable, or None if corrupt/unprobeable."""
+        try:
+            res = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except FileNotFoundError:
+            return -1.0
+        except Exception:
+            return None
+        if res.returncode != 0:
+            return None
+        raw = (res.stdout or "").strip()
+        if not raw or raw.upper() == "N/A":
+            return None
+        try:
+            dur = float(raw)
+        except ValueError:
+            return None
+        return dur if dur > 0 else None
+
+    @classmethod
+    def _filter_healthy_stalled_mkvs(
+        cls,
+        output_dir: Path,
+        makemkv_titles: dict[int, int],
+        makemkv_title_meta: Optional[dict[int, dict]] = None,
+    ) -> list[Path]:
+        """Keeps completed healthy MKV files after a mid-rip stall and unlinks corrupt/truncated ones."""
+        expected_by_name: dict[str, int] = {}
+        if makemkv_title_meta:
+            for t_idx, meta in makemkv_title_meta.items():
+                fname = meta.get("filename")
+                dur = meta.get("duration_seconds") or makemkv_titles.get(t_idx)
+                if fname and dur:
+                    expected_by_name[fname] = int(dur)
+
+        healthy: list[Path] = []
+        candidates = sorted(
+            [f for f in output_dir.glob("*.mkv") if f.is_file() and not f.name.startswith(".")],
+            key=_track_sort_key,
+        )
+        for f in candidates:
+            try:
+                size_bytes = f.stat().st_size
+            except OSError:
+                continue
+            if size_bytes == 0:
+                logger.warning("Removing empty stalled MKV file: %s", f.name)
+                f.unlink(missing_ok=True)
+                continue
+
+            probed_dur = cls._probe_mkv_duration(f)
+            if probed_dur == -1.0:
+                if size_bytes > 10 * 1024 * 1024:
+                    healthy.append(f)
+                else:
+                    logger.warning(
+                        "ffprobe unavailable; removing small incomplete stalled MKV file: %s (%d bytes)",
+                        f.name,
+                        size_bytes,
+                    )
+                    f.unlink(missing_ok=True)
+                continue
+
+            if probed_dur is None or probed_dur <= 0:
+                logger.warning("Removing corrupt/unfinalized stalled MKV file: %s", f.name)
+                f.unlink(missing_ok=True)
+                continue
+
+            expected_dur = expected_by_name.get(f.name) or makemkv_titles.get(_track_sort_key(f))
+            if expected_dur and expected_dur > 0 and probed_dur < expected_dur * 0.90:
+                logger.warning(
+                    "Removing truncated stalled MKV file: %s (probed %.1fs vs expected %ds)",
+                    f.name,
+                    probed_dur,
+                    expected_dur,
+                )
+                f.unlink(missing_ok=True)
+                continue
+
+            healthy.append(f)
+
+        return healthy
 
     def __init__(self, makemkvcon_bin: str = "makemkvcon", sdf_stop: str = ""):
         self.makemkvcon_bin = makemkvcon_bin
@@ -371,10 +512,14 @@ class MakeMKVRipper:
             except Exception:
                 return 0
 
-        def _abort_stalled(log_msg: str, err_msg: str) -> None:
+        async def _abort_stalled(log_msg: str, err_msg: str) -> None:
             is_scrambled = has_scrambled_error or self.check_scrambled_errors(device, dmesg_baseline)
             try:
                 proc.kill()
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
             except Exception:
                 pass
             if is_scrambled:
@@ -390,6 +535,30 @@ class MakeMKVRipper:
                     saved_files=partial_files,
                     is_read_error=True,
                 )
+            if is_saving_titles or total_progress > 0.0 or _output_mkv_bytes() > 0:
+                healthy_files = await asyncio.to_thread(
+                    self._filter_healthy_stalled_mkvs,
+                    output_dir,
+                    makemkv_titles,
+                    makemkv_title_meta,
+                )
+                if healthy_files:
+                    _write_makemkv_meta_sidecar(output_dir, healthy_files, makemkv_title_meta, is_selective)
+                    expected_total = max(total_qualifying_titles, len(healthy_files) + 1)
+                    missing_count = max(1, expected_total - len(healthy_files))
+                    logger.warning(
+                        "%s Preserved %d healthy completed track(s) for salvage/continuation.",
+                        log_msg,
+                        len(healthy_files),
+                    )
+                    raise PartialExtractionError(
+                        err_msg,
+                        saved_files=healthy_files,
+                        failed_count=missing_count,
+                        total_titles=expected_total,
+                        makemkv_titles=makemkv_titles,
+                        is_read_error=has_read_error,
+                    )
             logger.warning("%s", log_msg)
             raise RuntimeError(err_msg)
 
@@ -415,7 +584,7 @@ class MakeMKVRipper:
                 pass
             return r_bytes, w_bytes, w_char
 
-        def _check_open_phase_timeout(now_mono: float) -> None:
+        async def _check_open_phase_timeout(now_mono: float) -> None:
             if is_saving_titles or total_progress != 0.0 or ripped_files:
                 return
             max_open_dur = (
@@ -424,7 +593,7 @@ class MakeMKVRipper:
                 else self.MAX_DISC_OPEN_DURATION
             )
             if (now_mono - open_phase_start) >= max_open_dur and _output_mkv_bytes() == 0:
-                _abort_stalled(
+                await _abort_stalled(
                     f"MakeMKV stalled on {device}: Opening disc exceeded {int(max_open_dur)}s at 0.0% "
                     f"during '{current_op}' with no titles written. Terminating process.",
                     f"MakeMKV stalled on {device}: Opening disc exceeded {int(max_open_dur)}s at 0.0% "
@@ -453,7 +622,7 @@ class MakeMKVRipper:
                     if proc.returncode is None:
                         curr_file_bytes = _output_mkv_bytes()
                         now_mono = time.monotonic()
-                        _check_open_phase_timeout(now_mono)
+                        await _check_open_phase_timeout(now_mono)
 
                         # Check actual block I/O read_bytes (and write_bytes/wchar during heavy SG_IO decryption)
                         curr_read_bytes, curr_write_bytes, curr_wchar = _read_proc_io()
@@ -495,7 +664,7 @@ class MakeMKVRipper:
                             # Files exist or real disc sectors were read recently
                             continue
 
-                        _abort_stalled(
+                        await _abort_stalled(
                             f"MakeMKV stalled on {device} (no output for {int(timeout)}s with progress={total_progress:.1f}%). Terminating process.",
                             f"MakeMKV stalled on {device}: No response received for {int(timeout)}s during '{current_op}'. "
                             "The disc may be unreadable or copy-protected.",
@@ -731,7 +900,7 @@ class MakeMKVRipper:
                                     except Exception as te:
                                         logger.debug("[%s] on_disc_title callback error: %s", device, te)
 
-                _check_open_phase_timeout(time.monotonic())
+                await _check_open_phase_timeout(time.monotonic())
 
             await proc.wait()
             rc = proc.returncode
@@ -744,43 +913,11 @@ class MakeMKVRipper:
             logger.warning("MakeMKV extraction on %s was cancelled (returncode=%s). Discarding partial output.", device, rc)
             raise RipCancelledError(f"MakeMKV extraction on {device} was cancelled (returncode={rc}).")
 
-        def track_sort_key(p: Path) -> int:
-            m = re.search(r'_t(\d+)', p.stem)
-            if m:
-                return int(m.group(1))
-            m = re.search(r'title_(\d+)', p.stem)
-            if m:
-                return int(m.group(1))
-            m = re.search(r'(\d+)', p.stem)
-            return int(m.group(1)) if m else 999
-
-        actual_files = sorted([f for f in output_dir.glob("*.mkv") if not f.name.startswith(".")], key=track_sort_key)
+        actual_files = sorted([f for f in output_dir.glob("*.mkv") if not f.name.startswith(".")], key=_track_sort_key)
         logger.info("MakeMKV completed on %s (returncode=%d). Found %d files in %s",
                     device, rc, len(actual_files), output_dir)
 
-        if makemkv_title_meta:
-            try:
-                sidecar_path = output_dir / MAKEMKV_META_FILENAME
-                meta_by_filename: dict[str, dict] = {}
-                if is_selective and sidecar_path.exists():
-                    try:
-                        loaded = json.loads(sidecar_path.read_text(encoding="utf-8"))
-                        if isinstance(loaded, dict):
-                            meta_by_filename.update(loaded)
-                    except Exception:
-                        pass
-                file_by_idx = {track_sort_key(f): f.name for f in actual_files}
-                for t_idx, meta in makemkv_title_meta.items():
-                    fname = meta.get("filename") or file_by_idx.get(t_idx)
-                    if fname:
-                        meta_by_filename[fname] = {"title_idx": t_idx, **meta}
-                if meta_by_filename:
-                    sidecar_path.write_text(
-                        json.dumps(meta_by_filename, indent=2),
-                        encoding="utf-8",
-                    )
-            except Exception as meta_err:
-                logger.debug("Could not write MakeMKV metadata sidecar in %s: %s", output_dir, meta_err)
+        _write_makemkv_meta_sidecar(output_dir, actual_files, makemkv_title_meta, is_selective)
         # Check for failures or incomplete extractions
         has_missing = (not is_selective and total_qualifying_titles > 0 and len(actual_files) < total_qualifying_titles)
         has_failures = (failed_title_count > 0)

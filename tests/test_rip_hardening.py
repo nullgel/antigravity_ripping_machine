@@ -232,3 +232,169 @@ async def test_run_disc_pipeline_open_failure_skips_salvage_and_waits_ready(tmp_
     salvage_mock.assert_not_awaited()
     assert wait_mock.await_count == 2
     assert sleep_delays == [8.0, 8.0]
+
+
+@pytest.mark.asyncio
+async def test_mid_rip_stall_preserves_healthy_mkvs_and_unlinks_truncated(tmp_path: Path):
+    import json
+    from backend.core.ripper import MAKEMKV_META_FILENAME
+
+    ripper = MakeMKVRipper(makemkvcon_bin="/usr/bin/makemkvcon")
+    ripper.ACTIVE_RIP_TIMEOUT = 0.05
+
+    f0 = tmp_path / "title_t00.mkv"
+    f1 = tmp_path / "title_t01.mkv"
+    f2 = tmp_path / "title_t02.mkv"
+    f0.write_bytes(b"ok0")
+    f1.write_bytes(b"ok1")
+    f2.write_bytes(b"trunc2")
+
+    lines = [
+        b'TCOUNT:3\n',
+        b'TINFO:0,9,0,"0:23:00"\n',
+        b'TINFO:0,27,0,"title_t00.mkv"\n',
+        b'TINFO:1,9,0,"0:23:00"\n',
+        b'TINFO:1,27,0,"title_t01.mkv"\n',
+        b'TINFO:2,9,0,"0:23:00"\n',
+        b'TINFO:2,27,0,"title_t02.mkv"\n',
+        b'PRGC:5028,0,"Saving to MKV file"\n',
+        b'PRGV:50000,50000,65536\n',
+    ]
+    t_clock = [1000.0]
+
+    async def fake_readline():
+        if lines:
+            return lines.pop(0)
+        # First timeout records last_file_bytes > 0; subsequent timeout advances past 180s grace
+        t_clock[0] += 200.0
+        raise asyncio.TimeoutError()
+
+    fake_proc = MagicMock()
+    fake_proc.pid = 77799
+    fake_proc.returncode = None
+    fake_proc.kill = MagicMock(side_effect=lambda: setattr(fake_proc, "returncode", -9))
+    fake_proc.wait = AsyncMock(return_value=-9)
+    fake_proc.stdout = MagicMock()
+    fake_proc.stdout.readline = fake_readline
+
+    durations = {
+        "title_t00.mkv": 1375.0,
+        "title_t01.mkv": 1382.0,
+        "title_t02.mkv": 210.0,
+    }
+
+    with (
+        patch.object(ripper, "_resolve_binary", return_value="/usr/bin/makemkvcon"),
+        patch.object(ripper, "_get_dmesg_lines", return_value=[]),
+        patch.object(ripper, "check_scrambled_errors", return_value=False),
+        patch.object(MakeMKVRipper, "_probe_mkv_duration", side_effect=lambda p: durations[p.name]),
+        patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=fake_proc)),
+        patch("asyncio.sleep", new=AsyncMock()),
+        patch("time.monotonic", side_effect=lambda: t_clock[0]),
+    ):
+        with pytest.raises(PartialExtractionError) as exc_info:
+            await ripper.rip_disc("/dev/sr3", tmp_path)
+
+    err = exc_info.value
+    assert "MakeMKV stalled" in str(err)
+    assert err.saved_files == [f0, f1]
+    assert err.total_titles == 3
+    assert err.failed_count == 1
+    assert err.makemkv_titles == {0: 1380, 1: 1380, 2: 1380}
+    assert f0.exists() and f1.exists()
+    assert not f2.exists()
+    sidecar = tmp_path / MAKEMKV_META_FILENAME
+    assert sidecar.exists()
+    meta = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert meta["title_t00.mkv"]["duration_seconds"] == 1380
+    assert meta["title_t01.mkv"]["duration_seconds"] == 1380
+
+
+@pytest.mark.asyncio
+async def test_open_phase_stall_with_no_mkvs_raises_plain_runtime_error(tmp_path: Path):
+    ripper = MakeMKVRipper(makemkvcon_bin="/usr/bin/makemkvcon")
+    ripper.DISC_OPEN_TIMEOUT = 0.05
+
+    fake_proc = MagicMock()
+    fake_proc.pid = 77800
+    fake_proc.returncode = None
+    fake_proc.kill = MagicMock(side_effect=lambda: setattr(fake_proc, "returncode", -9))
+    fake_proc.wait = AsyncMock(return_value=-9)
+    fake_proc.stdout = MagicMock()
+    fake_proc.stdout.readline = AsyncMock(side_effect=asyncio.TimeoutError())
+
+    with (
+        patch.object(ripper, "_resolve_binary", return_value="/usr/bin/makemkvcon"),
+        patch.object(ripper, "_get_dmesg_lines", return_value=[]),
+        patch.object(ripper, "check_scrambled_errors", return_value=False),
+        patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=fake_proc)),
+        patch("asyncio.sleep", new=AsyncMock()),
+    ):
+        with pytest.raises(RuntimeError, match="MakeMKV stalled") as exc_info:
+            await ripper.rip_disc("/dev/sr3", tmp_path)
+
+    assert type(exc_info.value) is RuntimeError
+
+
+@pytest.mark.asyncio
+async def test_run_disc_pipeline_salvages_immediately_on_mid_rip_stall(tmp_path: Path):
+    dev = "/dev/sr3"
+    drv = DriveInfo(device_path=dev, disc_label="SIMPSONSS3D4", disc_type="DVD", state=DriveState.BUSY.value)
+    ripper = MakeMKVRipper()
+
+    f1 = tmp_path / "title_t00.mkv"
+    f2 = tmp_path / "title_t01.mkv"
+    f3 = tmp_path / "title_t02_salvaged.mkv"
+    f1.write_bytes(b"ok1")
+    f2.write_bytes(b"ok2")
+    f3.write_bytes(b"salvaged3")
+
+    rip_mock = AsyncMock(
+        side_effect=PartialExtractionError(
+            "MakeMKV stalled on /dev/sr3: No response received for 360s during 'Saving to MKV file'.",
+            saved_files=[f1, f2],
+            failed_count=1,
+            total_titles=3,
+            makemkv_titles={0: 1375, 1: 1375, 2: 1380},
+        )
+    )
+    salvage_mock = AsyncMock(return_value=[f3])
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(api_main, "ripper", ripper))
+        stack.enter_context(patch.object(api_main, "active_pipeline_drives", set()))
+        stack.enter_context(patch.object(api_main, "_is_drive_ejected", return_value=False))
+        stack.enter_context(patch.object(api_main.settings, "staging_dir", tmp_path))
+        stack.enter_context(patch.object(api_main.settings, "auto_eject_on_finish", False))
+        stack.enter_context(patch.object(api_main.settings, "auto_eject_already_ripped", False))
+        stack.enter_context(patch.object(api_main.drive_manager, "_drives", {dev: drv}))
+        stack.enter_context(patch.object(api_main.drive_manager, "get_disc_fingerprint", return_value="fp-stall"))
+        stack.enter_context(patch.object(api_main.drive_manager, "get_drive_ioctl_status", return_value=CDS_DISC_OK))
+        stack.enter_context(patch.object(api_main.drive_manager, "lock_tray", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "unlock_tray", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "ensure_dvd_region"))
+        stack.enter_context(patch.object(api_main.drive_manager, "set_drive_busy"))
+        stack.enter_context(patch.object(api_main.drive_manager, "set_drive_error"))
+        stack.enter_context(patch.object(api_main.drive_manager, "clear_drive_error"))
+        stack.enter_context(patch.object(api_main.drive_manager, "set_drive_read_speed", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "record_completed_disc"))
+        stack.enter_context(patch.object(api_main.metadata_fetcher, "clean_disc_title", return_value=("The Simpsons", None, None)))
+        stack.enter_context(patch("backend.services.pipeline._check_pre_rip_animated", new=AsyncMock(return_value=True)))
+        stack.enter_context(patch.object(api_main.transcoder, "salvage_failed_dvd_titles", new=salvage_mock))
+        stack.enter_context(patch.object(api_main.job_store, "create_job", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "update_job", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "record_drive_rip_result", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "get_staged_tracks", new=AsyncMock(return_value=[])))
+        stack.enter_context(patch.object(api_main, "emit_log", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main, "broadcast_ws", new=AsyncMock()))
+        stack.enter_context(patch("backend.services.pipeline.spawn", side_effect=lambda coro, **kw: coro.close() if hasattr(coro, "close") else None))
+        stack.enter_context(patch("backend.services.pipeline.asyncio.sleep", new=AsyncMock()))
+        stack.enter_context(patch.object(ripper, "rip_disc", new=rip_mock))
+        await run_disc_pipeline("SIMPSONSS3D4", "DVD", dev)
+
+    assert rip_mock.await_count == 1
+    salvage_mock.assert_awaited_once()
+    salvage_kwargs = salvage_mock.await_args.kwargs
+    assert salvage_kwargs["saved_files"] == [f1, f2]
+    assert salvage_kwargs["makemkv_titles"] == {0: 1375, 1: 1375, 2: 1380}
+    assert f1.exists() and f2.exists() and f3.exists()

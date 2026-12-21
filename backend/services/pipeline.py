@@ -1701,11 +1701,16 @@ async def run_disc_pipeline(
                         )
                         salvaged_filenames.update(p.name for p in ripped_files)
                     else:
+                        is_mid_rip_stall_with_saved = (
+                            isinstance(makemkv_err, PartialExtractionError)
+                            and "makemkv stalled" in err_msg
+                            and bool(getattr(makemkv_err, "saved_files", None))
+                        )
                         is_salvage_eligible = (not is_open_failure) and (
                             isinstance(makemkv_err, PartialExtractionError)
                             or any(k in err_msg for k in ("read error", "failed to save", "incomplete extraction"))
                         )
-                        if rip_attempt >= max_rip_attempts and is_salvage_eligible and not api._is_drive_ejected(dev):
+                        if (rip_attempt >= max_rip_attempts or is_mid_rip_stall_with_saved) and is_salvage_eligible and not api._is_drive_ejected(dev):
                             healthy_files = list(getattr(makemkv_err, "saved_files", []) or [])
                             if not healthy_files:
                                 healthy_files = sorted(
@@ -1714,32 +1719,49 @@ async def run_disc_pipeline(
                                 )
                             makemkv_titles = getattr(makemkv_err, "makemkv_titles", None)
                             total_mkv_titles = getattr(makemkv_err, "total_titles", 0) or len(healthy_files)
-                            disc_profile, show_hint_prof = await _resolve_extraction_profile()
-                            await api.emit_log(
-                                f"[{dev}] Final throttled MakeMKV attempt hit read/extraction errors ({len(healthy_files)} healthy title(s) preserved). "
-                                f"Falling back to HandBrake direct-from-disc salvage with profile '{disc_profile.name}'...",
-                                "warning",
-                            )
-                            base_pct = (
-                                min(80.0, (len(healthy_files) / total_mkv_titles) * 100.0)
-                                if healthy_files and total_mkv_titles > 0
-                                else 0.0
-                            )
-                            salvaged = await api.transcoder.salvage_failed_dvd_titles(
-                                device=dev,
-                                output_dir=raw_output_dir,
-                                saved_files=healthy_files,
-                                makemkv_titles=makemkv_titles,
-                                min_duration_sec=min_sec,
-                                preset=disc_profile.preset,
-                                quality=getattr(api.settings, "handbrake_quality", disc_profile.quality),
-                                series_hint=show_hint_prof,
-                                profile=disc_profile,
-                                include_commentary=getattr(api.settings, "include_commentary_tracks", False),
-                                progress_callback=lambda p, op, eta: rip_progress(p, op, eta),
-                                base_progress=base_pct,
-                                disc_type=disc_type,
-                            )
+                            if disc_type == "DVD":
+                                disc_profile, show_hint_prof = await _resolve_extraction_profile()
+                                if is_mid_rip_stall_with_saved:
+                                    await api.emit_log(
+                                        f"[{dev}] MakeMKV stalled mid-rip ({len(healthy_files)} healthy title(s) preserved). "
+                                        f"Skipping full retry and falling back to HandBrake salvage for missing title(s) "
+                                        f"with profile '{disc_profile.name}'...",
+                                        "warning",
+                                    )
+                                else:
+                                    await api.emit_log(
+                                        f"[{dev}] Final throttled MakeMKV attempt hit read/extraction errors ({len(healthy_files)} healthy title(s) preserved). "
+                                        f"Falling back to HandBrake direct-from-disc salvage with profile '{disc_profile.name}'...",
+                                        "warning",
+                                    )
+                                base_pct = (
+                                    min(80.0, (len(healthy_files) / total_mkv_titles) * 100.0)
+                                    if healthy_files and total_mkv_titles > 0
+                                    else 0.0
+                                )
+                                salvaged = await api.transcoder.salvage_failed_dvd_titles(
+                                    device=dev,
+                                    output_dir=raw_output_dir,
+                                    saved_files=healthy_files,
+                                    makemkv_titles=makemkv_titles,
+                                    min_duration_sec=min_sec,
+                                    preset=disc_profile.preset,
+                                    quality=getattr(api.settings, "handbrake_quality", disc_profile.quality),
+                                    series_hint=show_hint_prof,
+                                    profile=disc_profile,
+                                    include_commentary=getattr(api.settings, "include_commentary_tracks", False),
+                                    progress_callback=lambda p, op, eta: rip_progress(p, op, eta),
+                                    base_progress=base_pct,
+                                    disc_type=disc_type,
+                                )
+                            else:
+                                salvaged = []
+                                if healthy_files:
+                                    await api.emit_log(
+                                        f"[{dev}] MakeMKV stalled/failed mid-rip on {disc_type} disc; "
+                                        f"proceeding with {len(healthy_files)} preserved title(s).",
+                                        "warning",
+                                    )
                             if salvaged or healthy_files:
                                 salvaged_filenames.update(p.name for p in salvaged)
                                 seen_paths: dict[Path, Path] = {}
@@ -1752,7 +1774,7 @@ async def run_disc_pipeline(
                                         f"{len(healthy_files)} healthy MakeMKV title(s).",
                                         "ai",
                                     )
-                                else:
+                                elif disc_type == "DVD":
                                     await api.emit_log(
                                         f"[{dev}] HandBrake could not recover additional titles; proceeding with "
                                         f"{len(healthy_files)} healthy MakeMKV title(s).",
