@@ -824,3 +824,27 @@ class JobStore:
                 "last_error": (row_stats.get("last_error") if row_stats else None) or last_err,
                 "recent_jobs": recent_jobs
             }
+
+    async def get_system_state(self, key: str) -> Optional[str]:
+        """Reads a persisted string value from the system_state table."""
+        async with self.get_connection() as db:
+            async with db.execute("SELECT value FROM system_state WHERE key = ?", (key,)) as cursor:
+                row = await cursor.fetchone()
+                return row["value"] if row else None
+
+    async def set_system_state(self, key: str, value: str) -> None:
+        """Upserts a persisted string value into the system_state table."""
+        now = datetime.now(timezone.utc).isoformat()
+        async with self._write_lock:
+            async with self.get_connection() as db:
+                await db.execute(
+                    """
+                    INSERT INTO system_state (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, value, now),
+                )
+                await db.commit()

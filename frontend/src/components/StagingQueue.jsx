@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Sparkles, CheckCheck, ListOrdered, Copy, RotateCcw } from 'lucide-react';
 import MovieTicketIcon from './icons/MovieTicketIcon';
 import SplitTrackModal from './SplitTrackModal';
@@ -84,33 +84,54 @@ export default function StagingQueue({
       .join(';');
   }, [tracks]);
 
+  const fetchSeriesProgress = useCallback(async (signal = undefined) => {
+    try {
+      const res = await fetch('/api/staging/series-progress', signal ? { signal } : undefined);
+      if (res.ok) {
+        const data = await res.json();
+        if ((!signal || !signal.aborted) && Array.isArray(data)) {
+          setSeriesProgress(data);
+        }
+      }
+    } catch (err) {
+      if (err?.name !== 'AbortError') {
+        console.error('Failed to load staging series progress:', err);
+      }
+    }
+  }, []);
+
   useEffect(() => {
     if (!tvSignature) {
       setSeriesProgress([]);
       return;
     }
     const controller = new AbortController();
-    const timer = setTimeout(async () => {
-      try {
-        const res = await fetch('/api/staging/series-progress', { signal: controller.signal });
-        if (res.ok) {
-          const data = await res.json();
-          if (!controller.signal.aborted && Array.isArray(data)) {
-            setSeriesProgress(data);
-          }
-        }
-      } catch (err) {
-        if (err?.name !== 'AbortError') {
-          console.error('Failed to load staging series progress:', err);
-        }
-      }
+    const timer = setTimeout(() => {
+      fetchSeriesProgress(controller.signal);
     }, 200);
 
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [tvSignature]);
+  }, [tvSignature, fetchSeriesProgress]);
+
+  const hasCheckingDiscRelease = useMemo(
+    () => (seriesProgress || []).some(item => item?.disc_release?.status === 'checking'),
+    [seriesProgress],
+  );
+
+  useEffect(() => {
+    if (!hasCheckingDiscRelease) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      fetchSeriesProgress(controller.signal);
+    }, 2500);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [hasCheckingDiscRelease, fetchSeriesProgress]);
 
   const triggerReidentify = async ({ scope, useAi, groupKey = null, discLabel = null, jobId = null, trackId = null, onlyUnmatched = null, seasonOverride = null }) => {
     if (!onReidentify) return;
@@ -653,7 +674,10 @@ export default function StagingQueue({
       </div>
 
       {/* Complete Series / Box Set Progress Cards */}
-      <SeriesProgressCard seriesList={seriesProgress} />
+      <SeriesProgressCard
+        seriesList={seriesProgress}
+        onRefreshSeriesProgress={() => fetchSeriesProgress()}
+      />
 
       {/* Discs Groups Enclosed Inside the Queue Container */}
       <div className="space-y-4 pt-1">

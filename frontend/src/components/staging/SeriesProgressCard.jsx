@@ -5,7 +5,11 @@ import {
   AlertCircle,
   Copy,
   X,
+  RefreshCw,
+  Disc,
+  RotateCcw,
 } from 'lucide-react';
+import { overrideDiscReleaseApi, refreshDiscReleaseApi } from '../../api/agrmApi';
 
 const STATUS_STYLE = {
   missing: {
@@ -139,9 +143,11 @@ function getSeasonMarkerStyle(season) {
   };
 }
 
-export default function SeriesProgressCard({ seriesList }) {
+export default function SeriesProgressCard({ seriesList, onRefreshSeriesProgress }) {
   const [expandedByShow, setExpandedByShow] = useState({});
   const [seasonFilterByShow, setSeasonFilterByShow] = useState({});
+  const [showUnreleasedByShow, setShowUnreleasedByShow] = useState({});
+  const [busyByShow, setBusyByShow] = useState({});
 
   if (!seriesList || seriesList.length === 0) {
     return null;
@@ -158,53 +164,127 @@ export default function SeriesProgressCard({ seriesList }) {
     setSeasonFilterByShow(prev => ({ ...prev, [showTitle]: mode }));
   };
 
+  const toggleShowUnreleased = (showTitle) => {
+    setShowUnreleasedByShow(prev => ({ ...prev, [showTitle]: !prev[showTitle] }));
+  };
+
+  const handleRefreshDiscRelease = async (series) => {
+    const showTitle = series.show_title;
+    setBusyByShow(prev => ({ ...prev, [showTitle]: 'refresh' }));
+    try {
+      await refreshDiscReleaseApi({
+        show_title: showTitle,
+        year: series.year || null,
+        seasons: (series.seasons || []).map(s => s.season),
+      });
+      await onRefreshSeriesProgress?.();
+    } catch (err) {
+      console.error('Failed to refresh disc release availability:', err);
+    } finally {
+      setBusyByShow(prev => ({ ...prev, [showTitle]: null }));
+    }
+  };
+
+  const handleOverrideSeason = async (showTitle, season, onDisc) => {
+    setBusyByShow(prev => ({ ...prev, [showTitle]: 'override' }));
+    try {
+      const res = await overrideDiscReleaseApi({
+        show_title: showTitle,
+        season,
+        on_disc: onDisc,
+      });
+      if (res.ok && onDisc === false) {
+        setShowUnreleasedByShow(prev => ({ ...prev, [showTitle]: true }));
+      }
+      await onRefreshSeriesProgress?.();
+    } catch (err) {
+      console.error('Failed to update season disc availability:', err);
+    } finally {
+      setBusyByShow(prev => ({ ...prev, [showTitle]: null }));
+    }
+  };
+
+  const handleResetOverrides = async (showTitle) => {
+    setBusyByShow(prev => ({ ...prev, [showTitle]: 'override' }));
+    try {
+      await overrideDiscReleaseApi({ show_title: showTitle, reset: true });
+      await onRefreshSeriesProgress?.();
+    } catch (err) {
+      console.error('Failed to reset disc release overrides:', err);
+    } finally {
+      setBusyByShow(prev => ({ ...prev, [showTitle]: null }));
+    }
+  };
+
   return (
     <div className="space-y-3 pt-1">
       {seriesList.map(series => {
         const showTitle = series.show_title;
+        const allSeasons = series.seasons || [];
+        const onDiscSeasons = allSeasons.filter(s => s.on_disc !== false);
+        const unreleasedSeasons = allSeasons.filter(s => s.on_disc === false);
+        const unreleasedCount = series.unreleased_seasons ?? unreleasedSeasons.length;
+        const showUnreleased = Boolean(showUnreleasedByShow[showTitle]);
+        const discRelease = series.disc_release || {};
+        const isChecking = discRelease.status === 'checking' || busyByShow[showTitle] === 'refresh';
+        const isOverriding = busyByShow[showTitle] === 'override';
+
         const total = Math.max(series.total_episodes || 0, 1);
-        const seasonCount = series.total_seasons || (series.seasons || []).length;
+        const seasonCount = series.total_seasons ?? onDiscSeasons.length;
         const libPct = Math.min(100, ((series.library_episodes || 0) / total) * 100);
         const stagedOnlyCount = Math.max(0, (series.covered_episodes || 0) - (series.library_episodes || 0));
         const stagedBarPct = Math.min(Math.max(0, 100 - libPct), (stagedOnlyCount / total) * 100);
         const expandedTarget = expandedByShow[showTitle] ?? null;
         const seasonFilter = seasonFilterByShow[showTitle] || 'all';
-        const isComplete = (series.missing_episodes || 0) === 0;
+        const isComplete = (series.total_episodes || 0) > 0 && (series.missing_episodes || 0) === 0;
 
         let drawerTitle = '';
         let drawerEpisodes = [];
+        let activeSeasonObj = null;
+
         if (expandedTarget === 'all') {
-          drawerTitle = `All Episodes Across All Seasons (${series.total_episodes})`;
-          drawerEpisodes = (series.seasons || []).flatMap(s => s.episodes || []);
+          drawerTitle = `All Episodes Across Disc Seasons (${series.total_episodes})`;
+          drawerEpisodes = onDiscSeasons.flatMap(s => s.episodes || []);
         } else if (expandedTarget === 'library') {
-          drawerTitle = `In Plex Across All Seasons (${series.library_episodes})`;
-          drawerEpisodes = (series.seasons || []).flatMap(s =>
+          drawerTitle = `In Plex Across Disc Seasons (${series.library_episodes})`;
+          drawerEpisodes = onDiscSeasons.flatMap(s =>
             (s.episodes || []).filter(ep => Boolean(ep.in_library) || ep.status === 'library' || ep.status === 'staged_and_library')
           );
         } else if (expandedTarget === 'staged') {
-          drawerTitle = `Staged Episodes Across All Seasons (${series.staged_episodes})`;
-          drawerEpisodes = (series.seasons || []).flatMap(s =>
+          drawerTitle = `Staged Episodes Across Disc Seasons (${series.staged_episodes})`;
+          drawerEpisodes = onDiscSeasons.flatMap(s =>
             (s.episodes || []).filter(ep => (ep.staged_copies || 0) > 0 || ep.status === 'staged' || ep.status === 'staged_and_library' || ep.status === 'duplicate')
           );
         } else if (expandedTarget === 'duplicate') {
-          drawerTitle = `Duplicate Episodes Across All Seasons (${series.duplicate_episodes})`;
-          drawerEpisodes = (series.seasons || []).flatMap(s =>
+          drawerTitle = `Duplicate Episodes Across Disc Seasons (${series.duplicate_episodes})`;
+          drawerEpisodes = onDiscSeasons.flatMap(s =>
             (s.episodes || []).filter(ep => ep.status === 'duplicate' || (ep.staged_copies || 0) >= 2)
           );
         } else if (expandedTarget === 'missing') {
-          drawerTitle = `Missing Episodes Across All Seasons (${series.missing_episodes})`;
-          drawerEpisodes = (series.seasons || []).flatMap(s =>
+          drawerTitle = `Missing Episodes Across Disc Seasons (${series.missing_episodes})`;
+          drawerEpisodes = onDiscSeasons.flatMap(s =>
             (s.episodes || []).filter(ep => ep.status === 'missing')
           );
         } else if (typeof expandedTarget === 'number') {
-          const activeSeason = (series.seasons || []).find(s => s.season === expandedTarget);
-          if (activeSeason) {
-            drawerTitle = `Season ${activeSeason.season} (${activeSeason.covered_episodes}/${activeSeason.total_episodes})`;
+          activeSeasonObj = allSeasons.find(s => s.season === expandedTarget) || null;
+          if (activeSeasonObj) {
+            const offDiscTag = activeSeasonObj.on_disc === false ? ' • Not on Disc' : '';
+            drawerTitle = `Season ${activeSeasonObj.season} (${activeSeasonObj.covered_episodes}/${activeSeasonObj.total_episodes})${offDiscTag}`;
             drawerEpisodes = seasonFilter === 'missing'
-              ? (activeSeason.episodes || []).filter(ep => ep.status === 'missing')
-              : (activeSeason.episodes || []);
+              ? (activeSeasonObj.episodes || []).filter(ep => ep.status === 'missing')
+              : (activeSeasonObj.episodes || []);
           }
         }
+
+        const refreshTooltip = discRelease.notes
+          ? `Disc release info: ${discRelease.notes} Click to re-check.`
+          : discRelease.status === 'checking'
+          ? 'Checking physical disc release availability...'
+          : 'Check which seasons were released on physical disc';
+
+        const unreleasedTooltip = discRelease.notes
+          ? `${discRelease.notes} Click to ${showUnreleased ? 'hide' : 'show'} seasons.`
+          : `Click to ${showUnreleased ? 'hide' : 'show'} seasons marked not released on disc`;
 
         return (
           <div
@@ -223,7 +303,7 @@ export default function SeriesProgressCard({ seriesList }) {
                         ? 'bg-white/15 border-white/50 ring-1 ring-white/50'
                         : 'bg-white/5 hover:bg-white/15 border-white/20 hover:border-white/40'
                     }`}
-                    title="Inspect all episodes across all seasons"
+                    title="Inspect all episodes across tracked disc seasons"
                   >
                     <Tv className="w-4 h-4" />
                   </button>
@@ -247,7 +327,7 @@ export default function SeriesProgressCard({ seriesList }) {
                         type="button"
                         onClick={() => toggleTarget(showTitle, 'staged')}
                         className={`pill-emerald cursor-pointer transition ${expandedTarget === 'staged' ? 'ring-1 ring-emerald-400/70 brightness-110' : 'hover:brightness-110'}`}
-                        title="Inspect all staged episodes across every season"
+                        title="Inspect all staged episodes across tracked disc seasons"
                       >
                         {series.staged_episodes} Staged
                       </button>
@@ -256,7 +336,7 @@ export default function SeriesProgressCard({ seriesList }) {
                           type="button"
                           onClick={() => toggleTarget(showTitle, 'duplicate')}
                           className={`pill-amber cursor-pointer transition ${expandedTarget === 'duplicate' ? 'ring-1 ring-amber-400/70 brightness-110' : 'hover:brightness-110'}`}
-                          title="Inspect duplicate episodes across every season"
+                          title="Inspect duplicate episodes across tracked disc seasons"
                         >
                           <Copy className="w-3 h-3 shrink-0" />
                           <span>{series.duplicate_episodes} {series.duplicate_episodes === 1 ? 'Duplicate' : 'Duplicates'}</span>
@@ -267,27 +347,52 @@ export default function SeriesProgressCard({ seriesList }) {
                           type="button"
                           onClick={() => toggleTarget(showTitle, 'missing')}
                           className={`pill-neutral cursor-pointer transition ${expandedTarget === 'missing' ? 'bg-slate-700/90 border-slate-500/80 text-white' : 'hover:bg-slate-700/80'}`}
-                          title="Inspect all missing episodes across every season"
+                          title="Inspect all missing episodes across tracked disc seasons"
                         >
                           <AlertCircle className="w-3 h-3 shrink-0" />
                           <span>{series.missing_episodes} Missing</span>
                         </button>
                       )}
+                      {unreleasedCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => toggleShowUnreleased(showTitle)}
+                          className={`inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border border-dashed cursor-pointer transition ${
+                            showUnreleased
+                              ? 'bg-slate-800/80 border-slate-500/80 text-slate-200'
+                              : 'bg-slate-900/60 border-slate-700/80 text-slate-400 hover:text-slate-200 hover:border-slate-500/80'
+                          }`}
+                          title={unreleasedTooltip}
+                        >
+                          <Disc className="w-3 h-3 shrink-0 opacity-80" />
+                          <span>{unreleasedCount} Not on Disc</span>
+                        </button>
+                      )}
                     </div>
                     <p className="text-xs text-slate-400 mt-0.5">
                       {seasonCount} {seasonCount === 1 ? 'Season' : 'Seasons'} • {series.total_episodes} {series.total_episodes === 1 ? 'Episode' : 'Episodes'}
+                      {unreleasedCount > 0 ? ` • ${unreleasedCount} not released on disc` : ''}
                     </p>
                   </div>
                 </div>
 
-                {isComplete && (
-                  <div className="flex items-center space-x-2 shrink-0">
+                <div className="flex items-center space-x-2 shrink-0">
+                  {isComplete && (
                     <span className="pill-emerald">
                       <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                       <span>Complete Series ✓</span>
                     </span>
-                  </div>
-                )}
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleRefreshDiscRelease(series)}
+                    disabled={isChecking}
+                    className="p-1.5 rounded-lg border border-slate-700/70 bg-slate-800/60 text-slate-400 hover:text-white hover:border-slate-600 transition cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+                    title={refreshTooltip}
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isChecking ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
               </div>
 
               {/* Overall Progress Bar (blue = In Plex, emerald = Staged) */}
@@ -309,7 +414,7 @@ export default function SeriesProgressCard({ seriesList }) {
 
             {/* Season Pills Strip */}
             <div className="px-5 py-2.5 flex flex-wrap items-center gap-2 bg-slate-950/40">
-              {(series.seasons || []).map(season => {
+              {onDiscSeasons.map(season => {
                 const isSelected = expandedTarget === season.season;
                 const sComplete = season.missing_episodes === 0;
                 const marker = getSeasonMarkerStyle(season);
@@ -341,6 +446,27 @@ export default function SeriesProgressCard({ seriesList }) {
                   </button>
                 );
               })}
+
+              {showUnreleased && unreleasedSeasons.map(season => {
+                const isSelected = expandedTarget === season.season;
+                const sourceLabel = season.disc_status_source === 'manual_excluded'
+                  ? 'Manually marked not on disc'
+                  : 'No known physical disc release';
+                return (
+                  <button
+                    key={season.season}
+                    type="button"
+                    onClick={() => toggleTarget(showTitle, season.season)}
+                    className={`flex items-center space-x-2 px-2.5 py-1 rounded-lg border border-dashed text-xs font-mono transition cursor-pointer bg-slate-900/40 border-slate-700/80 text-slate-500 opacity-75 hover:opacity-100 hover:border-slate-500 ${
+                      isSelected ? 'ring-1 ring-white/40 opacity-100 text-slate-300' : ''
+                    }`}
+                    title={`Season ${season.season} — ${sourceLabel}. Click to inspect or re-include.`}
+                  >
+                    <span className="font-bold">S{String(season.season).padStart(2, '0')}</span>
+                    <span className="text-[10px] text-slate-500">No Disc</span>
+                  </button>
+                );
+              })}
             </div>
 
             {/* Expandable Episode Drawer */}
@@ -349,27 +475,65 @@ export default function SeriesProgressCard({ seriesList }) {
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <div className="flex items-center space-x-2.5 flex-wrap gap-y-1">
                     <span className="text-xs font-semibold text-white">{drawerTitle}</span>
-                    {typeof expandedTarget === 'number' && (
-                      <div className="inline-flex items-center rounded-md border border-slate-700/80 overflow-hidden text-[11px]">
+                    {activeSeasonObj && (
+                      <>
+                        <div className="inline-flex items-center rounded-md border border-slate-700/80 overflow-hidden text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setSeasonFilter(showTitle, 'all')}
+                            className={`px-2 py-0.5 font-medium transition ${
+                              seasonFilter === 'all' ? 'bg-slate-800 text-white' : 'bg-slate-950 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            All
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSeasonFilter(showTitle, 'missing')}
+                            className={`px-2 py-0.5 font-medium transition ${
+                              seasonFilter === 'missing' ? 'bg-slate-700 text-white' : 'bg-slate-950 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            Missing Only
+                          </button>
+                        </div>
+
                         <button
                           type="button"
-                          onClick={() => setSeasonFilter(showTitle, 'all')}
-                          className={`px-2 py-0.5 font-medium transition ${
-                            seasonFilter === 'all' ? 'bg-slate-800 text-white' : 'bg-slate-950 text-slate-400 hover:text-white'
-                          }`}
+                          disabled={isOverriding}
+                          onClick={() =>
+                            handleOverrideSeason(
+                              showTitle,
+                              activeSeasonObj.season,
+                              activeSeasonObj.on_disc === false,
+                            )
+                          }
+                          className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md border border-slate-700/80 bg-slate-900/80 hover:bg-slate-800 text-[11px] font-medium text-slate-300 hover:text-white transition cursor-pointer disabled:opacity-50"
+                          title={
+                            activeSeasonObj.on_disc === false
+                              ? `Include Season ${activeSeasonObj.season} back in the tracker`
+                              : `Exclude Season ${activeSeasonObj.season} as not released on physical disc`
+                          }
                         >
-                          All
+                          <Disc className="w-3 h-3 shrink-0" />
+                          <span>
+                            {activeSeasonObj.on_disc === false ? 'Include in Tracker' : 'Mark Not on Disc'}
+                          </span>
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setSeasonFilter(showTitle, 'missing')}
-                          className={`px-2 py-0.5 font-medium transition ${
-                            seasonFilter === 'missing' ? 'bg-slate-700 text-white' : 'bg-slate-950 text-slate-400 hover:text-white'
-                          }`}
-                        >
-                          Missing Only
-                        </button>
-                      </div>
+
+                        {discRelease.has_manual_overrides && (
+                          <button
+                            type="button"
+                            disabled={isOverriding}
+                            onClick={() => handleResetOverrides(showTitle)}
+                            className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-md border border-slate-700/70 bg-transparent hover:bg-slate-800/80 text-[11px] font-medium text-slate-400 hover:text-slate-200 transition cursor-pointer disabled:opacity-50"
+                            title="Reset manual disc-release overrides back to automatic detection"
+                          >
+                            <RotateCcw className="w-3 h-3 shrink-0" />
+                            <span>Reset Overrides</span>
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
 
@@ -388,6 +552,13 @@ export default function SeriesProgressCard({ seriesList }) {
                     </button>
                   </div>
                 </div>
+
+                {discRelease.notes && (activeSeasonObj?.on_disc === false || showUnreleased) && (
+                  <p className="text-[11px] text-slate-400 flex items-center space-x-1.5">
+                    <Disc className="w-3 h-3 shrink-0 opacity-75" />
+                    <span>{discRelease.notes}</span>
+                  </p>
+                )}
 
                 {drawerEpisodes.length === 0 ? (
                   <p className="text-xs text-slate-400 py-2">

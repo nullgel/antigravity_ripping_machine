@@ -11,6 +11,7 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel
 
 from backend.api.schemas import (
     ApprovalRequest,
@@ -671,12 +672,87 @@ async def get_show_episodes(show: str, season: Optional[int] = None):
     return episodes
 
 
+from backend.intelligence.disc_release_lookup import (
+    apply_manual_override as _apply_disc_release_override,
+    compute_effective_unreleased_seasons as _compute_effective_unreleased_seasons,
+    is_disc_release_record_fresh as _is_disc_release_record_fresh,
+    load_disc_release_record as _load_disc_release_record,
+    lookup_disc_release_availability as _lookup_disc_release_availability,
+    merge_auto_lookup_result as _merge_auto_lookup_result,
+    save_disc_release_record as _save_disc_release_record,
+)
 from backend.intelligence.library_scanner import (
     norm_series_key as _norm_series_key,
     scan_library_episodes_for_show as _scan_library_episodes_for_show,
 )
 
 _IGNORED_SERIES_KEYS = {"unknown", "unknownshow", "disc", "dvd", "bluray"}
+_disc_release_inflight: set[str] = set()
+
+
+class DiscReleaseOverrideRequest(BaseModel):
+    show_title: str
+    season: Optional[int] = None
+    on_disc: Optional[bool] = None
+    reset: bool = False
+
+
+class DiscReleaseRefreshRequest(BaseModel):
+    show_title: str
+    year: Optional[int] = None
+    seasons: Optional[list[int]] = None
+
+
+def _has_gemini_client(gemini_matcher) -> bool:
+    if not gemini_matcher:
+        return False
+    return (
+        getattr(gemini_matcher, "client", None) is not None
+        or (hasattr(gemini_matcher, "legacy_model") and gemini_matcher.legacy_model is not None)
+    )
+
+
+def _trigger_disc_release_lookup_bg(
+    api,
+    canonical_title: str,
+    year: Optional[int],
+    season_numbers: list[int],
+) -> bool:
+    """Starts a one-shot background Wikipedia+Gemini disc-release lookup if not already running."""
+    norm_key = _norm_series_key(canonical_title)
+    if not norm_key or not season_numbers:
+        return False
+    if not _has_gemini_client(getattr(api, "gemini_matcher", None)):
+        return False
+    if norm_key in _disc_release_inflight:
+        return True
+
+    _disc_release_inflight.add(norm_key)
+
+    async def _runner() -> None:
+        try:
+            auto_result = await _lookup_disc_release_availability(
+                api.metadata_fetcher,
+                api.gemini_matcher,
+                canonical_title,
+                year,
+                season_numbers,
+            )
+            if auto_result:
+                existing = await _load_disc_release_record(api.job_store, canonical_title)
+                merged = _merge_auto_lookup_result(existing, canonical_title, auto_result)
+                await _save_disc_release_record(api.job_store, canonical_title, merged)
+        except Exception as err:
+            logger.warning("Background disc-release lookup failed for '%s': %s", canonical_title, err)
+        finally:
+            _disc_release_inflight.discard(norm_key)
+
+    try:
+        asyncio.create_task(_runner())
+        return True
+    except RuntimeError:
+        _disc_release_inflight.discard(norm_key)
+        return False
 
 
 def _build_series_progress_summary(
@@ -684,6 +760,8 @@ def _build_series_progress_summary(
     show_info: dict,
     group_tracks: list[dict],
     library_eps: set[tuple[int, int]],
+    disc_release_record: Optional[dict] = None,
+    disc_release_checking: bool = False,
 ) -> dict:
     """Computes season-by-season staged/library/missing/duplicate episode breakdown."""
     staged_counts: Counter[tuple[int, int]] = Counter()
@@ -713,14 +791,8 @@ def _build_series_progress_summary(
             continue
         by_season.setdefault(s_num, []).append(ep)
 
-    seasons_out = []
-    total_eps = 0
-    covered_eps = 0
-    staged_eps = 0
-    library_eps_count = 0
-    library_only_eps = 0
-    missing_eps = 0
-    dup_eps = 0
+    raw_seasons: list[dict] = []
+    covered_seasons: set[int] = set()
 
     for s_num in sorted(by_season):
         s_eps = sorted(by_season[s_num], key=lambda item: item["episode"])
@@ -764,15 +836,10 @@ def _build_series_progress_summary(
                 "disc_labels": sorted(disc_labels_by_ep.get((s_num, e_num), set())),
             })
 
-        total_eps += len(s_eps)
-        covered_eps += s_covered
-        staged_eps += s_staged
-        library_eps_count += s_lib
-        library_only_eps += s_lib_only
-        missing_eps += s_missing
-        dup_eps += s_dup
+        if s_covered > 0:
+            covered_seasons.add(s_num)
 
-        seasons_out.append({
+        raw_seasons.append({
             "season": s_num,
             "total_episodes": len(s_eps),
             "covered_episodes": s_covered,
@@ -784,11 +851,72 @@ def _build_series_progress_summary(
             "episodes": ep_entries,
         })
 
+    all_season_nums = [s["season"] for s in raw_seasons]
+    excluded_seasons = _compute_effective_unreleased_seasons(
+        disc_release_record,
+        all_season_nums,
+        covered_seasons,
+    )
+    manual_excluded = set((disc_release_record or {}).get("manual_excluded_seasons") or [])
+    manual_included = set((disc_release_record or {}).get("manual_included_seasons") or [])
+
+    seasons_out = []
+    on_disc_seasons = 0
+    total_eps = 0
+    covered_eps = 0
+    staged_eps = 0
+    library_eps_count = 0
+    library_only_eps = 0
+    missing_eps = 0
+    dup_eps = 0
+    unreleased_seasons = 0
+    unreleased_eps = 0
+
+    for s_obj in raw_seasons:
+        s_num = s_obj["season"]
+        on_disc = s_num not in excluded_seasons
+        if s_num in manual_excluded:
+            disc_status_source = "manual_excluded"
+        elif s_num in manual_included:
+            disc_status_source = "manual_included"
+        elif not on_disc:
+            disc_status_source = "auto_unreleased"
+        else:
+            disc_status_source = "released"
+
+        s_obj["on_disc"] = on_disc
+        s_obj["disc_status_source"] = disc_status_source
+        seasons_out.append(s_obj)
+
+        if on_disc:
+            on_disc_seasons += 1
+            total_eps += s_obj["total_episodes"]
+            covered_eps += s_obj["covered_episodes"]
+            staged_eps += s_obj["staged_episodes"]
+            library_eps_count += s_obj["library_episodes"]
+            library_only_eps += s_obj["library_only_episodes"]
+            missing_eps += s_obj["missing_episodes"]
+            dup_eps += s_obj["duplicate_episodes"]
+        else:
+            unreleased_seasons += 1
+            unreleased_eps += s_obj["total_episodes"]
+
+    checked_at = (disc_release_record or {}).get("auto_checked_at")
+    if disc_release_checking:
+        dr_status = "checking"
+    elif checked_at:
+        dr_status = "checked"
+    else:
+        dr_status = "unchecked"
+
     return {
         "show_title": canonical_title,
         "year": show_info.get("year"),
         "disc_count": len(distinct_discs),
-        "total_seasons": len(seasons_out),
+        "total_seasons": on_disc_seasons,
+        "total_broadcast_seasons": len(seasons_out),
+        "unreleased_seasons": unreleased_seasons,
+        "unreleased_episodes": unreleased_eps,
         "total_episodes": total_eps,
         "covered_episodes": covered_eps,
         "staged_episodes": staged_eps,
@@ -796,6 +924,14 @@ def _build_series_progress_summary(
         "library_only_episodes": library_only_eps,
         "missing_episodes": missing_eps,
         "duplicate_episodes": dup_eps,
+        "disc_release": {
+            "status": dr_status,
+            "source": (disc_release_record or {}).get("auto_source") or None,
+            "confidence": (disc_release_record or {}).get("auto_confidence"),
+            "notes": (disc_release_record or {}).get("auto_notes") or None,
+            "checked_at": checked_at,
+            "has_manual_overrides": bool(manual_excluded or manual_included),
+        },
         "seasons": seasons_out,
     }
 
@@ -861,17 +997,96 @@ async def get_staging_series_progress():
             library_eps |= exported_by_key.get(mk, set())
         library_eps |= _scan_library_episodes_for_show(api.settings.media_dir, match_keys)
 
+        season_numbers = sorted({
+            int(ep["season"])
+            for ep in show_info.get("episodes", [])
+            if ep.get("season") is not None and int(ep["season"]) >= 1
+        })
+        disc_release_record = await _load_disc_release_record(api.job_store, canonical_title)
+        checking = False
+        if not _is_disc_release_record_fresh(disc_release_record):
+            checking = _trigger_disc_release_lookup_bg(
+                api,
+                canonical_title,
+                show_info.get("year"),
+                season_numbers,
+            )
+
         summary = _build_series_progress_summary(
             canonical_title=canonical_title,
             show_info=show_info,
             group_tracks=group_tracks,
             library_eps=library_eps,
+            disc_release_record=disc_release_record,
+            disc_release_checking=checking,
         )
-        if summary["total_episodes"] > 0:
+        if summary["total_episodes"] > 0 or summary["unreleased_episodes"] > 0:
             summaries.append(summary)
 
     summaries.sort(key=lambda item: (-item["disc_count"], item["show_title"].lower()))
     return summaries
+
+
+@router.post("/api/staging/series-progress/disc-release/override")
+async def override_disc_release(req: DiscReleaseOverrideRequest):
+    """Sets or resets a manual per-season physical disc release override for a show."""
+    api = _api()
+    show_title = (req.show_title or "").strip()
+    if not show_title:
+        raise HTTPException(status_code=400, detail="show_title is required")
+    existing = await _load_disc_release_record(api.job_store, show_title)
+    try:
+        updated = _apply_disc_release_override(
+            existing,
+            show_title=show_title,
+            season=req.season,
+            on_disc=req.on_disc,
+            reset=req.reset,
+        )
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+    saved = await _save_disc_release_record(api.job_store, show_title, updated)
+    return {"status": "ok", "record": saved}
+
+
+@router.post("/api/staging/series-progress/disc-release/refresh")
+async def refresh_disc_release(req: DiscReleaseRefreshRequest):
+    """Forces a fresh Wikipedia + Gemini physical disc release lookup for a show."""
+    api = _api()
+    show_title = (req.show_title or "").strip()
+    if not show_title:
+        raise HTTPException(status_code=400, detail="show_title is required")
+
+    year = req.year
+    seasons = sorted({int(s) for s in (req.seasons or []) if s is not None and int(s) >= 1})
+    if not seasons:
+        show_info = await api.metadata_fetcher.search_show(show_title)
+        if show_info:
+            if year is None:
+                year = show_info.get("year")
+            seasons = sorted({
+                int(ep["season"])
+                for ep in show_info.get("episodes", [])
+                if ep.get("season") is not None and int(ep["season"]) >= 1
+            })
+
+    if not seasons:
+        raise HTTPException(status_code=404, detail=f"Could not determine seasons for '{show_title}'")
+
+    existing = await _load_disc_release_record(api.job_store, show_title)
+    auto_result = await _lookup_disc_release_availability(
+        api.metadata_fetcher,
+        api.gemini_matcher,
+        show_title,
+        year,
+        seasons,
+    )
+    if not auto_result:
+        return {"status": "unavailable", "record": existing}
+
+    merged = _merge_auto_lookup_result(existing, show_title, auto_result)
+    saved = await _save_disc_release_record(api.job_store, show_title, merged)
+    return {"status": "ok", "record": saved}
 
 
 @router.get("/api/library/health")
