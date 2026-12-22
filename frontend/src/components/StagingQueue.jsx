@@ -200,7 +200,8 @@ export default function StagingQueue({
     approvingDiscKeys.size > 0 ||
     Object.entries(resolvedProgressMap).some(([k, v]) => k !== '__all__' && v && !v.is_complete)
   );
-  const isAnyExporting = isGlobalExporting || hasActiveDiscExports;
+  const hasExportingTracks = Boolean(exportingTrackIds && exportingTrackIds.size > 0);
+  const isAnyExporting = isGlobalExporting || hasActiveDiscExports || hasExportingTracks;
   const isGlobalBusy = Boolean(isReidentifying || isRevertingAi || isAnyExporting);
 
   const handleEditChange = (trackId, field, val) => {
@@ -691,7 +692,14 @@ export default function StagingQueue({
           const isMultiJob = (jobsByLabel[rawLabel]?.size || 0) > 1;
           const discExportProgress = (discJobId && resolvedProgressMap[discJobId]) || resolvedProgressMap[rawLabel] || null;
           const isDiscApproving = approvingDiscKeys.has(groupKey);
-          const isDiscExporting = Boolean(isDiscApproving || (discExportProgress && !discExportProgress.is_complete));
+          const hasExportingTrackInDisc = Boolean(
+            exportingTrackIds && visibleTracks.some(t => exportingTrackIds.has(t.id))
+          );
+          const isDiscExporting = Boolean(
+            isDiscApproving ||
+            hasExportingTrackInDisc ||
+            (discExportProgress && !discExportProgress.is_complete)
+          );
           const isDiscBusy = Boolean(isReidentifying || isRevertingAi || isGlobalExporting || isDiscExporting);
           return (
             <StagingDiscGroup
