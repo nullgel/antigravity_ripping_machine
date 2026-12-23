@@ -23,15 +23,20 @@ Antigravity Ripping Machine (AGRM) is a containerized optical disc ingestion, tr
 
 ## Key Features
 
-* **Optical Ingestion Drives (Multi-Drive Support)**: Auto-discovers `/dev/sr*` optical drives, tracks tray status and spindle read speeds, supports custom drive labels, throttles read speed to reduce thermal droop/vibration, and auto-recovers stuck drive states on startup.
-* **Pre-Transcode AI Disc Triage**: Runs a fast Gemini metadata check after ripping and before transcoding to classify Movie vs. TV discs, protect feature films and alternate cuts from TV Play-All rules, and skip bonus featurettes before HandBrake runs.
-* **Gemini Multimodal Episode Verification**: Extracts subtitle dialogue and opening title-card video frames so Gemini can match the true canonical episode (`SxxExx - Title`) even on scrambled or out-of-order discs, backed by optional deterministic box-set profiles.
-* **Smart Quality Profiles & 4K UHD Passthrough**:
-  * **Auto Mode**: Routes DVDs to CPU `x265` (with IVTC detelecine and animation tuning), Blu-rays to hardware `NVIDIA NVENC` (or CPU archival), and 4K UHD discs to 1:1 lossless remux passthrough (preserving HDR10/Dolby Vision and lossless Atmos/DTS-HD MA).
-  * **Optional Remote SSH Transcode Workers**: Offload CPU `x265` encodes across additional Linux/Docker worker nodes over SSH with automatic node cooldown and local failover.
-* **Chapter Splitting & Track Management**: Detect and split marathon/Play-All DVD tracks by chapter markers, scrub preview thumbnails in the Staging Queue, or manually ignore unwanted tracks directly from the Transcoding Queue.
-* **Plex Compliance & Webhooks**: Strict Plex-compliant Movie and TV naming conventions with automatic Plex library section refresh on export.
-* **Optional API Authentication**: Protect the dashboard and REST/WebSocket APIs with `AGRM_API_TOKEN` while optionally allowing trusted RFC1918 LAN access (`AGRM_ALLOW_LAN_BYPASS`).
+* **Optical Ingestion Drives & Resilient Ripping**: Auto-discovers `/dev/sr*` optical drives using **MakeMKV `v2.1.0`**, tracks tray status and spindle read speeds, supports custom drive labels, throttles read speed to reduce thermal droop/vibration, and auto-recovers stuck drive states on startup.
+  * **`Select Titles` (Selective Ripping)**: Fast `lsdvd` IFO scanning lets you inspect and rip individual episodes or titles without re-ripping an entire disc.
+  * **Mid-Rip Stall Preservation & Salvage**: If MakeMKV stalls mid-rip after completing tracks, `ffprobe` validates healthy `.mkv` files, removes truncated output, preserves completed tracks, and immediately falls back to HandBrake DVD salvage for only the missing/damaged title(s).
+  * **CSS & Read-Error Hardening**: Timestamp-aware kernel error checks, targeted retry/backoff handling, and clean banner filtering keep drive error statuses accurate and actionable.
+* **Pre-Transcode AI Disc Triage & Disc-Level Auto AI Matching**: Runs a fast Gemini metadata check after ripping and before transcoding to classify Movie vs. TV discs, protect feature films and alternate cuts from TV Play-All rules, and skip bonus featurettes before HandBrake runs.
+  * **Optional Post-Transcode Auto AI Matching**: Automatically runs disc-level Gemini multimodal verification (subtitle dialogue + opening title-card frames) once all tracks on a disc finish transcoding, with cross-disc duplicate reconciliation, staged-episode deduplication, and 1-click **Revert AI** snapshots.
+* **Complete Series Progress Tracker & Physical-Disc Availability**: Tracks per-show completion right inside the Staging Queue with clickable **`In Plex`**, **`Staged`**, **`Duplicate`**, and **`Missing`** pills, multi-color gradient season markers, and expandable episode drawers.
+  * **Hybrid Disc-Release Lookup**: Automatically queries Wikipedia Home Media / Home Video sections via Gemini (cached for 30 days) to exclude seasons never released on physical disc from `Missing` totals, paired with per-season manual **`Not on Disc`** / **`Include in Tracker`** overrides.
+* **Smart Quality Profiles, Surround Audio & 4K UHD Passthrough**:
+  * **Auto Mode**: Routes animated DVDs to CPU `x265` (`bwdif` motion-adaptive deinterlacing + animation tune), live-action Blu-rays to `NVIDIA NVENC`, animated/CGI Blu-rays to **10-bit `NVIDIA NVENC`**, and 4K UHD discs to 1:1 lossless remux passthrough (preserving HDR10/Dolby Vision and lossless Atmos/DTS-HD MA).
+  * **Primary Audio Ranking**: Probes audio streams via `ffprobe` so main English surround tracks outrank commentary/descriptive tracks while preserving proper 5.1 surround mixdown instead of downmixing to stereo.
+  * **Remote SSH Workers & Thermal Auto-Guard**: Offload CPU `x265` encodes across additional Linux/Docker worker nodes over SSH with dynamic Docker CPU stepping, emergency pause/resume thermal hysteresis, automatic node cooldown, and local failover.
+* **Staging Queue, Chapter Splitting & Plex Compliance**: Approve multiple discs concurrently with independent per-disc progress bars (while locking individual exporting tracks/discs against double-clicks), collapse/expand disc cards, split marathon/Play-All tracks by chapter markers, and scrub tracks in the preview modal. Exports follow strict Plex Movie/TV naming with **overwrite confirmation modals** when a destination file already exists and automatic Plex library section refresh.
+* **Metadata Catalogs & Optional API Authentication**: Supports an optional `TMDB_API_KEY` as the primary TV/movie catalog with automatic TVMaze and Wikipedia fallbacks. Protect the dashboard and REST/WebSocket APIs with `AGRM_API_TOKEN` while optionally allowing trusted RFC1918 LAN access (`AGRM_ALLOW_LAN_BYPASS`).
 
 ---
 
@@ -43,7 +48,7 @@ antigravity-ripping-machine/
 │   ├── api/                   # FastAPI REST routers, WebSocket telemetry, & auth
 │   ├── core/                  # Optical drives, MakeMKV, HandBrake, splitter, SQLite WAL
 │   ├── data/boxsets/          # Canonical disc-to-episode box-set profiles
-│   ├── intelligence/          # Gemini matcher, disc triage, subtitle/frame extractors
+│   ├── intelligence/          # Gemini matcher, disc triage, disc-release lookup, subtitle/frame extractors
 │   ├── services/              # End-to-end ingestion pipeline & re-identification
 │   └── config.py              # Settings loader & environment configuration
 ├── frontend/                  # React 18, Vite, Tailwind CSS dashboard
@@ -64,7 +69,7 @@ antigravity-ripping-machine/
 
 ## Quick Start (Docker Compose)
 
-1. Copy `.env.example` to `.env` and fill in your `GEMINI_API_KEY` (and optional `PLEX_URL`, `PLEX_TOKEN`, `MAKEMKV_KEY`, `AGRM_API_TOKEN`):
+1. Copy `.env.example` to `.env` and fill in your `GEMINI_API_KEY` (and optional `TMDB_API_KEY`, `PLEX_URL`, `PLEX_TOKEN`, `MAKEMKV_KEY`, `AGRM_API_TOKEN`):
    ```bash
    cp .env.example .env
    ```
