@@ -13,6 +13,7 @@ from backend.api.schemas import (
     DriveActionRequest,
     DriveInfo,
     DriveLabelUpdateRequest,
+    DriveOrderUpdateRequest,
     DriveProfileOverrideRequest,
     DriveStatsResponse,
     DriveStatusResponse,
@@ -431,6 +432,32 @@ async def update_drive_label(req: DriveLabelUpdateRequest):
     lbl_str = f"'{cleaned_label}'" if cleaned_label else "Default"
     await api.emit_log(f"[{req.device_path}] Optical drive tray label set to {lbl_str}.", "info")
     return {"status": "ok", "device_path": req.device_path, "tray_label": cleaned_label}
+
+
+@router.post("/api/drives/order")
+async def update_drive_order(req: DriveOrderUpdateRequest):
+    """Persists preferred display ordering of optical drive cards (canonicalizing to serial_number when available)."""
+    api = _api()
+    active_by_path = {d.device_path: d for d in api.drive_manager.get_drives()}
+    resolved: list[str] = []
+    for raw in req.order or []:
+        val = (raw or "").strip()
+        if not val:
+            continue
+        drv = active_by_path.get(val)
+        if drv and drv.serial_number:
+            resolved.append(drv.serial_number)
+        else:
+            resolved.append(val)
+
+    cleaned = api.drive_manager.set_drive_order(resolved)
+    api.settings.drive_order = cleaned
+    api.save_settings(api.settings)
+
+    sorted_drives = api.drive_manager.get_drives()
+    serialized = [d.model_dump() for d in sorted_drives]
+    await api.broadcast_ws("drives_update", serialized)
+    return {"status": "ok", "drive_order": cleaned, "drives": serialized}
 
 
 @router.get("/api/drive/titles")

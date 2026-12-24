@@ -295,10 +295,15 @@ class SettingsUpdateRequest(BaseModel):
     allowed_rerip_series: Optional[list[str]] = None
     max_read_speed: Optional[int] = None
     drive_labels: Optional[dict[str, str]] = None
+    drive_order: Optional[list[str]] = None
 
     # Unknown keys (e.g. the dashboard echoing read-only settings back) are ignored rather than
     # blindly applied to the live settings object.
     model_config = {"extra": "ignore"}
+
+
+class DriveOrderUpdateRequest(BaseModel):
+    order: list[str] = Field(default_factory=list)
 
 
 class QualityProfileItem(BaseModel):

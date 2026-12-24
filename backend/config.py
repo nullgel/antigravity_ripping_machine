@@ -80,6 +80,7 @@ class AGRMSettings(BaseModel):
     auto_eject_already_ripped: bool = False
     max_read_speed: int = int(os.getenv("MAX_READ_SPEED", "0"))
     drive_labels: dict[str, str] = Field(default_factory=dict)
+    drive_order: list[str] = Field(default_factory=list)
 
     # MakeMKV & HandBrake
     makemkvcon_path: str = os.getenv("MAKEMKVCON_PATH", "makemkvcon")

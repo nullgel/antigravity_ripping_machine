@@ -279,6 +279,10 @@ async def update_settings(req: SettingsUpdateRequest):
     if req.drive_labels is not None:
         api.drive_manager.set_drive_labels(req.drive_labels)
         await api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()])
+    if req.drive_order is not None:
+        api.drive_manager.set_drive_order(req.drive_order)
+        if req.drive_labels is None:
+            await api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()])
     if req.exclude_extras is not None:
         updated_extras = await api.sync_extras_staging(req.exclude_extras)
         staged = await api.job_store.get_staged_tracks()

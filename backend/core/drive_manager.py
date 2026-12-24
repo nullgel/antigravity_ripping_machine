@@ -75,10 +75,17 @@ _BD_MODEL_MARKERS = (
 class DriveManager:
     """Manages detection, polling, tray locking, and ejection for single or multiple optical drives."""
 
-    def __init__(self, default_device: str = "/dev/sr0", poll_interval: float = 2.0, drive_labels: Optional[dict[str, str]] = None):
+    def __init__(
+        self,
+        default_device: str = "/dev/sr0",
+        poll_interval: float = 2.0,
+        drive_labels: Optional[dict[str, str]] = None,
+        drive_order: Optional[list[str]] = None,
+    ):
         self.default_device = default_device
         self.poll_interval = poll_interval
         self._drive_labels: dict[str, str] = dict(drive_labels or {})
+        self._drive_order: list[str] = self._normalize_drive_order(drive_order)
         self._drives: dict[str, DriveInfo] = {}
         self._running = False
         self._callbacks: list[Callable[[DriveInfo, DriveState, DriveState], None]] = []
@@ -399,8 +406,40 @@ class DriveManager:
                 d.tray_color = "blue" if "BD" in (d.model or "").upper() else "yellow"
                 claimed_slots.add(next_slot)
 
-        drives = list(self._drives.values())
-        drives.sort(key=lambda d: (d.tower_slot if d.tower_slot is not None else 999, d.tray_label or "99", d.device_path))
+        return self._sort_drives(list(self._drives.values()))
+
+    @staticmethod
+    def _normalize_drive_order(order: Optional[list[str]]) -> list[str]:
+        seen: set[str] = set()
+        cleaned: list[str] = []
+        for item in order or []:
+            if not isinstance(item, str):
+                continue
+            val = item.strip()
+            if val and val not in seen:
+                seen.add(val)
+                cleaned.append(val)
+        return cleaned
+
+    def set_drive_order(self, order: Optional[list[str]]) -> list[str]:
+        """Sets preferred display ordering for optical drives (by serial_number or device_path)."""
+        self._drive_order = self._normalize_drive_order(order)
+        return list(self._drive_order)
+
+    def get_drive_order(self) -> list[str]:
+        """Returns the current preferred display order list."""
+        return list(self._drive_order)
+
+    def _drive_sort_key(self, d: DriveInfo, order_index: dict[str, int]) -> tuple:
+        if d.serial_number and d.serial_number in order_index:
+            return (0, order_index[d.serial_number], d.device_path)
+        if d.device_path in order_index:
+            return (0, order_index[d.device_path], d.device_path)
+        return (1, d.tower_slot if d.tower_slot is not None else 999, d.tray_label or "99", d.device_path)
+
+    def _sort_drives(self, drives: list[DriveInfo]) -> list[DriveInfo]:
+        order_index = {key: idx for idx, key in enumerate(self._drive_order)}
+        drives.sort(key=lambda d: self._drive_sort_key(d, order_index))
         return drives
 
     def set_drive_labels(self, labels: dict[str, str]) -> None:
@@ -535,8 +574,7 @@ class DriveManager:
         drives = list(self._drives.values())
         for d in drives:
             self._sync_drive_profile(d)
-        drives.sort(key=lambda d: (d.tower_slot if d.tower_slot is not None else 999, d.tray_label or "99", d.device_path))
-        return drives
+        return self._sort_drives(drives)
 
     def get_drive(self, device_path: str) -> Optional[DriveInfo]:
         drive = self._drives.get(device_path)

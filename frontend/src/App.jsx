@@ -1,6 +1,23 @@
-import React, { useState, useEffect } from 'react';
-import { Disc3, Settings, RefreshCw, HardDrive, Folder, Columns2, Columns3, Columns4, Server } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { Disc3, Settings, RefreshCw, HardDrive, Folder, Columns2, Columns3, Columns4, Server, GripHorizontal, Check, RotateCcw } from 'lucide-react';
+import {
+  DndContext,
+  DragOverlay,
+  PointerSensor,
+  TouchSensor,
+  KeyboardSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+} from '@dnd-kit/core';
+import {
+  SortableContext,
+  arrayMove,
+  rectSortingStrategy,
+  sortableKeyboardCoordinates,
+} from '@dnd-kit/sortable';
 import DriveCard from './components/DriveCard';
+import SortableDriveCard from './components/SortableDriveCard';
 import TranscodeQueue from './components/TranscodeQueue';
 import StagingQueue from './components/StagingQueue';
 import RecentJobs from './components/RecentJobs';
@@ -38,6 +55,7 @@ import {
   ignoreTranscodeTrackApi,
   confirmTranscodeProfileApi,
   saveSettingsApi,
+  updateDriveOrderApi,
 } from './api/agrmApi';
 
 export default function App() {
@@ -58,6 +76,12 @@ export default function App() {
   const [completedDrives, setCompletedDrives] = useState({});
   const [abortedDrives, setAbortedDrives] = useState({});
   const [isRefreshingDrives, setIsRefreshingDrives] = useState(false);
+  const [isReorderDrives, setIsReorderDrives] = useState(false);
+  const [activeDragDriveId, setActiveDragDriveId] = useState(null);
+  const activeDragDriveIdRef = useRef(null);
+  const [isSavingDriveOrder, setIsSavingDriveOrder] = useState(false);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
   const [bulkExportProgressByKey, setBulkExportProgressByKey] = useState({});
   const [isBulkExporting, setIsBulkExporting] = useState(false);
   const activeBulkExportsRef = React.useRef(0);
@@ -142,14 +166,104 @@ export default function App() {
     } catch {}
   };
 
-  const sortDrives = (list) => {
+  const sortDrives = (list, orderOverride = null) => {
     if (!Array.isArray(list)) return [];
+    const orderList = Array.isArray(orderOverride)
+      ? orderOverride
+      : (Array.isArray(settingsRef.current?.drive_order) ? settingsRef.current.drive_order : []);
+    const orderIndex = new Map(orderList.map((key, idx) => [key, idx]));
+    const getOrderIdx = (d) => {
+      if (d?.serial_number && orderIndex.has(d.serial_number)) return orderIndex.get(d.serial_number);
+      if (d?.device_path && orderIndex.has(d.device_path)) return orderIndex.get(d.device_path);
+      return null;
+    };
     return [...list].sort((a, b) => {
+      const idxA = getOrderIdx(a);
+      const idxB = getOrderIdx(b);
+      if (idxA !== null && idxB !== null) return idxA - idxB;
+      if (idxA !== null) return -1;
+      if (idxB !== null) return 1;
       const slotA = a.tower_slot !== undefined && a.tower_slot !== null ? a.tower_slot : 999;
       const slotB = b.tower_slot !== undefined && b.tower_slot !== null ? b.tower_slot : 999;
       if (slotA !== slotB) return slotA - slotB;
       return (a.device_path || '').localeCompare(b.device_path || '');
     });
+  };
+
+  const dndSensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 150, tolerance: 5 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+
+  const handleDriveDragStart = (event) => {
+    const id = event?.active?.id || null;
+    activeDragDriveIdRef.current = id;
+    setActiveDragDriveId(id);
+  };
+
+  const handleDriveDragCancel = () => {
+    activeDragDriveIdRef.current = null;
+    setActiveDragDriveId(null);
+  };
+
+  const handleDriveDragEnd = async (event) => {
+    const { active, over } = event || {};
+    activeDragDriveIdRef.current = null;
+    setActiveDragDriveId(null);
+    if (!over || active.id === over.id) return;
+
+    const oldIndex = drives.findIndex(d => d.device_path === active.id);
+    const newIndex = drives.findIndex(d => d.device_path === over.id);
+    if (oldIndex < 0 || newIndex < 0) return;
+
+    const nextDrives = arrayMove(drives, oldIndex, newIndex);
+    const orderKeys = nextDrives.map(d => d.serial_number || d.device_path);
+    setDrives(nextDrives);
+    setIsSavingDriveOrder(true);
+    try {
+      const res = await updateDriveOrderApi(orderKeys);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.drive_order)) {
+          setSettings(prev => ({ ...prev, drive_order: data.drive_order }));
+        }
+        if (Array.isArray(data?.drives)) {
+          setDrives(data.drives);
+        }
+      } else {
+        addLog('Failed to save custom drive order; reverting.', 'error');
+        refreshData();
+      }
+    } catch (err) {
+      addLog(`Error saving custom drive order: ${err}`, 'error');
+      refreshData();
+    } finally {
+      setIsSavingDriveOrder(false);
+    }
+  };
+
+  const handleResetDriveOrder = async () => {
+    setIsSavingDriveOrder(true);
+    try {
+      const res = await updateDriveOrderApi([]);
+      if (res.ok) {
+        const data = await res.json();
+        setSettings(prev => ({ ...prev, drive_order: [] }));
+        if (Array.isArray(data?.drives)) {
+          setDrives(data.drives);
+        } else {
+          refreshData();
+        }
+        addLog('Reset optical drive cards to default order.', 'info');
+      } else {
+        addLog('Failed to reset drive order.', 'error');
+      }
+    } catch (err) {
+      addLog(`Error resetting drive order: ${err}`, 'error');
+    } finally {
+      setIsSavingDriveOrder(false);
+    }
   };
 
   const addLog = (text, level = 'info', timeOverride = null) => {
@@ -167,8 +281,9 @@ export default function App() {
     fetchTelemetry();
     try {
       const { drivesRes, stagingRes, settingsRes, jobsRes, transcodeRes } = await fetchDashboardState();
-      if (Array.isArray(drivesRes)) {
-        setDrives(sortDrives(drivesRes));
+      if (Array.isArray(drivesRes) && !activeDragDriveIdRef.current) {
+        const nextOrder = Array.isArray(settingsRes?.drive_order) ? settingsRes.drive_order : null;
+        setDrives(sortDrives(drivesRes, nextOrder));
       }
       if (Array.isArray(stagingRes)) {
         mergeStagingTracks(stagingRes);
@@ -368,17 +483,21 @@ export default function App() {
     } else if (msg.type === 'settings_updated') {
       if (msg.data) setSettings(msg.data);
     } else if (msg.type === 'drives_update' && Array.isArray(msg.data)) {
-      setDrives(sortDrives(msg.data));
+      if (!activeDragDriveIdRef.current) {
+        setDrives(msg.data);
+      }
     } else if (msg.type === 'drive_status') {
-      setDrives(prev => {
-        const idx = prev.findIndex(d => d.device_path === msg.data.device_path);
-        if (idx >= 0) {
-          const updated = [...prev];
-          updated[idx] = { ...updated[idx], ...msg.data };
-          return sortDrives(updated);
-        }
-        return sortDrives([...prev, msg.data]);
-      });
+      if (!activeDragDriveIdRef.current) {
+        setDrives(prev => {
+          const idx = prev.findIndex(d => d.device_path === msg.data.device_path);
+          if (idx >= 0) {
+            const updated = [...prev];
+            updated[idx] = { ...updated[idx], ...msg.data };
+            return sortDrives(updated);
+          }
+          return sortDrives([...prev, msg.data]);
+        });
+      }
     } else if (msg.type === 'job_progress') {
       if (msg.data && msg.data.job_id) {
         setActiveJobs(prev => {
@@ -1399,8 +1518,55 @@ export default function App() {
                   <span>4 Col</span>
                 </button>
               </div>
+
+              {drives.length > 1 && (
+                <div className="flex items-center space-x-1.5">
+                  {isReorderDrives && Array.isArray(settings?.drive_order) && settings.drive_order.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleResetDriveOrder}
+                      disabled={isSavingDriveOrder}
+                      className="flex items-center space-x-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-surface-950 hover:bg-slate-800 text-slate-300 hover:text-white border border-slate-700/80 transition disabled:opacity-50"
+                      title="Reset drive cards back to default slot order"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Reset Order</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setIsReorderDrives(prev => !prev)}
+                    disabled={isSavingDriveOrder}
+                    className={`flex items-center space-x-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition disabled:opacity-50 ${
+                      isReorderDrives
+                        ? 'bg-slate-200 hover:bg-white text-slate-900 border-white font-semibold'
+                        : 'bg-surface-950 hover:bg-slate-800 text-white border-slate-700/80'
+                    }`}
+                    title={isReorderDrives ? 'Finish reordering drive cards' : 'Drag and drop drive cards into a custom order'}
+                  >
+                    {isReorderDrives ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Done</span>
+                      </>
+                    ) : (
+                      <>
+                        <GripHorizontal className="w-3.5 h-3.5 text-slate-300" />
+                        <span>Reorder</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
             </div>
           </div>
+
+          {isReorderDrives && drives.length > 1 && (
+            <div className="px-3 py-2 rounded-lg bg-surface-950/90 border border-dashed border-slate-700/80 text-xs text-slate-300 flex items-center space-x-2">
+              <GripHorizontal className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              <span>Drag drive cards into your preferred order. Click <strong className="text-white">Done</strong> when finished.</span>
+            </div>
+          )}
 
           {drives.length === 0 ? (
             <div className="py-12 text-center">
@@ -1410,45 +1576,75 @@ export default function App() {
                 Connect or power on your optical drives, then click Refresh Drives.
               </p>
             </div>
-          ) : (
-            <div className={
-              driveColumns === '2'
-                ? "grid grid-cols-1 lg:grid-cols-2 gap-4"
-                : driveColumns === '4'
-                ? "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4"
-                : "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4"
-            }>
-              {drives.map(drive => {
-                const driveJob = (drive.active_job_id && (
-                  Object.values(activeJobs).find(j => (j.job_id === drive.active_job_id || j.id === drive.active_job_id)) ||
-                  jobs.find(j => j.id === drive.active_job_id)
-                )) || Object.values(activeJobs).find(
-                  j => (j.optical_device && j.optical_device === drive.device_path && j.stage === 'ripping' && drive.state === 'busy')
-                ) || jobs.find(
-                  j => j.optical_device === drive.device_path && drive.state === 'busy' && (j.stage === 'ripping' || j.status === 'ripping')
-                );
-                const latestJob = jobs.find(
-                  j => j.optical_device === drive.device_path
-                );
-                return (
-                  <DriveCard
-                    key={drive.device_path}
-                    drive={drive}
-                    activeJob={driveJob}
-                    latestJob={latestJob}
-                    isCompleted={Boolean(completedDrives[drive.device_path])}
-                    isAborted={Boolean(abortedDrives[drive.device_path])}
-                    onEject={handleEject}
-                    onClose={handleCloseTray}
-                    onStartRip={handleStartRip}
-                    onRetry={handleRetry}
-                    onIgnore={handleIgnore}
-                    onAllowSeriesRerip={handleAllowSeriesRerip}
-                  />
-                );
-              })}
-            </div>
-          )}
+          ) : (() => {
+            const renderDriveCardProps = (drive) => {
+              const driveJob = (drive.active_job_id && (
+                Object.values(activeJobs).find(j => (j.job_id === drive.active_job_id || j.id === drive.active_job_id)) ||
+                jobs.find(j => j.id === drive.active_job_id)
+              )) || Object.values(activeJobs).find(
+                j => (j.optical_device && j.optical_device === drive.device_path && j.stage === 'ripping' && drive.state === 'busy')
+              ) || jobs.find(
+                j => j.optical_device === drive.device_path && drive.state === 'busy' && (j.stage === 'ripping' || j.status === 'ripping')
+              );
+              const latestJob = jobs.find(
+                j => j.optical_device === drive.device_path
+              );
+              return {
+                drive,
+                activeJob: driveJob,
+                latestJob,
+                isCompleted: Boolean(completedDrives[drive.device_path]),
+                isAborted: Boolean(abortedDrives[drive.device_path]),
+                onEject: handleEject,
+                onClose: handleCloseTray,
+                onStartRip: handleStartRip,
+                onRetry: handleRetry,
+                onIgnore: handleIgnore,
+                onAllowSeriesRerip: handleAllowSeriesRerip,
+              };
+            };
+            const activeDragDrive = activeDragDriveId
+              ? drives.find(d => d.device_path === activeDragDriveId)
+              : null;
+
+            return (
+              <DndContext
+                sensors={dndSensors}
+                collisionDetection={closestCenter}
+                onDragStart={handleDriveDragStart}
+                onDragEnd={handleDriveDragEnd}
+                onDragCancel={handleDriveDragCancel}
+              >
+                <SortableContext
+                  items={drives.map(d => d.device_path)}
+                  strategy={rectSortingStrategy}
+                >
+                  <div className={
+                    driveColumns === '2'
+                      ? "grid grid-cols-1 lg:grid-cols-2 gap-4"
+                      : driveColumns === '4'
+                      ? "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4"
+                      : "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4"
+                  }>
+                    {drives.map(drive => (
+                      <SortableDriveCard
+                        key={drive.device_path}
+                        isReorderMode={isReorderDrives}
+                        {...renderDriveCardProps(drive)}
+                      />
+                    ))}
+                  </div>
+                </SortableContext>
+                <DragOverlay adjustScale={false}>
+                  {activeDragDrive ? (
+                    <div className="rounded-xl shadow-2xl ring-2 ring-slate-300/80 opacity-95 cursor-grabbing pointer-events-none">
+                      <DriveCard {...renderDriveCardProps(activeDragDrive)} />
+                    </div>
+                  ) : null}
+                </DragOverlay>
+              </DndContext>
+            );
+          })()}
         </section>
 
         {/* Tier 2: Tracks Being Transcoded Container */}

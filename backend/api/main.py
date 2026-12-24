@@ -76,7 +76,12 @@ logger = logging.getLogger("agrm.api")
 
 settings: AGRMSettings = load_settings()
 job_store = JobStore(settings.db_path)
-drive_manager = DriveManager(settings.optical_device, settings.drive_poll_interval_sec, getattr(settings, "drive_labels", {}))
+drive_manager = DriveManager(
+    settings.optical_device,
+    settings.drive_poll_interval_sec,
+    getattr(settings, "drive_labels", {}),
+    drive_order=getattr(settings, "drive_order", []),
+)
 ripper = MakeMKVRipper(settings.makemkvcon_path, sdf_stop=getattr(settings, "makemkv_sdf_stop", ""))
 transcoder = HandBrakeTranscoder(
     settings.handbrake_path,
