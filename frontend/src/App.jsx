@@ -1479,46 +1479,6 @@ export default function App() {
                 <span>{isRefreshingDrives ? 'Detecting Drives...' : 'Refresh Drives'}</span>
               </button>
 
-              {/* View Layout Switcher (2 Columns vs 3 Columns vs 4 Columns) */}
-              <div className="flex items-center p-0.5 rounded-lg bg-surface-950 border border-slate-800 text-xs">
-                <button
-                  onClick={() => handleSetDriveColumns('2')}
-                  className={`flex items-center space-x-1.5 px-2.5 py-1 rounded-md font-medium transition ${
-                    driveColumns === '2'
-                      ? 'bg-slate-800 text-white shadow-sm font-semibold'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                  title="2 Columns (Comfortable & spacious bays)"
-                >
-                  <Columns2 className="w-3.5 h-3.5" />
-                  <span>2 Col</span>
-                </button>
-                <button
-                  onClick={() => handleSetDriveColumns('3')}
-                  className={`flex items-center space-x-1.5 px-2.5 py-1 rounded-md font-medium transition ${
-                    driveColumns === '3'
-                      ? 'bg-slate-800 text-white shadow-sm font-semibold'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                  title="3 Columns (Standard grid)"
-                >
-                  <Columns3 className="w-3.5 h-3.5" />
-                  <span>3 Col</span>
-                </button>
-                <button
-                  onClick={() => handleSetDriveColumns('4')}
-                  className={`flex items-center space-x-1.5 px-2.5 py-1 rounded-md font-medium transition ${
-                    driveColumns === '4'
-                      ? 'bg-slate-800 text-white shadow-sm font-semibold'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                  title="4 Columns (Compact 4-column grid)"
-                >
-                  <Columns4 className="w-3.5 h-3.5" />
-                  <span>4 Col</span>
-                </button>
-              </div>
-
               {drives.length > 1 && (
                 <div className="flex items-center space-x-1.5">
                   {isReorderDrives && Array.isArray(settings?.drive_order) && settings.drive_order.length > 0 && (
@@ -1558,6 +1518,46 @@ export default function App() {
                   </button>
                 </div>
               )}
+
+              {/* View Layout Switcher (2 Columns vs 3 Columns vs 4 Columns) */}
+              <div className="flex items-center p-0.5 rounded-lg bg-surface-950 border border-slate-800 text-xs">
+                <button
+                  onClick={() => handleSetDriveColumns('2')}
+                  className={`flex items-center space-x-1.5 px-2.5 py-1 rounded-md font-medium transition ${
+                    driveColumns === '2'
+                      ? 'bg-slate-800 text-white shadow-sm font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                  title="2 Columns (Comfortable & spacious bays)"
+                >
+                  <Columns2 className="w-3.5 h-3.5" />
+                  <span>2 Col</span>
+                </button>
+                <button
+                  onClick={() => handleSetDriveColumns('3')}
+                  className={`flex items-center space-x-1.5 px-2.5 py-1 rounded-md font-medium transition ${
+                    driveColumns === '3'
+                      ? 'bg-slate-800 text-white shadow-sm font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                  title="3 Columns (Standard grid)"
+                >
+                  <Columns3 className="w-3.5 h-3.5" />
+                  <span>3 Col</span>
+                </button>
+                <button
+                  onClick={() => handleSetDriveColumns('4')}
+                  className={`flex items-center space-x-1.5 px-2.5 py-1 rounded-md font-medium transition ${
+                    driveColumns === '4'
+                      ? 'bg-slate-800 text-white shadow-sm font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                  title="4 Columns (Compact 4-column grid)"
+                >
+                  <Columns4 className="w-3.5 h-3.5" />
+                  <span>4 Col</span>
+                </button>
+              </div>
             </div>
           </div>
 
