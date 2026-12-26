@@ -432,6 +432,27 @@ INSTRUCTIONS:
 
         return DiscTriageResult(**data)
 
+    @staticmethod
+    def _describe_empty_gemini_response(res: Any) -> tuple[str, bool]:
+        """Returns (message, is_safety_block) explaining why Gemini returned empty text."""
+        reasons: list[str] = []
+        pf = getattr(res, "prompt_feedback", None)
+        block_reason = getattr(pf, "block_reason", None) if pf is not None else None
+        if block_reason:
+            reasons.append(f"block_reason={getattr(block_reason, 'name', block_reason)}")
+        candidates = getattr(res, "candidates", None) or []
+        if candidates:
+            finish_reason = getattr(candidates[0], "finish_reason", None)
+            if finish_reason:
+                reasons.append(f"finish_reason={getattr(finish_reason, 'name', finish_reason)}")
+        detail = f" ({', '.join(reasons)})" if reasons else ""
+        detail_upper = detail.upper()
+        is_safety = any(
+            tok in detail_upper
+            for tok in ("SAFETY", "PROHIBITED_CONTENT", "IMAGE_SAFETY", "BLOCKLIST")
+        )
+        return f"Empty response text returned from Gemini{detail}", is_safety
+
     async def triage_disc(
         self,
         disc_label: str,
@@ -567,7 +588,10 @@ INSTRUCTIONS:
                         )
                         response_text = (getattr(res, "text", None) or "").strip()
                         if not response_text:
-                            raise ValueError("Empty response text returned from Gemini")
+                            msg, is_safety = self._describe_empty_gemini_response(res)
+                            if is_safety:
+                                raise ValueError(msg)
+                            raise RuntimeError(msg)
                         result = self._parse_disc_triage_result(response_text)
                         break
                     except Exception as err:
@@ -577,6 +601,12 @@ INSTRUCTIONS:
                             else (str(err) or type(err).__name__)
                         )
                         last_err = RuntimeError(err_msg) if isinstance(err, asyncio.TimeoutError) else err
+                        if isinstance(err, ValueError) and any(
+                            tok in err_msg.upper()
+                            for tok in ("SAFETY", "PROHIBITED_CONTENT", "IMAGE_SAFETY", "BLOCKLIST")
+                        ):
+                            logger.warning("Gemini triage model %s blocked by safety filter: %s", mod, err_msg)
+                            raise last_err
                         logger.warning("Gemini triage model %s failed: %s, trying fallback...", mod, err_msg)
                         await asyncio.sleep(1.0)
                 else:
@@ -591,7 +621,8 @@ INSTRUCTIONS:
                 )
                 response_text = (getattr(res, "text", None) or "").strip()
                 if not response_text:
-                    raise ValueError("Empty response text returned from Gemini")
+                    msg, _is_safety = self._describe_empty_gemini_response(res)
+                    raise ValueError(msg)
                 result = self._parse_disc_triage_result(response_text)
             else:
                 raise ValueError("Gemini API key is not configured.")

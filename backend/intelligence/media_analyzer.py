@@ -255,19 +255,23 @@ class MediaAnalyzer:
         output_dir: Path,
         job_id: str,
         duration_sec: int = 0,
+        fractions: tuple[float, ...] = (0.15, 0.45, 0.75),
+        suffix: str = "",
     ) -> list[Path]:
-        """Extracts 3 fast keyframes (~15%, 45%, 75%) from the primary track for visual profile triage."""
+        """Extracts 3 fast keyframes (~15%, 45%, 75% by default) from the primary track for visual profile triage."""
         output_dir.mkdir(parents=True, exist_ok=True)
         dur = duration_sec if duration_sec and duration_sec > 0 else await self.get_duration(video_path)
         if dur >= 120:
-            timestamps = [max(15, int(dur * frac)) for frac in (0.15, 0.45, 0.75)]
+            timestamps = [max(15, int(dur * frac)) for frac in fractions]
         elif dur > 30:
-            timestamps = [max(5, int(dur * frac)) for frac in (0.2, 0.5, 0.8)]
+            timestamps = [max(5, int(dur * frac)) for frac in fractions]
         else:
             timestamps = [15, 45, 75]
 
+        tag = f"_{suffix}" if suffix else ""
+
         async def _grab(idx: int, ts: int) -> Optional[Path]:
-            out_img = output_dir / f"triage_{job_id}_{idx}.jpg"
+            out_img = output_dir / f"triage_{job_id}{tag}_{idx}.jpg"
             cmd = [
                 self.ffmpeg_bin,
                 "-y",

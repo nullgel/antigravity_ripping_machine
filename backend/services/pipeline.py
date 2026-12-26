@@ -2326,6 +2326,10 @@ async def process_ripped_tracks(
 
         triage_frames: list[Path] = []
         triage_subs = ""
+        primary_raw_path: Optional[Path] = None
+        primary_dur = 0
+        frame_fn = None
+        thumbs_dir: Optional[Path] = None
         if track_durations:
             primary_track = max(
                 track_durations,
@@ -2383,14 +2387,87 @@ async def process_ripped_tracks(
                 f"{dev_tag}AI disc triage ({triage_model}): analyzing '{disc_label}' ({len(track_durations)} track(s), {len(triage_frames)} frame(s))...",
                 "ai",
             )
+            def _is_empty_or_blocked_triage_error(exc: Exception) -> bool:
+                msg = (str(exc) or "").lower()
+                return any(tok in msg for tok in ("empty response", "safety", "blocked", "prohibited"))
+
             try:
-                raw_triage = await gemini_matcher.triage_disc(
-                    disc_label,
-                    effective_disc_type,
-                    track_durations,
-                    sample_images=triage_frames,
-                    subtitles_sample=triage_subs,
-                )
+                try:
+                    raw_triage = await gemini_matcher.triage_disc(
+                        disc_label,
+                        effective_disc_type,
+                        track_durations,
+                        sample_images=triage_frames,
+                        subtitles_sample=triage_subs,
+                    )
+                except Exception as first_err:
+                    if not (triage_frames and _is_empty_or_blocked_triage_error(first_err)):
+                        raise
+                    last_triage_err: Exception = first_err
+                    # Tier 2: retry once with 3 alternate preview frames
+                    alt_frames: list[Path] = []
+                    if frame_fn is not None and primary_raw_path is not None and thumbs_dir is not None:
+                        try:
+                            sig = inspect.signature(frame_fn)
+                            accepts_alt = (
+                                ("fractions" in sig.parameters and "suffix" in sig.parameters)
+                                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                            )
+                        except (TypeError, ValueError):
+                            accepts_alt = False
+                        if accepts_alt:
+                            try:
+                                alt_res = frame_fn(
+                                    primary_raw_path,
+                                    thumbs_dir,
+                                    job_id,
+                                    duration_sec=primary_dur,
+                                    fractions=(0.25, 0.55, 0.85),
+                                    suffix="alt",
+                                )
+                                if inspect.isawaitable(alt_res):
+                                    alt_res = await alt_res
+                                if isinstance(alt_res, list):
+                                    alt_frames = [
+                                        Path(p) for p in alt_res
+                                        if isinstance(p, (str, Path)) and Path(p).exists()
+                                    ]
+                            except Exception as alt_extract_err:
+                                logger.debug("Alternate triage frame extraction failed: %s", alt_extract_err)
+                    if alt_frames:
+                        await api.emit_log(
+                            f"{dev_tag}Pre-transcode AI disc triage returned an empty/blocked response; retrying with 3 alternate preview frames...",
+                            "warning",
+                        )
+                        try:
+                            raw_triage = await gemini_matcher.triage_disc(
+                                disc_label,
+                                effective_disc_type,
+                                track_durations,
+                                sample_images=alt_frames,
+                                subtitles_sample=triage_subs,
+                            )
+                            triage_frames = alt_frames
+                        except Exception as second_err:
+                            if not _is_empty_or_blocked_triage_error(second_err):
+                                raise
+                            last_triage_err = second_err
+                    # Tier 3: text-only triage fallback (metadata + subtitles, no images)
+                    if raw_triage is None:
+                        await api.emit_log(
+                            f"{dev_tag}Retrying pre-transcode AI disc triage without images (metadata/subtitles only)...",
+                            "warning",
+                        )
+                        try:
+                            raw_triage = await gemini_matcher.triage_disc(
+                                disc_label,
+                                effective_disc_type,
+                                track_durations,
+                                sample_images=[],
+                                subtitles_sample=triage_subs,
+                            )
+                        except Exception:
+                            raise last_triage_err
                 triage_plan = build_triage_plan(
                     raw_triage,
                     track_durations,
@@ -2450,13 +2527,13 @@ async def process_ripped_tracks(
         show_hint, season_hint, disc_num = api.metadata_fetcher.clean_disc_title(disc_label)
         boxset_matched = False
         tmdb_movie_runtime_sec: Optional[int] = None
+        movie_meta: Optional[dict] = None
         if triage_plan.is_movie_disc:
             show_hint = triage_plan.title_override or show_hint
             season_hint = None
             canonical_eps = []
             show_meta = None
             show_year = triage_plan.year_override
-            movie_meta: Optional[dict] = None
             search_movie_fn = getattr(api.metadata_fetcher, "search_movie", None)
             if callable(search_movie_fn):
                 try:
@@ -2543,6 +2620,18 @@ async def process_ripped_tracks(
             is_anim = await api.metadata_fetcher.is_show_animated(show_hint)
             if not is_anim and triage_plan.is_animated_override is True:
                 is_anim = True
+            if show_meta is None and show_hint and not api.is_generic_disc_label(show_hint):
+                search_movie_fn = getattr(api.metadata_fetcher, "search_movie", None)
+                if callable(search_movie_fn):
+                    try:
+                        res_meta = await search_movie_fn(show_hint, year=show_year)
+                        if isinstance(res_meta, dict) and res_meta.get("title"):
+                            movie_meta = res_meta
+                            show_year = show_year or movie_meta.get("year")
+                            if not is_anim and movie_meta.get("is_animated") is True:
+                                is_anim = True
+                    except Exception as mv_err:
+                        logger.debug("Fallback TMDB movie lookup failed for '%s': %s", show_hint, mv_err)
 
         # Resolve Quality Profile for this disc
         from backend.core.quality_profiles import PROFILES, is_series_animated, resolve_quality_profile
@@ -2552,7 +2641,7 @@ async def process_ripped_tracks(
         is_anim_hint: Optional[bool]
         if is_anim:
             is_anim_hint = True
-        elif triage_plan.is_animated_override is False:
+        elif triage_plan.is_animated_override is False or (movie_meta and movie_meta.get("is_animated") is False):
             is_anim_hint = False
         else:
             is_anim_hint = None
@@ -2578,6 +2667,7 @@ async def process_ripped_tracks(
         known_title_match = bool(
             boxset_matched
             or show_meta is not None
+            or movie_meta is not None
             or is_series_animated(show_hint)
             or is_series_animated(disc_label)
         )

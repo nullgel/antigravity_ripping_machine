@@ -1,3 +1,4 @@
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -1167,6 +1168,235 @@ async def test_pipeline_tmdb_movie_runtime_check_flags_shorter_bonus_track_as_ex
     assert tracks[7]["canonical_title"] == "The Wizard of Oz"
     assert tracks[0]["canonical_title"] == "Making of Oz"
     assert "TMDB runtime check" in (tracks[0]["reasoning"] or "")
+
+
+@pytest.mark.asyncio
+async def test_extract_triage_preview_frames_supports_alt_fractions_and_suffix(tmp_path: Path):
+    from backend.intelligence.media_analyzer import MediaAnalyzer
+
+    analyzer = MediaAnalyzer()
+    video = tmp_path / "feature.mkv"
+    video.write_bytes(b"0" * 100)
+    out_dir = tmp_path / "thumbs"
+
+    recorded_cmds: list[list[str]] = []
+
+    async def fake_exec(*cmd, **kwargs):
+        recorded_cmds.append(list(cmd))
+        out_path = Path(cmd[-1])
+        out_path.write_bytes(b"x" * 3000)
+
+        class _Proc:
+            async def communicate(self):
+                return b"", b""
+
+        return _Proc()
+
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        frames = await analyzer.extract_triage_preview_frames(
+            video,
+            out_dir,
+            "job123",
+            duration_sec=1000,
+            fractions=(0.25, 0.55, 0.85),
+            suffix="alt",
+        )
+
+    assert [p.name for p in frames] == [
+        "triage_job123_alt_0.jpg",
+        "triage_job123_alt_1.jpg",
+        "triage_job123_alt_2.jpg",
+    ]
+    assert [cmd[cmd.index("-ss") + 1] for cmd in recorded_cmds] == ["250", "550", "850"]
+
+
+@pytest.mark.asyncio
+async def test_triage_retries_with_alternate_frames_then_text_only_on_empty_response(tmp_path: Path):
+    store = JobStore(tmp_path / "triage_retry.db")
+    await store.init_db()
+
+    for scenario in ("alt_succeeds", "text_only_succeeds"):
+        job_id = f"job_{scenario}"
+        staging_dir = tmp_path / f"stg_{scenario}"
+        raw_dir = _make_raw_disc(staging_dir, job_id, "FLIGHT OF THE NAVIGATOR", [(0, 5400, 2400)])
+        thumbs_dir = staging_dir / "thumbnails"
+        thumbs_dir.mkdir(parents=True, exist_ok=True)
+        init_frame = thumbs_dir / f"triage_{job_id}_0.jpg"
+        init_frame.write_bytes(b"a" * 3000)
+        alt_frame = thumbs_dir / f"triage_{job_id}_alt_0.jpg"
+        alt_frame.write_bytes(b"b" * 3000)
+
+        await store.create_job(job_id, "FLIGHT OF THE NAVIGATOR", "BD", "/dev/sr6")
+
+        async def fake_transcode(input_file, output_file, preset="", progress_callback=None, on_start=None, **kwargs):
+            output_file.parent.mkdir(parents=True, exist_ok=True)
+            output_file.write_bytes(b"encoded")
+            return output_file
+
+        fake_tx = MagicMock()
+        fake_tx.transcode_track = fake_transcode
+        fake_tx.cancel = AsyncMock()
+
+        frame_calls = []
+
+        async def fake_frames(video_path, output_dir, jid, duration_sec=0, fractions=(0.15, 0.45, 0.75), suffix=""):
+            frame_calls.append((fractions, suffix))
+            return [alt_frame] if suffix == "alt" else [init_frame]
+
+        fake_analyzer = MagicMock()
+        fake_analyzer.get_duration = AsyncMock(return_value=5400)
+        fake_analyzer.probe = AsyncMock(
+            return_value={"streams": [{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080}]}
+        )
+        fake_analyzer.extract_triage_preview_frames = fake_frames
+        fake_analyzer.extract_subtitles_sample = AsyncMock(return_value="")
+        fake_analyzer.extract_thumbnail = AsyncMock(return_value=None)
+
+        fake_fetcher = MagicMock()
+        fake_fetcher.clean_disc_title.return_value = ("Flight Of The Navigator", None, None)
+        fake_fetcher.get_canonical_episodes = AsyncMock(return_value=[])
+        fake_fetcher.search_show = AsyncMock(return_value=None)
+        fake_fetcher.search_movie = AsyncMock(return_value=None)
+        fake_fetcher.is_show_animated = AsyncMock(return_value=False)
+        fake_fetcher.map_disc_tracks_deterministically.return_value = []
+        fake_fetcher.boxset_registry = None
+
+        good_res = DiscTriageResult(
+            media_type="movie",
+            canonical_title="Flight of the Navigator",
+            year=1986,
+            is_animated=False,
+            animation_style="none",
+            confidence=0.96,
+            reasoning="Live-action 1986 sci-fi film.",
+        )
+        triage_calls = []
+
+        async def fake_triage(disc_label, disc_type, tracks, sample_images=None, subtitles_sample=""):
+            triage_calls.append(list(sample_images or []))
+            if scenario == "alt_succeeds" and len(triage_calls) == 1:
+                raise ValueError("Empty response text returned from Gemini (block_reason=SAFETY)")
+            if scenario == "text_only_succeeds" and len(triage_calls) <= 2:
+                raise ValueError("Empty response text returned from Gemini (block_reason=SAFETY)")
+            return good_res
+
+        fake_matcher = MagicMock()
+        fake_matcher.api_key = "test-key"
+        fake_matcher.client = MagicMock()
+        fake_matcher.model_name = "gemini-test"
+        fake_matcher.triage_disc = AsyncMock(side_effect=fake_triage)
+
+        with (
+            patch.object(api_main, "job_store", store),
+            patch.object(api_main.settings, "staging_dir", staging_dir),
+            patch.object(api_main.settings, "transcode_enabled", True),
+            patch.object(api_main.settings, "review_mode", True),
+            patch.object(api_main.settings, "quality_profile", "auto"),
+            patch.object(api_main.settings, "pause_on_uncertain_profile", True),
+            patch.object(api_main.settings, "pre_transcode_ai_triage", True),
+            patch.object(api_main.settings, "gemini_api_key", "test-key"),
+            patch.object(api_main, "gemini_matcher", fake_matcher),
+            patch.object(api_main, "transcoder", fake_tx),
+            patch.object(api_main, "media_analyzer", fake_analyzer),
+            patch.object(api_main, "metadata_fetcher", fake_fetcher),
+            patch.object(api_main, "_probe_video_size", return_value=(1920, 1080)),
+            patch.object(api_main, "broadcast_ws", new=AsyncMock()),
+            patch.object(api_main, "emit_log", new=AsyncMock()),
+        ):
+            await asyncio.wait_for(
+                process_ripped_tracks(job_id, "FLIGHT OF THE NAVIGATOR", "BD", raw_dir, "/dev/sr6"),
+                timeout=5.0,
+            )
+
+        assert job_id not in api_main.pending_profile_confirmations
+        final_job = await store.get_job(job_id)
+        assert final_job["status"] == "completed"
+        assert final_job["active_profile"] == "bluray_live_action"
+        assert frame_calls == [((0.15, 0.45, 0.75), ""), ((0.25, 0.55, 0.85), "alt")]
+        if scenario == "alt_succeeds":
+            assert triage_calls == [[init_frame], [alt_frame]]
+        else:
+            assert triage_calls == [[init_frame], [alt_frame], []]
+
+
+@pytest.mark.asyncio
+async def test_tmdb_movie_match_prevents_profile_pause_when_triage_fails(tmp_path: Path):
+    store = JobStore(tmp_path / "tmdb_movie_certain.db")
+    await store.init_db()
+    job_id = "job_flight_tmdb"
+    staging_dir = tmp_path / "stg_flight"
+    raw_dir = _make_raw_disc(staging_dir, job_id, "FLIGHT OF THE NAVIGATOR", [(0, 5400, 2400)])
+    await store.create_job(job_id, "FLIGHT OF THE NAVIGATOR", "BD", "/dev/sr6")
+
+    async def fake_transcode(input_file, output_file, preset="", progress_callback=None, on_start=None, **kwargs):
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        output_file.write_bytes(b"encoded")
+        return output_file
+
+    fake_tx = MagicMock()
+    fake_tx.transcode_track = fake_transcode
+    fake_tx.cancel = AsyncMock()
+
+    fake_analyzer = MagicMock()
+    fake_analyzer.get_duration = AsyncMock(return_value=5400)
+    fake_analyzer.probe = AsyncMock(
+        return_value={"streams": [{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080}]}
+    )
+    fake_analyzer.extract_triage_preview_frames = AsyncMock(return_value=[])
+    fake_analyzer.extract_subtitles_sample = AsyncMock(return_value="")
+    fake_analyzer.extract_thumbnail = AsyncMock(return_value=None)
+
+    fake_fetcher = MagicMock()
+    fake_fetcher.clean_disc_title.return_value = ("Flight Of The Navigator", None, None)
+    fake_fetcher.get_canonical_episodes = AsyncMock(return_value=[])
+    fake_fetcher.search_show = AsyncMock(return_value=None)
+    fake_fetcher.search_movie = AsyncMock(
+        return_value={
+            "id": 10122,
+            "source": "tmdb",
+            "title": "Flight of the Navigator",
+            "year": 1986,
+            "runtime_minutes": 90,
+            "runtime_seconds": 5400,
+            "is_animated": False,
+        }
+    )
+    fake_fetcher.is_show_animated = AsyncMock(return_value=False)
+    fake_fetcher.map_disc_tracks_deterministically.return_value = []
+    fake_fetcher.boxset_registry = None
+
+    fake_matcher = MagicMock()
+    fake_matcher.api_key = "test-key"
+    fake_matcher.client = MagicMock()
+    fake_matcher.model_name = "gemini-test"
+    fake_matcher.triage_disc = AsyncMock(side_effect=ValueError("Empty response text returned from Gemini"))
+
+    with (
+        patch.object(api_main, "job_store", store),
+        patch.object(api_main.settings, "staging_dir", staging_dir),
+        patch.object(api_main.settings, "transcode_enabled", True),
+        patch.object(api_main.settings, "review_mode", True),
+        patch.object(api_main.settings, "quality_profile", "auto"),
+        patch.object(api_main.settings, "pause_on_uncertain_profile", True),
+        patch.object(api_main.settings, "pre_transcode_ai_triage", True),
+        patch.object(api_main.settings, "gemini_api_key", "test-key"),
+        patch.object(api_main, "gemini_matcher", fake_matcher),
+        patch.object(api_main, "transcoder", fake_tx),
+        patch.object(api_main, "media_analyzer", fake_analyzer),
+        patch.object(api_main, "metadata_fetcher", fake_fetcher),
+        patch.object(api_main, "_probe_video_size", return_value=(1920, 1080)),
+        patch.object(api_main, "broadcast_ws", new=AsyncMock()),
+        patch.object(api_main, "emit_log", new=AsyncMock()),
+    ):
+        await asyncio.wait_for(
+            process_ripped_tracks(job_id, "FLIGHT OF THE NAVIGATOR", "BD", raw_dir, "/dev/sr6"),
+            timeout=5.0,
+        )
+
+    assert job_id not in api_main.pending_profile_confirmations
+    final_job = await store.get_job(job_id)
+    assert final_job["status"] == "completed"
+    assert final_job["active_profile"] == "bluray_live_action"
 
 
 
