@@ -99,6 +99,7 @@ class DriveManager:
         self._completed_disc_fingerprints: dict[str, dict] = {}
         self._drive_last_ripped_fingerprint: dict[str, str] = {}
         self._drive_serials: dict[str, str] = {}
+        self._fingerprints_file = Path(os.getenv("AGRM_CONFIG_DIR", "/config")) / "completed_disc_fingerprints.json"
 
         # Initial drive scan
         self.scan_drives()
@@ -729,11 +730,12 @@ class DriveManager:
         self._completed_disc_fingerprints[fp] = info
         self._drive_last_ripped_fingerprint[device_path] = fp
         try:
-            fp_file = Path("/config/completed_disc_fingerprints.json")
+            fp_file = getattr(self, "_fingerprints_file", Path("/config/completed_disc_fingerprints.json"))
             existing = {}
             if fp_file.exists():
                 existing = json.loads(fp_file.read_text())
             existing[fp] = info
+            fp_file.parent.mkdir(parents=True, exist_ok=True)
             fp_file.write_text(json.dumps(existing, indent=2))
         except Exception as e:
             logger.debug("Failed to persist completed disc fingerprint: %s", e)
@@ -773,11 +775,78 @@ class DriveManager:
         if not hasattr(self, "_completed_disc_fingerprints"):
             self._completed_disc_fingerprints = {}
         try:
-            fp_file = Path("/config/completed_disc_fingerprints.json")
+            fp_file = getattr(self, "_fingerprints_file", Path("/config/completed_disc_fingerprints.json"))
             if fp_file.exists():
                 self._completed_disc_fingerprints.update(json.loads(fp_file.read_text()))
         except Exception:
             pass
+
+    def clear_completed_disc_fingerprints_for_series(
+        self,
+        series_names: list[str],
+        title_cleaner: Optional[Callable[[str], tuple]] = None,
+    ) -> int:
+        """Removes cached completed-disc fingerprints matching any of the given series names."""
+        targets = [
+            norm for norm in (re.sub(r"[^a-z0-9]", "", (s or "").lower()) for s in (series_names or []))
+            if norm
+        ]
+        if not targets:
+            return 0
+
+        self._load_completed_fingerprints()
+        if not hasattr(self, "_drive_last_ripped_fingerprint"):
+            self._drive_last_ripped_fingerprint = {}
+
+        def _matches_target(entry_key: str, entry: Any) -> bool:
+            candidates: list[str] = []
+            disc_lbl = entry.get("disc_label") if isinstance(entry, dict) else None
+            canonical_show = entry.get("canonical_show") if isinstance(entry, dict) else None
+            key_lbl = entry_key.rsplit(":", 1)[0] if ":" in entry_key else entry_key
+
+            if canonical_show:
+                candidates.append(str(canonical_show))
+            if disc_lbl:
+                if title_cleaner:
+                    try:
+                        cleaned, _, _ = title_cleaner(str(disc_lbl))
+                        if cleaned:
+                            candidates.append(str(cleaned))
+                    except Exception:
+                        pass
+                candidates.append(str(disc_lbl))
+            if key_lbl:
+                candidates.append(str(key_lbl))
+
+            for raw_cand in candidates:
+                cand = re.sub(r"[^a-z0-9]", "", raw_cand.lower())
+                if not cand:
+                    continue
+                for target in targets:
+                    if cand == target or (min(len(cand), len(target)) >= 4 and (target in cand or cand in target)):
+                        return True
+            return False
+
+        to_remove = [k for k, v in self._completed_disc_fingerprints.items() if _matches_target(k, v)]
+        if not to_remove:
+            return 0
+
+        removed_set = set(to_remove)
+        for k in to_remove:
+            self._completed_disc_fingerprints.pop(k, None)
+        for dev, fp in list(self._drive_last_ripped_fingerprint.items()):
+            if fp in removed_set:
+                self._drive_last_ripped_fingerprint.pop(dev, None)
+
+        try:
+            fp_file = getattr(self, "_fingerprints_file", Path("/config/completed_disc_fingerprints.json"))
+            fp_file.parent.mkdir(parents=True, exist_ok=True)
+            fp_file.write_text(json.dumps(self._completed_disc_fingerprints, indent=2))
+        except Exception as e:
+            logger.debug("Failed to persist updated completed disc fingerprints: %s", e)
+
+        logger.info("Cleared %d completed disc fingerprint(s) for series: %s", len(to_remove), ", ".join(series_names))
+        return len(to_remove)
 
     def get_completed_disc_match(self, device_path: str, disc_label: Optional[str] = None) -> Optional[dict]:
         """Checks if the physical disc currently in device_path matches an already-ripped disc fingerprint."""

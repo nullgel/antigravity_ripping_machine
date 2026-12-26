@@ -109,6 +109,7 @@ async def update_settings(req: SettingsUpdateRequest):
         if secret not in data:
             setattr(req, secret, None)
     prev_remote_nodes = list(getattr(api.settings, "remote_transcode_nodes", None) or [])
+    prev_allowed_rerip = set(getattr(api.settings, "allowed_rerip_series", None) or [])
     if "remote_transcode_nodes" in data and isinstance(data["remote_transcode_nodes"], list):
         data["remote_transcode_nodes"] = _sanitize_remote_nodes(data["remote_transcode_nodes"])
     if "local_cpu_threads" in data:
@@ -272,6 +273,12 @@ async def update_settings(req: SettingsUpdateRequest):
                 "info",
             )
     if req.allowed_rerip_series is not None:
+        newly_allowed = [s for s in req.allowed_rerip_series if s not in prev_allowed_rerip]
+        if newly_allowed:
+            api.drive_manager.clear_completed_disc_fingerprints_for_series(
+                newly_allowed,
+                title_cleaner=api.metadata_fetcher.clean_disc_title,
+            )
         await api.refresh_drive_already_ripped_states()
     if req.max_read_speed is not None:
         speed_lbl = f"{req.max_read_speed}x" if req.max_read_speed > 0 else "Max (Uncapped)"
@@ -317,9 +324,16 @@ async def toggle_series_rerip(req: AllowReripRequest):
 
     api.settings.allowed_rerip_series = sorted(list(current_allowed))
     api.save_settings(api.settings)
+    cleared_fps = 0
+    if req.allowed:
+        cleared_fps = api.drive_manager.clear_completed_disc_fingerprints_for_series(
+            req.series,
+            title_cleaner=api.metadata_fetcher.clean_disc_title,
+        )
     await api.refresh_drive_already_ripped_states()
     action = "enabled" if req.allowed else "disabled"
-    await api.emit_log(f"Re-ripping {action} for series: {', '.join(req.series)}", "info")
+    fp_note = f" (cleared {cleared_fps} cached disc fingerprint(s))" if cleared_fps else ""
+    await api.emit_log(f"Re-ripping {action} for series: {', '.join(req.series)}{fp_note}", "info")
     return {"status": "updated", "allowed_rerip_series": api.settings.allowed_rerip_series}
 
 
@@ -328,6 +342,10 @@ async def reset_series_history_endpoint(req: ResetSeriesHistoryRequest):
     """Archives past disc history for a specific series in the database."""
     api = _api()
     count = await api.job_store.reset_series_history(req.series)
+    api.drive_manager.clear_completed_disc_fingerprints_for_series(
+        [req.series],
+        title_cleaner=api.metadata_fetcher.clean_disc_title,
+    )
     await api.refresh_drive_already_ripped_states()
     await api.emit_log(f"Reset past disc history for '{req.series}' ({count} job(s) archived).", "info")
     return {"status": "reset", "series": req.series, "archived_jobs": count}
