@@ -1476,7 +1476,7 @@ export default function App() {
                 title="Scan hardware for newly connected or powered optical drives"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingDrives ? 'animate-spin text-brand-400' : 'text-slate-300'}`} />
-                <span>{isRefreshingDrives ? 'Detecting Drives...' : 'Refresh Drives'}</span>
+                <span>{isRefreshingDrives ? 'Refreshing...' : 'Refresh'}</span>
               </button>
 
               {drives.length > 1 && (
@@ -1573,7 +1573,7 @@ export default function App() {
               <HardDrive className="w-12 h-12 text-slate-600 mx-auto mb-3" />
               <h3 className="text-slate-300 font-medium text-base">No optical drives detected</h3>
               <p className="text-xs text-slate-500 max-w-sm mx-auto mt-1">
-                Connect or power on your optical drives, then click Refresh Drives.
+                Connect or power on your optical drives, then click Refresh.
               </p>
             </div>
           ) : (() => {
