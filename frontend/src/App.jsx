@@ -854,6 +854,10 @@ export default function App() {
     try {
       const res = await approveTrackApi(trackId, formOverrides);
       const data = await res.json();
+      if (res.status === 409 && data?.status === 'plex_ordering_mismatch') {
+        addLog(`Plex episode ordering mismatch: ${data.detail}`, 'warning');
+        return { plexOrderingMismatch: data };
+      }
       if (res.status === 409 && data?.status === 'overwrite_confirmation_required') {
         addLog(`Overwrite confirmation needed: ${data.detail}`, 'warning');
         return { conflict: data };
@@ -1059,6 +1063,10 @@ export default function App() {
     try {
       const res = await approveAllStagingApi(filter);
       const data = await res.json();
+      if (res.status === 409 && data?.status === 'plex_ordering_mismatch') {
+        addLog(`Plex episode ordering mismatch: ${data.detail}`, 'warning');
+        return { plexOrderingMismatch: data };
+      }
       if (res.status === 409 && data?.status === 'overwrite_confirmation_required') {
         addLog(`Overwrite confirmation needed: ${data.detail}`, 'warning');
         return { conflict: data };

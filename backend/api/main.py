@@ -42,6 +42,7 @@ from backend.intelligence.file_organizer import FileOrganizer
 from backend.intelligence.gemini_matcher import GeminiMatcher
 from backend.intelligence.media_analyzer import MediaAnalyzer
 from backend.intelligence.metadata_fetcher import MetadataFetcher
+from backend.intelligence.plex_ordering import PlexOrderingService
 from backend.services.pipeline import (
     _identify_and_confirm_drive_title,
     _is_drive_ejected,
@@ -108,6 +109,7 @@ metadata_fetcher = MetadataFetcher(tmdb_api_key=settings.tmdb_api_key)
 media_analyzer = MediaAnalyzer()
 gemini_matcher = GeminiMatcher(settings.gemini_api_key, settings.gemini_model)
 file_organizer = FileOrganizer(settings.media_dir, settings.plex_url, settings.plex_token)
+plex_ordering_service = PlexOrderingService()
 
 GENERIC_DISC_LABELS = {
     "DISC", "DVD", "DVDVIDEO", "DVD_VIDEO", "DVDROM", "DVD_ROM", "CDROM", "UNKNOWN",

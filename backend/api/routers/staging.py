@@ -21,6 +21,7 @@ from backend.api.schemas import (
     ConfirmTranscodeProfileRequest,
     DiscardTrackRequest,
     IgnoreTranscodeTrackRequest,
+    PlexShowOrderingUpdateRequest,
     ReidentifyRequest,
     RevertAiMatchRequest,
     SplitSegment,
@@ -31,6 +32,7 @@ from backend.api.schemas import (
     TrackUpdateRequest,
 )
 from backend.intelligence.media_analyzer import summarize_probe_metadata
+from backend.intelligence.plex_ordering import normalize_show_title
 from backend.services.pipeline import cleanup_track_staging_files
 from backend.services.reidentifier import revert_tracks_to_ai_match
 
@@ -1023,6 +1025,18 @@ async def get_staging_series_progress():
         if summary["total_episodes"] > 0 or summary["unreleased_episodes"] > 0:
             summaries.append(summary)
 
+    plex_svc = getattr(api, "plex_ordering_service", None)
+    plex_url = getattr(getattr(api, "file_organizer", None), "plex_url", "") or ""
+    plex_token = getattr(getattr(api, "file_organizer", None), "plex_token", "") or ""
+    if summaries and plex_svc is not None and plex_url and plex_token:
+        status_map = await plex_svc.check_shows_ordering(
+            plex_url,
+            plex_token,
+            [(s["show_title"], s.get("year")) for s in summaries],
+        )
+        for s in summaries:
+            s["plex_ordering"] = status_map.get(normalize_show_title(s["show_title"]))
+
     summaries.sort(key=lambda item: (-item["disc_count"], item["show_title"].lower()))
     return summaries
 
@@ -1292,6 +1306,26 @@ def _format_conflict_entry(api, track: dict, dest: Path, src_file: Path, *, titl
     }
 
 
+async def _check_plex_ordering_mismatches(
+    api,
+    tv_shows: list[tuple[str, Optional[int]]],
+) -> list[dict]:
+    """Checks Plex showOrdering consistency for the given TV shows, returning mismatched entries."""
+    if not tv_shows:
+        return []
+    plex_svc = getattr(api, "plex_ordering_service", None)
+    plex_url = getattr(getattr(api, "file_organizer", None), "plex_url", "") or ""
+    plex_token = getattr(getattr(api, "file_organizer", None), "plex_token", "") or ""
+    if plex_svc is None or not plex_url or not plex_token:
+        return []
+    status_map = await plex_svc.check_shows_ordering(plex_url, plex_token, tv_shows)
+    return [
+        entry
+        for entry in status_map.values()
+        if entry.get("checked") and not entry.get("consistent")
+    ]
+
+
 @router.post("/api/staging/approve")
 async def approve_staged_track(req: ApprovalRequest):
     api = _api()
@@ -1320,6 +1354,22 @@ async def approve_staged_track(req: ApprovalRequest):
     src_file = Path(track.get("transcode_path") or track["raw_path"])
     if not src_file.exists():
         raise HTTPException(status_code=400, detail=f"Source file {src_file} missing.")
+
+    if media_type != "movie" and not req.ignore_plex_ordering_mismatch:
+        mismatches = await _check_plex_ordering_mismatches(api, [(show, year)])
+        if mismatches:
+            first = mismatches[0]
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "plex_ordering_mismatch",
+                    "detail": (
+                        f"Plex episode ordering for '{first.get('plex_title') or show}' is "
+                        f"{first.get('effective_label')}, expected {first.get('expected_label')}."
+                    ),
+                    "mismatches": mismatches,
+                },
+            )
 
     dest = api.file_organizer.build_destination_path(
         show_title=show,
@@ -1518,6 +1568,24 @@ async def approve_all_staged(req: Optional[BulkApproveRequest] = None):
     non_conflicting_count = sum(
         1 for item in prepared if item["src_exists"] and not item["exists_in_plex"]
     )
+    if not (req and req.ignore_plex_ordering_mismatch):
+        tv_shows = [
+            (item["meta"]["show"], item["meta"]["year"])
+            for item in prepared
+            if item["src_exists"] and (item["meta"]["media_type"] or "tv").lower() != "movie"
+        ]
+        mismatches = await _check_plex_ordering_mismatches(api, tv_shows)
+        if mismatches:
+            names = ", ".join(m.get("plex_title") or m.get("show_title") or "Unknown" for m in mismatches)
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "plex_ordering_mismatch",
+                    "detail": f"Plex episode ordering mismatch detected for: {names}.",
+                    "mismatches": mismatches,
+                },
+            )
+
     overwrite_all = bool(req and req.overwrite_existing)
     has_selective = bool(req and (req.overwrite_track_ids is not None or req.skip_existing))
     allowed_overwrite_ids = set(req.overwrite_track_ids or []) if req else set()
@@ -1879,3 +1947,33 @@ async def revert_ai_match_endpoint(req: Optional[RevertAiMatchRequest] = None):
         job_id=req.job_id if req else None,
         disc_label=req.disc_label if req else None,
     )
+
+
+@router.post("/api/plex/show-ordering")
+async def update_plex_show_ordering(req: PlexShowOrderingUpdateRequest):
+    api = _api()
+    plex_svc = getattr(api, "plex_ordering_service", None)
+    plex_url = getattr(getattr(api, "file_organizer", None), "plex_url", "") or ""
+    plex_token = getattr(getattr(api, "file_organizer", None), "plex_token", "") or ""
+    if plex_svc is None or not plex_url or not plex_token:
+        raise HTTPException(status_code=400, detail="Plex URL and token must be configured.")
+
+    try:
+        result = await plex_svc.set_show_ordering(
+            plex_url,
+            plex_token,
+            rating_key=req.rating_key,
+            ordering=req.ordering,
+            refresh_metadata=req.refresh_metadata,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        logger.warning("Failed to update Plex showOrdering for %s: %s", req.rating_key, exc)
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    await api.emit_log(
+        f"Updated Plex episode ordering for show #{req.rating_key} to {result.get('effective_label')}.",
+        "ai",
+    )
+    return result

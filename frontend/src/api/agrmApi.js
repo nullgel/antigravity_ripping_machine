@@ -94,6 +94,8 @@ export const refreshDiscReleaseApi = (payload) =>
   postJson('/api/staging/series-progress/disc-release/refresh', payload);
 export const updateDriveOrderApi = (order) =>
   postJson('/api/drives/order', { order });
+export const updatePlexShowOrderingApi = (payload) =>
+  postJson('/api/plex/show-ordering', payload);
 export const saveSettingsApi = (newSettings) => postJson('/api/settings', newSettings);
 export const toggleClusterNodeApi = (nodeId, enabled) =>
   postJson('/api/cluster/nodes/toggle', { node_id: nodeId, enabled });

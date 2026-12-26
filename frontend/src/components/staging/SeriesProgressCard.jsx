@@ -1,15 +1,21 @@
 import React, { useState } from 'react';
 import {
   Tv,
+  Check,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   Copy,
   X,
   RefreshCw,
   Disc,
   RotateCcw,
 } from 'lucide-react';
-import { overrideDiscReleaseApi, refreshDiscReleaseApi } from '../../api/agrmApi';
+import {
+  overrideDiscReleaseApi,
+  refreshDiscReleaseApi,
+  updatePlexShowOrderingApi,
+} from '../../api/agrmApi';
 
 const STATUS_STYLE = {
   missing: {
@@ -216,6 +222,29 @@ export default function SeriesProgressCard({ seriesList, onRefreshSeriesProgress
     }
   };
 
+  const handleFixPlexOrdering = async (series) => {
+    const showTitle = series.show_title;
+    const po = series.plex_ordering;
+    if (!po?.rating_key) return;
+    setBusyByShow(prev => ({ ...prev, [showTitle]: 'plex_ordering' }));
+    try {
+      const res = await updatePlexShowOrderingApi({
+        rating_key: po.rating_key,
+        ordering: po.expected_ordering || 'tmdbAiring',
+        refresh_metadata: true,
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        console.error('Failed to update Plex ordering:', data.detail || res.statusText);
+      }
+      await onRefreshSeriesProgress?.();
+    } catch (err) {
+      console.error('Failed to update Plex ordering:', err);
+    } finally {
+      setBusyByShow(prev => ({ ...prev, [showTitle]: null }));
+    }
+  };
+
   return (
     <div className="space-y-3 pt-1">
       {seriesList.map(series => {
@@ -367,6 +396,44 @@ export default function SeriesProgressCard({ seriesList, onRefreshSeriesProgress
                           <Disc className="w-3 h-3 shrink-0 opacity-80" />
                           <span>{unreleasedCount} Not on Disc</span>
                         </button>
+                      )}
+                      {series.plex_ordering?.checked && (
+                        series.plex_ordering.consistent ? (
+                          <span
+                            className="inline-flex items-center space-x-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-800/70 border border-slate-700/80 text-slate-300"
+                            title={
+                              series.plex_ordering.in_plex
+                                ? series.plex_ordering.show_setting
+                                  ? `Plex show ordering set to ${series.plex_ordering.effective_label}`
+                                  : `Inherited from Plex library default (${series.plex_ordering.library_default_label})`
+                                : `Not in Plex yet — will inherit library default (${series.plex_ordering.library_default_label})`
+                            }
+                          >
+                            <Check className="w-3 h-3 text-blue-400 shrink-0" />
+                            <span>Plex: TMDB Aired</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 flex-wrap">
+                            <span
+                              className="pill-amber"
+                              title={`Plex episode ordering is ${series.plex_ordering.effective_label}; AGRM exports use ${series.plex_ordering.expected_label}`}
+                            >
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              <span>Plex: {series.plex_ordering.effective_label}</span>
+                            </span>
+                            {series.plex_ordering.can_auto_fix && (
+                              <button
+                                type="button"
+                                onClick={() => handleFixPlexOrdering(series)}
+                                disabled={busyByShow[showTitle] === 'plex_ordering'}
+                                className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-600/90 hover:bg-amber-500 text-white border border-amber-400/40 cursor-pointer transition disabled:opacity-60 disabled:cursor-wait"
+                                title="Update this show's episode ordering in Plex to The Movie Database (Aired)"
+                              >
+                                {busyByShow[showTitle] === 'plex_ordering' ? 'Switching...' : 'Switch to TMDB'}
+                              </button>
+                            )}
+                          </span>
+                        )
                       )}
                     </div>
                     <p className="text-xs text-slate-400 mt-0.5">

@@ -229,6 +229,7 @@ class ApprovalRequest(BaseModel):
     media_type: Optional[str] = None
     year: Optional[int] = None
     overwrite_existing: bool = False
+    ignore_plex_ordering_mismatch: bool = False
 
 
 class TrackUpdateRequest(BaseModel):
@@ -374,6 +375,13 @@ class BulkApproveRequest(BaseModel):
     overwrite_existing: bool = False
     overwrite_track_ids: Optional[list[str]] = None
     skip_existing: bool = False
+    ignore_plex_ordering_mismatch: bool = False
+
+
+class PlexShowOrderingUpdateRequest(BaseModel):
+    rating_key: str
+    ordering: str = "tmdbAiring"
+    refresh_metadata: bool = True
 
 
 class StorageFileItem(BaseModel):

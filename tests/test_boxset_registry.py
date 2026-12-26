@@ -576,6 +576,98 @@ def test_boxset_rejects_shifted_pressing_with_leading_copyright_reel():
     assert all(m["confidence"] == 1.0 for m in eps)
 
 
+def test_futurama_boxset_maps_all_volumes_to_tmdb_aired_order(registry):
+    from collections import Counter
+
+    profile = next(p for p in registry.profiles if p.get("series_name") == "Futurama")
+    seen_episodes = set()
+    season_counts = Counter()
+
+    for vol_str, discs in sorted(profile["seasons"].items(), key=lambda kv: int(kv[0])):
+        for disc_str, entries in sorted(discs.items(), key=lambda kv: int(kv[0])):
+            raw_tracks = [
+                {
+                    "id": f"fut_v{vol_str}_d{disc_str}_t{entry['index']}",
+                    "track_index": entry["index"],
+                    "duration_seconds": 1350,
+                }
+                for entry in entries
+            ]
+            mapped = registry.map_tracks(
+                "Futurama",
+                f"FUTURAMA_S{vol_str}D{disc_str}",
+                int(vol_str),
+                int(disc_str),
+                raw_tracks,
+            )
+            assert mapped is not None, f"Failed to map Futurama Vol {vol_str} Disc {disc_str}"
+            for m in mapped:
+                if m["is_extra"]:
+                    continue
+                pair = (m["canonical_season"], m["canonical_episode"])
+                assert pair not in seen_episodes, f"Duplicate episode mapping {pair}"
+                seen_episodes.add(pair)
+                season_counts[m["canonical_season"]] += 1
+
+    assert dict(sorted(season_counts.items())) == {
+        1: 9,
+        2: 20,
+        3: 15,
+        4: 12,
+        5: 16,
+        6: 26,
+        7: 26,
+    }
+    assert len(seen_episodes) == 124
+
+    # Specific key disc checks
+    s1d3 = registry.map_tracks(
+        "Futurama",
+        "FUTURAMA_S1_D3",
+        1,
+        3,
+        [{"id": f"t{i}", "track_index": i, "duration_seconds": 1352} for i in range(4)],
+    )
+    assert s1d3 is not None
+    assert [(m["canonical_season"], m["canonical_episode"], m["canonical_title"]) for m in s1d3] == [
+        (2, 1, "A Flight to Remember"),
+        (2, 2, "Mars University"),
+        (2, 3, "When Aliens Attack"),
+        (2, 4, "Fry & the Slurm Factory"),
+    ]
+
+    s2d2 = registry.map_tracks(
+        "Futurama",
+        "FUTURAMA_S2D2",
+        2,
+        2,
+        [{"id": f"t{i}", "track_index": i, "duration_seconds": 1354} for i in range(5)],
+    )
+    assert s2d2 is not None
+    assert [(m["canonical_season"], m["canonical_episode"]) for m in s2d2] == [
+        (2, 11),
+        (2, 10),
+        (2, 12),
+        (2, 13),
+        (2, 15),
+    ]
+
+    s2d4 = registry.map_tracks(
+        "Futurama",
+        "FUTURAMA_S2D4",
+        2,
+        4,
+        [{"id": f"t{i}", "track_index": i, "duration_seconds": 1355} for i in range(4)],
+    )
+    assert s2d4 is not None
+    assert [(m["canonical_season"], m["canonical_episode"], m["canonical_title"]) for m in s2d4] == [
+        (2, 20, "Anthology of Interest I"),
+        (3, 2, "War Is the H-Word"),
+        (3, 1, "The Honking"),
+        (3, 3, "The Cryonic Woman"),
+    ]
+
+
 
 
 

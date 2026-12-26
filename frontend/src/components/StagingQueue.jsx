@@ -4,6 +4,7 @@ import MovieTicketIcon from './icons/MovieTicketIcon';
 import SplitTrackModal from './SplitTrackModal';
 import ApproveConfirmModal from './staging/ApproveConfirmModal';
 import OverwriteConfirmModal from './staging/OverwriteConfirmModal';
+import PlexOrderingModal from './staging/PlexOrderingModal';
 import AiMatchAllModal from './staging/AiMatchAllModal';
 import CatalogMatchAllModal from './staging/CatalogMatchAllModal';
 import SeriesProgressCard from './staging/SeriesProgressCard';
@@ -58,6 +59,7 @@ export default function StagingQueue({
   const [splittingDisc, setSplittingDisc] = useState(null);
   const [previewTrack, setPreviewTrack] = useState(null);
   const [confirmApproveModal, setConfirmApproveModal] = useState(null);
+  const [plexOrderingModal, setPlexOrderingModal] = useState(null);
   const [overwriteModalQueue, setOverwriteModalQueue] = useState([]);
   const overwriteModal = overwriteModalQueue[0] || null;
   const enqueueOverwriteModal = (entry) => setOverwriteModalQueue(prev => [...prev, entry]);
@@ -344,10 +346,18 @@ export default function StagingQueue({
           track_ids: discTracks.map(t => t.id),
           ...(extraOptions || {})
         });
-        if (result?.conflict) {
+        if (result?.plexOrderingMismatch) {
+          setPlexOrderingModal({
+            type: 'disc',
+            groupKey,
+            extraOptions: extraOptions || null,
+            mismatch: result.plexOrderingMismatch
+          });
+        } else if (result?.conflict) {
           enqueueOverwriteModal({
             type: 'disc',
             groupKey,
+            extraOptions: extraOptions || null,
             conflict: result.conflict
           });
         }
@@ -371,9 +381,16 @@ export default function StagingQueue({
           ...(extraOptions || {})
         };
         const result = await onApproveAll(Object.keys(payload).length > 0 ? payload : null);
-        if (result?.conflict) {
+        if (result?.plexOrderingMismatch) {
+          setPlexOrderingModal({
+            type: 'all',
+            extraOptions: extraOptions || null,
+            mismatch: result.plexOrderingMismatch
+          });
+        } else if (result?.conflict) {
           enqueueOverwriteModal({
             type: 'all',
+            extraOptions: extraOptions || null,
             conflict: result.conflict
           });
         }
@@ -393,7 +410,14 @@ export default function StagingQueue({
       await handleApproveDisc(pending.groupKey);
     } else if (pending.type === 'track') {
       const result = await onApprove(pending.track.id, pending.payload);
-      if (result?.conflict) {
+      if (result?.plexOrderingMismatch) {
+        setPlexOrderingModal({
+          type: 'track',
+          track: pending.track,
+          payload: pending.payload,
+          mismatch: result.plexOrderingMismatch
+        });
+      } else if (result?.conflict) {
         enqueueOverwriteModal({
           type: 'track',
           track: pending.track,
@@ -404,6 +428,52 @@ export default function StagingQueue({
     }
   };
 
+  const retryPendingAfterPlexOrdering = async (pending, overrideOpts = null) => {
+    const mergedExtra = {
+      ...(pending.extraOptions || {}),
+      ...(overrideOpts || {}),
+    };
+    if (pending.type === 'track') {
+      const nextPayload = {
+        ...(pending.payload || {}),
+        ...(overrideOpts || {}),
+      };
+      const result = await onApprove(pending.track.id, nextPayload);
+      if (result?.conflict) {
+        enqueueOverwriteModal({
+          type: 'track',
+          track: pending.track,
+          payload: nextPayload,
+          conflict: result.conflict
+        });
+      } else if (result?.plexOrderingMismatch) {
+        setPlexOrderingModal({
+          ...pending,
+          mismatch: result.plexOrderingMismatch
+        });
+      }
+    } else if (pending.type === 'disc') {
+      await handleApproveDisc(pending.groupKey, Object.keys(mergedExtra).length > 0 ? mergedExtra : null);
+    } else if (pending.type === 'all') {
+      await handleApproveAllTracks(Object.keys(mergedExtra).length > 0 ? mergedExtra : null);
+    }
+  };
+
+  const handlePlexOrderingExportAnyway = async () => {
+    const pending = plexOrderingModal;
+    setPlexOrderingModal(null);
+    if (!pending) return;
+    await retryPendingAfterPlexOrdering(pending, { ignore_plex_ordering_mismatch: true });
+  };
+
+  const handlePlexOrderingSwitchAndExport = async () => {
+    const pending = plexOrderingModal;
+    setPlexOrderingModal(null);
+    if (!pending) return;
+    await fetchSeriesProgress();
+    await retryPendingAfterPlexOrdering(pending);
+  };
+
   const handleOverwriteAcceptAll = async () => {
     const pending = overwriteModal;
     dismissOverwriteModal();
@@ -411,9 +481,9 @@ export default function StagingQueue({
     if (pending.type === 'track') {
       await onApprove(pending.track.id, { ...(pending.payload || {}), overwrite_existing: true });
     } else if (pending.type === 'disc') {
-      await handleApproveDisc(pending.groupKey, { overwrite_existing: true });
+      await handleApproveDisc(pending.groupKey, { ...(pending.extraOptions || {}), overwrite_existing: true });
     } else if (pending.type === 'all') {
-      await handleApproveAllTracks({ overwrite_existing: true });
+      await handleApproveAllTracks({ ...(pending.extraOptions || {}), overwrite_existing: true });
     }
   };
 
@@ -421,7 +491,7 @@ export default function StagingQueue({
     const pending = overwriteModal;
     dismissOverwriteModal();
     if (!pending) return;
-    const opts = { overwrite_track_ids: selectedTrackIds, skip_existing: true };
+    const opts = { ...(pending.extraOptions || {}), overwrite_track_ids: selectedTrackIds, skip_existing: true };
     if (pending.type === 'disc') {
       await handleApproveDisc(pending.groupKey, opts);
     } else if (pending.type === 'all') {
@@ -433,7 +503,7 @@ export default function StagingQueue({
     const pending = overwriteModal;
     dismissOverwriteModal();
     if (!pending) return;
-    const opts = { overwrite_track_ids: [], skip_existing: true };
+    const opts = { ...(pending.extraOptions || {}), overwrite_track_ids: [], skip_existing: true };
     if (pending.type === 'disc') {
       await handleApproveDisc(pending.groupKey, opts);
     } else if (pending.type === 'all') {
@@ -779,6 +849,13 @@ export default function StagingQueue({
         modal={confirmApproveModal}
         onClose={() => setConfirmApproveModal(null)}
         onConfirm={handleConfirmApprove}
+      />
+
+      <PlexOrderingModal
+        modal={plexOrderingModal}
+        onClose={() => setPlexOrderingModal(null)}
+        onExportAnyway={handlePlexOrderingExportAnyway}
+        onSwitchAndExport={handlePlexOrderingSwitchAndExport}
       />
 
       <OverwriteConfirmModal
