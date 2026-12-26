@@ -34,7 +34,7 @@ export default function RecentJobs({ jobs, drives = [], activeJobs = {}, onResum
   };
 
   return (
-    <div className="bg-surface-925/95 border border-slate-800/90 rounded-2xl shadow-xl backdrop-blur-sm overflow-hidden transition-all">
+    <div className="bg-surface-925/95 border border-slate-800/90 rounded-2xl shadow-xl overflow-hidden transition-all">
       <div 
         onClick={() => setIsExpanded(!isExpanded)}
         className={`flex items-center justify-between p-5 cursor-pointer select-none hover:bg-slate-800/20 transition ${

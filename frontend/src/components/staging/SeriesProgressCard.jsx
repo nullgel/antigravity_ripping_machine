@@ -466,13 +466,13 @@ export default function SeriesProgressCard({ seriesList, onRefreshSeriesProgress
               <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden flex mt-2.5" title={`In Plex: ${series.library_episodes} • Staged: ${series.staged_episodes} • Missing: ${series.missing_episodes}`}>
                 {libPct > 0 && (
                   <div
-                    className="h-full bg-blue-500 transition-all duration-300"
+                    className="h-full bg-blue-500 transition-[width] duration-300"
                     style={{ width: `${libPct}%` }}
                   />
                 )}
                 {stagedBarPct > 0 && (
                   <div
-                    className="h-full bg-emerald-500 transition-all duration-300"
+                    className="h-full bg-emerald-500 transition-[width] duration-300"
                     style={{ width: `${stagedBarPct}%` }}
                   />
                 )}

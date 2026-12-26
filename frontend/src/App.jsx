@@ -1278,7 +1278,7 @@ export default function App() {
       {/* Main Content */}
       <main className="max-w-[1680px] mx-auto px-4 sm:px-6 py-6 flex-1 w-full flex flex-col space-y-6">
         {/* Tier 1: Optical Ingestion Drives (Grouped Container) */}
-        <section className="bg-surface-925/95 border border-slate-800/90 rounded-2xl p-5 shadow-xl backdrop-blur-sm space-y-4 flex-shrink-0">
+        <section className="bg-surface-925/95 border border-slate-800/90 rounded-2xl p-5 shadow-xl space-y-4 flex-shrink-0">
           <div className="flex items-center justify-between pb-3 border-b border-slate-800/60 flex-wrap gap-3">
             <div className="flex items-center space-x-3">
               {(() => {

@@ -476,7 +476,7 @@ export default function TranscodeQueue({ activeJobs = {}, transcodeQueue = [], g
   };
 
   return (
-    <section className="bg-surface-925/95 border border-slate-800/90 rounded-2xl p-5 shadow-xl backdrop-blur-sm space-y-4">
+    <section className="bg-surface-925/95 border border-slate-800/90 rounded-2xl p-5 shadow-xl space-y-4">
       {/* Header */}
       <div className="flex items-center justify-between pb-3 border-b border-slate-800/60 flex-wrap gap-3">
         <div className="flex items-center space-x-3">
