@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+import statistics
 from pathlib import Path
 from typing import Optional
 
@@ -388,6 +389,49 @@ class BoxSetRegistry:
                     "reasoning": reasoning,
                     "is_extra": True
                 })
+
+        # Sanity-check durations so an alternate pressing with a leading warning reel
+        # or shifted track layout cannot silently mislabel an entire disc off by one.
+        track_dur_by_id = {
+            (t.get("id") or f"t{i+1:02d}"): (t.get("duration_seconds") or 0)
+            for i, t in enumerate(sorted_tracks)
+        }
+        single_ep_durs = [
+            track_dur_by_id.get(m["track_id"], 0)
+            for m in mapped_results
+            if not m.get("is_extra")
+            and not m.get("second_episode")
+            and track_dur_by_id.get(m["track_id"], 0) > 0
+        ]
+        if len(single_ep_durs) >= 3:
+            median_dur = statistics.median(single_ep_durs)
+            if median_dur >= 400:
+                for m in mapped_results:
+                    if m.get("is_extra") or m.get("second_episode"):
+                        continue
+                    dur = track_dur_by_id.get(m["track_id"], 0)
+                    if dur > 0 and dur < median_dur * 0.60 and (median_dur - dur) >= 180:
+                        logger.warning(
+                            "Rejecting box set profile '%s' S%02d D%02d: track %s duration %ds "
+                            "is a severe outlier vs median episode runtime %.0fs (possible shifted pressing).",
+                            series_name, s_num, d_num, m["track_id"], dur, median_dur,
+                        )
+                        return None
+                has_short_ep_override = any(
+                    m.get("is_extra") and "too short for episode" in (m.get("reasoning") or "").lower()
+                    for m in mapped_results
+                )
+                has_full_trailing_extra = any(
+                    m.get("is_extra") and track_dur_by_id.get(m["track_id"], 0) >= median_dur * 0.85
+                    for m in mapped_results
+                )
+                if has_short_ep_override and has_full_trailing_extra:
+                    logger.warning(
+                        "Rejecting box set profile '%s' S%02d D%02d: short-clip episode override "
+                        "with full-length extra track detected (possible shifted pressing).",
+                        series_name, s_num, d_num,
+                    )
+                    return None
 
         logger.info(
             "Successfully mapped %d tracks using box set profile for '%s' S%02d D%02d",

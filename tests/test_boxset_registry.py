@@ -543,6 +543,39 @@ async def test_process_ripped_tracks_adopts_ai_triage_before_catalog_lookup_on_g
             api_main.settings.review_mode = orig_review
 
 
+def test_boxset_rejects_shifted_pressing_with_leading_copyright_reel():
+    registry = BoxSetRegistry()
+
+    # Exact Over the Garden Wall Blu-ray pressing layout with 341s copyright reel at t00
+    shifted_tracks = [
+        {"id": "t01", "track_index": 0, "duration_seconds": 341},
+        {"id": "t02", "track_index": 1, "duration_seconds": 676},
+        {"id": "t03", "track_index": 2, "duration_seconds": 694},
+        {"id": "t04", "track_index": 3, "duration_seconds": 696},
+        {"id": "t05", "track_index": 4, "duration_seconds": 696},
+        {"id": "t06", "track_index": 5, "duration_seconds": 695},
+        {"id": "t07", "track_index": 6, "duration_seconds": 695},
+        {"id": "t08", "track_index": 7, "duration_seconds": 696},
+        {"id": "t09", "track_index": 8, "duration_seconds": 695},
+        {"id": "t10", "track_index": 9, "duration_seconds": 695},
+        {"id": "t11", "track_index": 10, "duration_seconds": 695},
+        {"id": "t12", "track_index": 11, "duration_seconds": 500},
+        {"id": "t13", "track_index": 12, "duration_seconds": 540},
+    ]
+    assert registry.map_tracks("Over the Garden Wall", "OVER_THE_GARDEN_WALL", 1, 1, shifted_tracks) is None
+
+    # Clean pressing without leading reel still maps deterministically S01E01-S01E10
+    clean_tracks = [
+        {"id": f"c{i+1:02d}", "track_index": i, "duration_seconds": d}
+        for i, d in enumerate([676, 694, 696, 696, 695, 695, 696, 695, 695, 695, 540, 500])
+    ]
+    mapped = registry.map_tracks("Over the Garden Wall", "OVER_THE_GARDEN_WALL", 1, 1, clean_tracks)
+    assert mapped is not None
+    eps = [m for m in mapped if not m["is_extra"]]
+    assert [m["canonical_episode"] for m in eps] == list(range(1, 11))
+    assert all(m["confidence"] == 1.0 for m in eps)
+
+
 
 
 
