@@ -16,7 +16,7 @@ import time
 import xml.etree.ElementTree as ET
 from enum import Enum
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from backend.api.schemas import DriveInfo
 

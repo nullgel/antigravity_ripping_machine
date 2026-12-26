@@ -115,3 +115,47 @@ async def test_allow_series_rerip_clears_fingerprint_and_triggers_rip(tmp_path: 
     finally:
         api_main.settings.allowed_rerip_series = orig_allowed
         api_main.settings.auto_rip_on_insert = orig_auto
+
+
+def test_drive_manager_annotations_resolve_under_python312():
+    """Guards against missing typing imports masked by Python 3.14 deferred annotations."""
+    import ast
+    import builtins
+    import inspect
+    from backend.core import drive_manager as dm_mod
+
+    source = inspect.getsource(dm_mod)
+    tree = ast.parse(source)
+    has_future_annotations = any(
+        isinstance(n, ast.ImportFrom)
+        and n.module == "__future__"
+        and any(a.name == "annotations" for a in n.names)
+        for n in tree.body
+    )
+    if has_future_annotations:
+        return
+
+    namespace = {**vars(builtins), **vars(dm_mod)}
+    missing = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            ann_nodes = [
+                a.annotation
+                for a in (
+                    list(node.args.posonlyargs)
+                    + list(node.args.args)
+                    + list(node.args.kwonlyargs)
+                )
+                if a.annotation is not None
+            ]
+            if node.args.vararg and node.args.vararg.annotation is not None:
+                ann_nodes.append(node.args.vararg.annotation)
+            if node.args.kwarg and node.args.kwarg.annotation is not None:
+                ann_nodes.append(node.args.kwarg.annotation)
+            if node.returns is not None:
+                ann_nodes.append(node.returns)
+            for ann in ann_nodes:
+                for sub in ast.walk(ann):
+                    if isinstance(sub, ast.Name) and sub.id not in namespace:
+                        missing.append((node.name, sub.lineno, sub.id))
+    assert missing == [], f"Undefined annotation name(s) in drive_manager.py: {missing}"
