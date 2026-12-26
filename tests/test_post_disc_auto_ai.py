@@ -393,3 +393,165 @@ async def test_post_transcode_auto_ai_stages_movie_feature_with_exclude_extras(t
         api_main.settings.review_mode = orig_review
         api_main.settings.exclude_extras = orig_exclude_extras
         api_main.settings.media_dir = orig_media
+
+
+def test_resolve_expected_episode_duration_prefers_episode_then_median():
+    from backend.services.pipeline import _resolve_expected_episode_duration
+
+    season1_only = [
+        {"season": 1, "episode": 1, "title": "Pilot", "runtime": 26},
+        {"season": 1, "episode": 2, "title": "Spanish 101", "runtime": 22},
+    ]
+    full_catalog = season1_only + [
+        {"season": 4, "episode": 8, "title": "Herstory of Dance", "runtime": 22},
+        {"season": 4, "episode": 9, "title": "Intro to Felt Surrogacy", "runtime": 21},
+        {"season": 4, "episode": 10, "title": "Intro to Knots", "runtime": 0},
+    ]
+
+    # Exact match in second (full) catalog wins even when first (filtered) catalog misses S04
+    assert _resolve_expected_episode_duration(4, 9, season1_only, full_catalog) == 21 * 60
+    # Missing runtime on episode falls back to same-season median (21.5 -> 22m)
+    assert _resolve_expected_episode_duration(4, 10, full_catalog) == 22 * 60
+    # Unknown season falls back to full-show median
+    assert _resolve_expected_episode_duration(9, 1, full_catalog) == 22 * 60
+    # No catalog runtimes at all falls back to 2700s (45m)
+    assert _resolve_expected_episode_duration(4, 8, []) == 2700
+
+
+@pytest.mark.asyncio
+async def test_post_transcode_auto_ai_no_false_short_warning_on_sitcom_with_wrong_triage_season(tmp_path: Path):
+    from backend.services.pipeline import _run_post_transcode_auto_ai_disc_match
+
+    js = JobStore(tmp_path / "sitcom_triage.db")
+    await js.init_db()
+    job_id = "comm_s4d2"
+    await js.create_job(job_id=job_id, disc_label="Community", disc_type="BD", device="/dev/sr6")
+
+    media_files = []
+    for i, dur in enumerate((1292, 1243, 420)):
+        fp = tmp_path / f"title_t0{i}.mkv"
+        fp.write_bytes(b"0" * 512)
+        media_files.append(fp)
+        tid = f"{job_id}_t0{i+1}"
+        await js.add_track(tid, job_id, i, dur, fp.name, str(fp))
+        await js.update_track(
+            tid,
+            transcode_path=str(fp),
+            status="staged",
+            media_type="tv",
+            canonical_show="Community",
+            canonical_season=1,
+            canonical_episode=i + 1,
+            canonical_title=f"Episode {i + 1}",
+        )
+
+    canonical_eps = [
+        {"season": 1, "episode": 1, "title": "Pilot", "runtime": 26},
+        {"season": 1, "episode": 2, "title": "Spanish 101", "runtime": 22},
+        {"season": 4, "episode": 8, "title": "Herstory of Dance", "runtime": 22},
+        {"season": 4, "episode": 9, "title": "Intro to Felt Surrogacy", "runtime": 21},
+        {"season": 4, "episode": 10, "title": "Intro to Knots", "runtime": 22},
+    ]
+
+    captured_catalog = {}
+
+    async def fake_batch(**kwargs):
+        captured_catalog["eps"] = kwargs.get("canonical_episodes")
+        captured_catalog["season_hint"] = kwargs.get("season_hint")
+        track_ids = [t["track_id"] for t in kwargs["tracks"]]
+        return [
+            IdentificationResult(
+                track_id=track_ids[0],
+                show_title="Community",
+                season=4,
+                episode=8,
+                episode_title="Herstory of Dance",
+                confidence=0.98,
+                media_type="tv",
+                reasoning="Sophie B. Hawkins Dance flyers visible.",
+            ),
+            IdentificationResult(
+                track_id=track_ids[1],
+                show_title="Community",
+                season=4,
+                episode=9,
+                episode_title="Intro to Felt Surrogacy",
+                confidence=1.0,
+                media_type="tv",
+                reasoning="Puppet episode in hot air balloon.",
+            ),
+            IdentificationResult(
+                track_id=track_ids[2],
+                show_title="Community",
+                season=4,
+                episode=10,
+                episode_title="Intro to Knots",
+                confidence=0.95,
+                media_type="tv",
+                reasoning="Truncated 7-minute live-action track.",
+            ),
+        ]
+
+    fake_matcher = SimpleNamespace(
+        model_name="gemini-test",
+        match_tracks_batch=AsyncMock(side_effect=fake_batch),
+        match_track=AsyncMock(),
+    )
+
+    orig_auto = api_main.settings.auto_ai_match_after_transcode
+    orig_key = api_main.settings.gemini_api_key
+    orig_media = api_main.settings.media_dir
+    try:
+        api_main.settings.auto_ai_match_after_transcode = True
+        api_main.settings.gemini_api_key = "test-key"
+        api_main.settings.media_dir = tmp_path / "media"
+        api_main.settings.media_dir.mkdir(parents=True, exist_ok=True)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(api_main, "job_store", js))
+            stack.enter_context(patch.object(api_main, "gemini_matcher", fake_matcher))
+            stack.enter_context(patch.object(api_main.media_analyzer, "extract_title_card_frames", new_callable=AsyncMock, return_value=[]))
+            stack.enter_context(patch.object(api_main.media_analyzer, "extract_subtitles_sample", new_callable=AsyncMock, return_value=""))
+            stack.enter_context(patch.object(api_main, "broadcast_ws", new_callable=AsyncMock))
+            stack.enter_context(patch.object(api_main, "emit_log", new_callable=AsyncMock))
+
+            await _run_post_transcode_auto_ai_disc_match(
+                api=api_main,
+                job_id=job_id,
+                disc_label="Community",
+                show_hint="Community",
+                season_hint=1,
+                show_year=2009,
+                show_meta={"title": "Community", "year": 2009},
+                boxset_matched=False,
+                boxset_track_ids=set(),
+                triage_plan=SimpleNamespace(is_movie_disc=False, season_override=1),
+                canonical_eps=canonical_eps,
+                is_selective=False,
+                is_anim=False,
+                effective_disc_type="BD",
+                dev_tag="[/dev/sr6] ",
+            )
+
+        # Wrong 3-frame triage guess must NOT strip Season 4 out of the catalog
+        assert captured_catalog["season_hint"] is None
+        assert any(ep["season"] == 4 for ep in (captured_catalog["eps"] or []))
+
+        tracks = sorted(await js.get_tracks_for_job(job_id), key=lambda t: t["track_index"])
+        assert tracks[0]["canonical_season"] == 4 and tracks[0]["canonical_episode"] == 8
+        assert tracks[0]["confidence"] == pytest.approx(0.98)
+        assert "QUALITY WARNING" not in (tracks[0]["reasoning"] or "")
+        assert "Sophie B. Hawkins" in (tracks[0]["reasoning"] or "")
+
+        assert tracks[1]["canonical_season"] == 4 and tracks[1]["canonical_episode"] == 9
+        assert tracks[1]["confidence"] == pytest.approx(1.0)
+        assert "QUALITY WARNING" not in (tracks[1]["reasoning"] or "")
+
+        # Genuinely truncated 7-minute live-action track MUST still warn and cap confidence
+        assert tracks[2]["confidence"] == pytest.approx(0.40)
+        assert "QUALITY WARNING" in (tracks[2]["reasoning"] or "")
+        assert "expected ~22m" in (tracks[2]["reasoning"] or "")
+    finally:
+        api_main.settings.auto_ai_match_after_transcode = orig_auto
+        api_main.settings.gemini_api_key = orig_key
+        api_main.settings.media_dir = orig_media

@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import shutil
+import statistics
 import time
 import uuid
 from pathlib import Path
@@ -417,11 +418,7 @@ async def _auto_ai_match_transcoded_track(
         if is_movie_disc
         else (
             season_hint
-            if (
-                _has_explicit_season_in_label(disc_label)
-                or boxset_matched
-                or getattr(triage_plan, "season_override", None) is not None
-            )
+            if (_has_explicit_season_in_label(disc_label) or boxset_matched)
             else None
         )
     )
@@ -582,6 +579,44 @@ def _get_auto_ai_disc_lock() -> asyncio.Lock:
     return lock
 
 
+def _resolve_expected_episode_duration(
+    match_season: Optional[int],
+    match_episode: Optional[int],
+    *catalogs: list[dict],
+    default_seconds: int = 2700,
+) -> int:
+    """Resolves expected episode duration (seconds) from catalog episode runtime or show median runtime."""
+    if match_episode:
+        for catalog in catalogs:
+            if not catalog:
+                continue
+            matched_meta = next(
+                (
+                    e for e in catalog
+                    if e.get("season", match_season) == match_season and e.get("episode") == match_episode
+                ),
+                None,
+            )
+            if matched_meta and (matched_meta.get("runtime") or 0) > 0:
+                return int(matched_meta["runtime"]) * 60
+
+    season_runtimes: list[int] = []
+    all_runtimes: list[int] = []
+    for catalog in catalogs:
+        for e in catalog or ():
+            rt = e.get("runtime") or 0
+            if rt > 0:
+                rt_int = int(rt)
+                all_runtimes.append(rt_int)
+                if match_season is not None and e.get("season") == match_season:
+                    season_runtimes.append(rt_int)
+    if season_runtimes:
+        return int(round(statistics.median(season_runtimes))) * 60
+    if all_runtimes:
+        return int(round(statistics.median(all_runtimes))) * 60
+    return default_seconds
+
+
 async def _run_post_transcode_auto_ai_disc_match(
     *,
     api: Any,
@@ -646,10 +681,7 @@ async def _run_post_transcode_auto_ai_disc_match(
             if is_movie_disc
             else (
                 season_hint
-                if (
-                    _has_explicit_season_in_label(disc_label)
-                    or getattr(triage_plan, "season_override", None) is not None
-                )
+                if _has_explicit_season_in_label(disc_label)
                 else None
             )
         )
@@ -881,17 +913,9 @@ async def _run_post_transcode_auto_ai_disc_match(
                 salvage_note = "[HandBrake Read-Error Salvage] Ripped and transcoded directly from disc after MakeMKV read errors; inspect playback around potential damaged sectors."
                 match_reasoning = f"{salvage_note} {match_reasoning}".strip() if match_reasoning else salvage_note
 
-            expected_dur = 2700
-            if match_episode and snap_catalog:
-                matched_meta = next(
-                    (
-                        e for e in snap_catalog
-                        if e.get("season", match_season) == match_season and e.get("episode") == match_episode
-                    ),
-                    None,
-                )
-                if matched_meta and matched_meta.get("runtime", 0) > 0:
-                    expected_dur = matched_meta["runtime"] * 60
+            expected_dur = _resolve_expected_episode_duration(
+                match_season, match_episode, snap_catalog, resolved_canonical_eps
+            )
 
             if match_media_type == "movie":
                 is_suspiciously_short = (not is_extra) and (dur < 1800)
@@ -2382,9 +2406,14 @@ async def process_ripped_tracks(
                     if triage_plan.animation_style_override
                     else ""
                 )
+                season_tag = (
+                    f", season={triage_plan.season_override}"
+                    if triage_plan.season_override is not None
+                    else ""
+                )
                 await api.emit_log(
                     f"{dev_tag}AI disc triage: {triage_kind} '{triage_plan.title_override or disc_label}'{triage_year_tag} "
-                    f"(conf {triage_plan.confidence*100:.0f}%{style_tag}, pre-skip extras={len(triage_plan.skipped_extra_indices)}, "
+                    f"(conf {triage_plan.confidence*100:.0f}%{season_tag}{style_tag}, pre-skip extras={len(triage_plan.skipped_extra_indices)}, "
                     f"play-all={len(triage_plan.ai_play_all_indices)}).",
                     "ai",
                 )
@@ -3572,17 +3601,9 @@ async def process_ripped_tracks(
                 disc_type=effective_disc_type,
             )
 
-            expected_dur = 2700
-            if match_episode and track_expected_canonical_eps:
-                matched_meta = next(
-                    (
-                        e for e in track_expected_canonical_eps
-                        if e.get("season", match_season) == match_season and e.get("episode") == match_episode
-                    ),
-                    None,
-                )
-                if matched_meta and matched_meta.get("runtime", 0) > 0:
-                    expected_dur = matched_meta["runtime"] * 60
+            expected_dur = _resolve_expected_episode_duration(
+                match_season, match_episode, track_expected_canonical_eps, canonical_eps
+            )
 
             if match_media_type == "movie":
                 is_suspiciously_short = (not is_extra) and (dur < 1800)
