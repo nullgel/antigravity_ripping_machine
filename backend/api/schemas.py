@@ -384,6 +384,11 @@ class PlexShowOrderingUpdateRequest(BaseModel):
     refresh_metadata: bool = True
 
 
+class SeriesTrackerShowRequest(BaseModel):
+    show_title: str
+    year: Optional[int] = None
+
+
 class StorageFileItem(BaseModel):
     name: str
     relative_path: str

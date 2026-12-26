@@ -2,6 +2,7 @@ import asyncio
 from collections import Counter
 import hashlib
 import inspect
+import json
 import logging
 import os
 import re
@@ -24,6 +25,7 @@ from backend.api.schemas import (
     PlexShowOrderingUpdateRequest,
     ReidentifyRequest,
     RevertAiMatchRequest,
+    SeriesTrackerShowRequest,
     SplitSegment,
     SplitTrackRequest,
     SplitTrackResponse,
@@ -938,9 +940,111 @@ def _build_series_progress_summary(
     }
 
 
+_PINNED_TRACKER_STATE_KEY = "series_progress_pinned_shows"
+
+
+async def _load_pinned_tracker_shows(job_store) -> list[dict]:
+    """Loads persisted pinned TV shows for the Series Progress tracker."""
+    if job_store is None or not hasattr(job_store, "get_system_state"):
+        return []
+    raw = await job_store.get_system_state(_PINNED_TRACKER_STATE_KEY)
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list):
+            return []
+        result = []
+        seen = set()
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            key = _norm_series_key(item.get("key") or title)
+            if not title or len(key) < 3 or key in _IGNORED_SERIES_KEYS or key in seen:
+                continue
+            seen.add(key)
+            year_val = item.get("year")
+            try:
+                year_int = int(year_val) if year_val is not None and str(year_val).strip() else None
+            except (TypeError, ValueError):
+                year_int = None
+            result.append({"key": key, "title": title, "year": year_int})
+        return result
+    except Exception:
+        return []
+
+
+async def _save_pinned_tracker_shows(job_store, items: list[dict]) -> None:
+    """Persists the pinned TV shows list for the Series Progress tracker."""
+    if job_store is None or not hasattr(job_store, "set_system_state"):
+        return
+    await job_store.set_system_state(_PINNED_TRACKER_STATE_KEY, json.dumps(items))
+
+
+async def _ensure_pinned_tracker_shows(
+    job_store,
+    shows: list[tuple[str, Optional[int]]],
+) -> list[dict]:
+    """Idempotently adds non-empty, non-ignored TV shows to the pinned tracker list."""
+    items = await _load_pinned_tracker_shows(job_store)
+    by_key = {item["key"]: item for item in items}
+    changed = False
+    for raw_title, raw_year in shows:
+        title = str(raw_title or "").strip()
+        key = _norm_series_key(title)
+        if not title or len(key) < 3 or key in _IGNORED_SERIES_KEYS:
+            continue
+        try:
+            year_int = int(raw_year) if raw_year is not None and str(raw_year).strip() else None
+        except (TypeError, ValueError):
+            year_int = None
+        if key not in by_key:
+            entry = {"key": key, "title": title, "year": year_int}
+            items.append(entry)
+            by_key[key] = entry
+            changed = True
+        elif by_key[key].get("year") is None and year_int is not None:
+            by_key[key]["year"] = year_int
+            changed = True
+    if changed:
+        await _save_pinned_tracker_shows(job_store, items)
+    return items
+
+
+def _scan_library_tv_show_folders(media_dir: Path) -> list[dict]:
+    """Scans Plex TV directories on disk and returns show titles with optional premiere year."""
+    results: list[dict] = []
+    seen: set[str] = set()
+    for subdir in ("Television", "TV Shows"):
+        tv_dir = media_dir / subdir
+        if not tv_dir.is_dir():
+            continue
+        try:
+            for entry in sorted(tv_dir.iterdir()):
+                if not entry.is_dir():
+                    continue
+                raw_name = entry.name.strip()
+                m = re.match(r"^(.*?)\s*\((\d{4})\)\s*$", raw_name)
+                if m:
+                    clean_title = m.group(1).strip()
+                    year_val: Optional[int] = int(m.group(2))
+                else:
+                    clean_title = raw_name
+                    year_val = None
+                key = _norm_series_key(clean_title)
+                if not clean_title or len(key) < 3 or key in seen:
+                    continue
+                seen.add(key)
+                results.append({"title": clean_title, "year": year_val})
+        except OSError as exc:
+            logger.debug("Error scanning %s for TV shows: %s", tv_dir, exc)
+    return results
+
+
 @router.get("/api/staging/series-progress")
 async def get_staging_series_progress():
-    """Compares staged + exported TV episodes against TVMaze canonical catalogs to highlight missing episodes."""
+    """Compares staged + exported TV episodes (and pinned shows) against canonical catalogs."""
     api = _api()
     staged_tracks = await api.job_store.get_staged_tracks()
 
@@ -954,7 +1058,9 @@ async def get_staging_series_progress():
             continue
         tv_groups.setdefault(key, []).append(t)
 
-    if not tv_groups:
+    pinned_shows = await _load_pinned_tracker_shows(api.job_store)
+
+    if not tv_groups and not pinned_shows:
         return []
 
     exported_by_key: dict[str, set[tuple[int, int]]] = {}
@@ -979,7 +1085,7 @@ async def get_staging_series_progress():
                 if row["second_episode"] is not None:
                     ep_set.add((season, row["second_episode"]))
 
-    summaries = []
+    worklist: list[tuple[str, str, list[dict]]] = []
     for group_key, group_tracks in tv_groups.items():
         name_counts = Counter(
             (t.get("canonical_show") or "").strip()
@@ -987,12 +1093,25 @@ async def get_staging_series_progress():
             if (t.get("canonical_show") or "").strip()
         )
         query_name = name_counts.most_common(1)[0][0]
+        worklist.append((group_key, query_name, group_tracks))
+
+    for pinned in pinned_shows:
+        if pinned["key"] not in tv_groups:
+            worklist.append((pinned["key"], pinned["title"], []))
+
+    summaries_by_key: dict[str, dict] = {}
+    auto_pin_targets: list[tuple[str, Optional[int]]] = []
+    for group_key, query_name, group_tracks in worklist:
         show_info = await api.metadata_fetcher.search_show(query_name)
         if not show_info or not show_info.get("episodes"):
             continue
 
         canonical_title = show_info.get("title") or query_name
-        match_keys = {group_key, _norm_series_key(canonical_title)}
+        canon_key = _norm_series_key(canonical_title)
+        if canon_key in summaries_by_key:
+            # Avoid duplicates if a pinned alias resolves to an already-processed staged show
+            continue
+        match_keys = {group_key, canon_key}
 
         library_eps: set[tuple[int, int]] = set()
         for mk in match_keys:
@@ -1023,7 +1142,16 @@ async def get_staging_series_progress():
             disc_release_checking=checking,
         )
         if summary["total_episodes"] > 0 or summary["unreleased_episodes"] > 0:
-            summaries.append(summary)
+            summary["can_dismiss"] = summary["staged_episodes"] == 0
+            summary["is_pinned"] = True
+            summaries_by_key[canon_key] = summary
+            if group_tracks:
+                auto_pin_targets.append((canonical_title, show_info.get("year")))
+
+    if auto_pin_targets:
+        await _ensure_pinned_tracker_shows(api.job_store, auto_pin_targets)
+
+    summaries = list(summaries_by_key.values())
 
     plex_svc = getattr(api, "plex_ordering_service", None)
     plex_url = getattr(getattr(api, "file_organizer", None), "plex_url", "") or ""
@@ -1037,8 +1165,140 @@ async def get_staging_series_progress():
         for s in summaries:
             s["plex_ordering"] = status_map.get(normalize_show_title(s["show_title"]))
 
-    summaries.sort(key=lambda item: (-item["disc_count"], item["show_title"].lower()))
+    summaries.sort(
+        key=lambda item: (
+            0 if (item.get("staged_episodes") or 0) > 0 else 1,
+            -item["disc_count"],
+            -(item.get("staged_episodes") or 0),
+            item["show_title"].lower(),
+        )
+    )
     return summaries
+
+
+@router.get("/api/staging/series-progress/library-shows")
+async def get_series_progress_library_shows():
+    """Lists TV shows available from Plex, library folders, and exported DB history for pinning."""
+    api = _api()
+    combined: dict[str, dict] = {}
+
+    plex_svc = getattr(api, "plex_ordering_service", None)
+    plex_url = getattr(getattr(api, "file_organizer", None), "plex_url", "") or ""
+    plex_token = getattr(getattr(api, "file_organizer", None), "plex_token", "") or ""
+    if plex_svc is not None and hasattr(plex_svc, "list_tv_shows") and plex_url and plex_token:
+        for item in await plex_svc.list_tv_shows(plex_url, plex_token):
+            title = str(item.get("title") or "").strip()
+            key = _norm_series_key(title)
+            if not title or len(key) < 3 or key in combined:
+                continue
+            combined[key] = {
+                "title": title,
+                "year": item.get("year"),
+                "section_title": item.get("section_title") or "TV Shows",
+            }
+
+    for item in _scan_library_tv_show_folders(api.settings.media_dir):
+        key = _norm_series_key(item["title"])
+        if key not in combined:
+            combined[key] = {
+                "title": item["title"],
+                "year": item.get("year"),
+                "section_title": "Library",
+            }
+        elif combined[key].get("year") is None and item.get("year") is not None:
+            combined[key]["year"] = item["year"]
+
+    async with api.job_store.get_connection() as db:
+        async with db.execute(
+            """
+            SELECT canonical_show, MAX(year) AS year
+            FROM tracks
+            WHERE status = 'exported'
+              AND COALESCE(LOWER(media_type), 'tv') != 'movie'
+              AND canonical_show IS NOT NULL
+              AND TRIM(canonical_show) != ''
+            GROUP BY canonical_show
+            """
+        ) as cursor:
+            rows = await cursor.fetchall()
+            for row in rows:
+                title = str(row["canonical_show"] or "").strip()
+                key = _norm_series_key(title)
+                if not title or len(key) < 3 or key in _IGNORED_SERIES_KEYS:
+                    continue
+                if key not in combined:
+                    combined[key] = {
+                        "title": title,
+                        "year": row["year"],
+                        "section_title": "Exported",
+                    }
+                elif combined[key].get("year") is None and row["year"] is not None:
+                    combined[key]["year"] = row["year"]
+
+    pinned_shows = await _load_pinned_tracker_shows(api.job_store)
+    tracked_keys = {p["key"] for p in pinned_shows}
+    for t in await api.job_store.get_staged_tracks():
+        if (t.get("media_type") or "tv").lower() == "movie":
+            continue
+        sk = _norm_series_key(t.get("canonical_show") or "")
+        if len(sk) >= 3 and sk not in _IGNORED_SERIES_KEYS:
+            tracked_keys.add(sk)
+
+    out = [
+        {
+            "title": entry["title"],
+            "year": entry["year"],
+            "section_title": entry["section_title"],
+            "already_tracked": key in tracked_keys,
+        }
+        for key, entry in combined.items()
+    ]
+    out.sort(key=lambda item: item["title"].lower())
+    return out
+
+
+@router.post("/api/staging/series-progress/track")
+async def track_series_progress(req: SeriesTrackerShowRequest):
+    """Manually pins a TV show to the Series Progress tracker."""
+    api = _api()
+    show_title = (req.show_title or "").strip()
+    if not show_title:
+        raise HTTPException(status_code=400, detail="show_title is required.")
+    show_info = await api.metadata_fetcher.search_show(show_title)
+    if not show_info or not show_info.get("episodes"):
+        raise HTTPException(status_code=404, detail=f"No episode catalog found for '{show_title}'.")
+
+    canonical_title = show_info.get("title") or show_title
+    year_val = show_info.get("year") or req.year
+    await _ensure_pinned_tracker_shows(api.job_store, [(canonical_title, year_val)])
+    return {"status": "tracked", "show_title": canonical_title, "year": year_val}
+
+
+@router.post("/api/staging/series-progress/dismiss")
+async def dismiss_series_progress(req: SeriesTrackerShowRequest):
+    """Removes a pinned TV show from the Series Progress tracker once it has zero staged tracks."""
+    api = _api()
+    show_title = (req.show_title or "").strip()
+    target_key = _norm_series_key(show_title)
+    if not show_title or len(target_key) < 3:
+        raise HTTPException(status_code=400, detail="show_title is required.")
+
+    staged_tracks = await api.job_store.get_staged_tracks()
+    has_staged = any(
+        (t.get("media_type") or "tv").lower() != "movie"
+        and _norm_series_key(t.get("canonical_show") or "") == target_key
+        for t in staged_tracks
+    )
+    if has_staged:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot dismiss a show while it still has staged tracks.",
+        )
+
+    pinned = await _load_pinned_tracker_shows(api.job_store)
+    remaining = [item for item in pinned if item["key"] != target_key]
+    await _save_pinned_tracker_shows(api.job_store, remaining)
+    return {"status": "dismissed", "show_title": show_title}
 
 
 @router.post("/api/staging/series-progress/disc-release/override")
@@ -1411,6 +1671,8 @@ async def approve_staged_track(req: ApprovalRequest):
         status="exported",
     )
     await cleanup_superseded_staged_tracks([req.track_id])
+    if (media_type or "tv").lower() != "movie" and show:
+        await _ensure_pinned_tracker_shows(api.job_store, [(show, year)])
     if api.settings.plex_refresh_on_export:
         await api.file_organizer.trigger_plex_refresh()
 
@@ -1682,6 +1944,15 @@ async def approve_all_staged(req: Optional[BulkApproveRequest] = None):
 
     if exported_track_ids:
         await cleanup_superseded_staged_tracks(exported_track_ids)
+        exported_tv_shows = [
+            (item["meta"]["show"], item["meta"]["year"])
+            for item in export_items
+            if item["track"]["id"] in exported_track_ids
+            and (item["meta"]["media_type"] or "tv").lower() != "movie"
+            and item["meta"]["show"]
+        ]
+        if exported_tv_shows:
+            await _ensure_pinned_tracker_shows(api.job_store, exported_tv_shows)
 
     if api.settings.plex_refresh_on_export and exported_count > 0:
         await api.file_organizer.trigger_plex_refresh()

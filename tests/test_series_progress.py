@@ -125,11 +125,18 @@ async def test_staging_series_progress_tracks_staged_exported_library_and_missin
                 "DELETE FROM jobs WHERE id IN (?, ?, ?, ?)",
                 (job_staged_1, job_staged_2, job_exported, job_movie),
             )
+            await db.execute(
+                "DELETE FROM system_state WHERE key = 'series_progress_pinned_shows'"
+            )
             await db.commit()
 
 
 @pytest.mark.asyncio
 async def test_staging_series_progress_empty_when_only_movies():
+    await job_store.init_db()
+    async with job_store.get_connection() as db:
+        await db.execute("DELETE FROM system_state WHERE key = 'series_progress_pinned_shows'")
+        await db.commit()
     with patch.object(
         job_store,
         "get_staged_tracks",
@@ -138,3 +145,154 @@ async def test_staging_series_progress_empty_when_only_movies():
         res = client.get("/api/staging/series-progress")
         assert res.status_code == 200
         assert res.json() == []
+
+
+@pytest.mark.asyncio
+async def test_series_progress_auto_pins_and_dismiss_guard(tmp_path: Path):
+    from backend.api import main as api_main
+    from backend.core.job_store import JobStore
+
+    store = JobStore(tmp_path / "pinned_tracker.db")
+    await store.init_db()
+
+    fake_show = {
+        "id": 999,
+        "title": "Futurama",
+        "year": 1999,
+        "episodes": [
+            {"season": 1, "episode": 1, "title": "Space Pilot 3000", "runtime": 22},
+            {"season": 1, "episode": 2, "title": "The Series Has Landed", "runtime": 22},
+        ],
+    }
+
+    staged_track = {
+        "id": "fut_t1",
+        "job_id": "fut_j1",
+        "track_index": 0,
+        "canonical_show": "Futurama",
+        "canonical_season": 1,
+        "canonical_episode": 1,
+        "media_type": "tv",
+        "disc_label": "FUT_S1D1",
+        "status": "staged",
+    }
+
+    async def _fake_search(q: str):
+        return fake_show if "futurama" in q.lower() else None
+
+    with (
+        patch.object(api_main, "job_store", store),
+        patch.object(api_main.settings, "media_dir", tmp_path),
+        patch.object(api_main.metadata_fetcher, "search_show", side_effect=_fake_search),
+    ):
+        # 1. While staged: appears with can_dismiss=False and auto-pins itself
+        with patch.object(store, "get_staged_tracks", new=AsyncMock(return_value=[staged_track])):
+            res = client.get("/api/staging/series-progress")
+            assert res.status_code == 200
+            data = res.json()
+            assert len(data) == 1
+            assert data[0]["show_title"] == "Futurama"
+            assert data[0]["staged_episodes"] == 1
+            assert data[0]["can_dismiss"] is False
+
+            # Dismiss while tracks are still staged must fail with 409
+            d_blocked = client.post("/api/staging/series-progress/dismiss", json={"show_title": "Futurama"})
+            assert d_blocked.status_code == 409
+
+        # 2. Simulate all tracks approved into Plex (complete series, 0 staged)
+        lib_dir = tmp_path / "Television" / "Futurama (1999)" / "Season 01"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        (lib_dir / "Futurama - S01E01 - Space Pilot 3000.mkv").write_bytes(b"0")
+        (lib_dir / "Futurama - S01E02 - The Series Has Landed.mkv").write_bytes(b"0")
+
+        with patch.object(store, "get_staged_tracks", new=AsyncMock(return_value=[])):
+            res2 = client.get("/api/staging/series-progress")
+            assert res2.status_code == 200
+            data2 = res2.json()
+            assert len(data2) == 1
+            assert data2[0]["show_title"] == "Futurama"
+            assert data2[0]["staged_episodes"] == 0
+            assert data2[0]["library_episodes"] == 2
+            assert data2[0]["missing_episodes"] == 0
+            assert data2[0]["can_dismiss"] is True
+
+            # 3. Manual dismiss now succeeds and removes the card
+            d_ok = client.post("/api/staging/series-progress/dismiss", json={"show_title": "Futurama"})
+            assert d_ok.status_code == 200
+
+            res3 = client.get("/api/staging/series-progress")
+            assert res3.status_code == 200
+            assert res3.json() == []
+
+
+@pytest.mark.asyncio
+async def test_library_shows_and_manual_track_endpoint(tmp_path: Path):
+    from backend.api import main as api_main
+    from backend.core.job_store import JobStore
+    from backend.intelligence.file_organizer import FileOrganizer
+
+    store = JobStore(tmp_path / "lib_shows.db")
+    await store.init_db()
+    await store.create_job("job_exp_db", "SEINFELD_S1", "DVD", "/dev/sr0")
+    await store.add_track("trk_exp_db", "job_exp_db", 0, 1300, "s01e01.mkv", str(tmp_path / "s01e01.mkv"))
+    await store.update_track(
+        "trk_exp_db",
+        canonical_show="Seinfeld",
+        canonical_season=1,
+        canonical_episode=1,
+        canonical_title="The Seinfeld Chronicles",
+        media_type="tv",
+        year=1989,
+        status="exported",
+    )
+
+    (tmp_path / "Television" / "Community (2009)").mkdir(parents=True, exist_ok=True)
+
+    fake_plex_shows = [
+        {"title": "Parks and Recreation", "year": 2009, "section_title": "TV Shows", "rating_key": "7806"},
+        {"title": "Community", "year": 2009, "section_title": "TV Shows", "rating_key": "11085"},
+    ]
+
+    fake_parks = {
+        "id": 8592,
+        "title": "Parks and Recreation",
+        "year": 2009,
+        "episodes": [{"season": 1, "episode": 1, "title": "Pilot", "runtime": 22}],
+    }
+
+    fake_plex_svc = AsyncMock()
+    fake_plex_svc.list_tv_shows = AsyncMock(return_value=fake_plex_shows)
+    fake_plex_svc.check_shows_ordering = AsyncMock(return_value={})
+    organizer = FileOrganizer(media_dir=tmp_path, plex_url="http://plex.local:32400", plex_token="tok")
+
+    with (
+        patch.object(api_main, "job_store", store),
+        patch.object(api_main.settings, "media_dir", tmp_path),
+        patch.object(api_main, "file_organizer", organizer),
+        patch.object(api_main, "plex_ordering_service", fake_plex_svc),
+        patch.object(api_main.metadata_fetcher, "search_show", new=AsyncMock(return_value=fake_parks)),
+    ):
+        res_list = client.get("/api/staging/series-progress/library-shows")
+        assert res_list.status_code == 200
+        items = res_list.json()
+        assert [i["title"] for i in items] == ["Community", "Parks and Recreation", "Seinfeld"]
+        assert all(i["already_tracked"] is False for i in items)
+
+        res_track = client.post(
+            "/api/staging/series-progress/track",
+            json={"show_title": "Parks and Recreation", "year": 2009},
+        )
+        assert res_track.status_code == 200
+        assert res_track.json()["show_title"] == "Parks and Recreation"
+
+        res_list2 = client.get("/api/staging/series-progress/library-shows")
+        by_title = {i["title"]: i for i in res_list2.json()}
+        assert by_title["Parks and Recreation"]["already_tracked"] is True
+        assert by_title["Community"]["already_tracked"] is False
+
+        res_prog = client.get("/api/staging/series-progress")
+        assert res_prog.status_code == 200
+        prog = res_prog.json()
+        assert len(prog) == 1
+        assert prog[0]["show_title"] == "Parks and Recreation"
+        assert prog[0]["can_dismiss"] is True

@@ -253,6 +253,41 @@ class PlexOrderingService:
         self._show_prefs_cache[ck] = (now, result)
         return result
 
+    async def list_tv_shows(
+        self,
+        plex_url: str,
+        plex_token: str,
+    ) -> list[dict]:
+        """Returns deduplicated TV shows across all Plex TV library sections (uses TTL cache)."""
+        clean_url = (plex_url or "").strip().rstrip("/")
+        clean_token = clean_plex_token(plex_token)
+        if not clean_url or not clean_token:
+            return []
+        try:
+            async with self._client() as client:
+                sections = await self._get_tv_sections(client, clean_url, clean_token)
+        except Exception as exc:
+            logger.warning("Failed to list Plex TV shows at %s: %s", clean_url, exc)
+            return []
+
+        seen: set[str] = set()
+        shows: list[dict] = []
+        for sec in sections:
+            sec_title = sec.get("title") or "TV Shows"
+            for sh in sec.get("shows", []):
+                norm = sh.get("norm") or normalize_show_title(sh.get("title"))
+                if not norm or norm in seen:
+                    continue
+                seen.add(norm)
+                shows.append({
+                    "title": sh["title"],
+                    "year": sh.get("year"),
+                    "section_title": sec_title,
+                    "rating_key": sh.get("rating_key"),
+                })
+        shows.sort(key=lambda item: (item["title"] or "").lower())
+        return shows
+
     async def check_shows_ordering(
         self,
         plex_url: str,

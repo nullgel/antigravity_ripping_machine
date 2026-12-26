@@ -149,7 +149,7 @@ function getSeasonMarkerStyle(season) {
   };
 }
 
-export default function SeriesProgressCard({ seriesList, onRefreshSeriesProgress }) {
+export default function SeriesProgressCard({ seriesList, onRefreshSeriesProgress, onDismissSeries }) {
   const [expandedByShow, setExpandedByShow] = useState({});
   const [seasonFilterByShow, setSeasonFilterByShow] = useState({});
   const [showUnreleasedByShow, setShowUnreleasedByShow] = useState({});
@@ -240,6 +240,16 @@ export default function SeriesProgressCard({ seriesList, onRefreshSeriesProgress
       await onRefreshSeriesProgress?.();
     } catch (err) {
       console.error('Failed to update Plex ordering:', err);
+    } finally {
+      setBusyByShow(prev => ({ ...prev, [showTitle]: null }));
+    }
+  };
+
+  const handleDismiss = async (showTitle) => {
+    if (!onDismissSeries) return;
+    setBusyByShow(prev => ({ ...prev, [showTitle]: 'dismiss' }));
+    try {
+      await onDismissSeries(showTitle);
     } finally {
       setBusyByShow(prev => ({ ...prev, [showTitle]: null }));
     }
@@ -352,14 +362,16 @@ export default function SeriesProgressCard({ seriesList, onRefreshSeriesProgress
                           {series.library_episodes} In Plex
                         </button>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => toggleTarget(showTitle, 'staged')}
-                        className={`pill-emerald cursor-pointer transition ${expandedTarget === 'staged' ? 'ring-1 ring-emerald-400/70 brightness-110' : 'hover:brightness-110'}`}
-                        title="Inspect all staged episodes across tracked disc seasons"
-                      >
-                        {series.staged_episodes} Staged
-                      </button>
+                      {(series.staged_episodes || 0) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => toggleTarget(showTitle, 'staged')}
+                          className={`pill-emerald cursor-pointer transition ${expandedTarget === 'staged' ? 'ring-1 ring-emerald-400/70 brightness-110' : 'hover:brightness-110'}`}
+                          title="Inspect all staged episodes across tracked disc seasons"
+                        >
+                          {series.staged_episodes} Staged
+                        </button>
+                      )}
                       {series.duplicate_episodes > 0 && (
                         <button
                           type="button"
@@ -459,6 +471,17 @@ export default function SeriesProgressCard({ seriesList, onRefreshSeriesProgress
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${isChecking ? 'animate-spin' : ''}`} />
                   </button>
+                  {(series.staged_episodes || 0) === 0 && onDismissSeries && (
+                    <button
+                      type="button"
+                      onClick={() => handleDismiss(showTitle)}
+                      disabled={busyByShow[showTitle] === 'dismiss'}
+                      className="p-1.5 rounded-lg border border-slate-700/70 bg-slate-800/60 text-slate-400 hover:text-white hover:border-slate-500 transition cursor-pointer disabled:opacity-60"
+                      title={`Close tracker for ${showTitle}`}
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
 

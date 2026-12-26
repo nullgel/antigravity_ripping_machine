@@ -92,6 +92,12 @@ export const overrideDiscReleaseApi = (payload) =>
   postJson('/api/staging/series-progress/disc-release/override', payload);
 export const refreshDiscReleaseApi = (payload) =>
   postJson('/api/staging/series-progress/disc-release/refresh', payload);
+export const getLibraryShowsForTrackerApi = () =>
+  fetch('/api/staging/series-progress/library-shows');
+export const trackSeriesProgressApi = (showTitle, year = null) =>
+  postJson('/api/staging/series-progress/track', { show_title: showTitle, year });
+export const dismissSeriesProgressApi = (showTitle) =>
+  postJson('/api/staging/series-progress/dismiss', { show_title: showTitle });
 export const updateDriveOrderApi = (order) =>
   postJson('/api/drives/order', { order });
 export const updatePlexShowOrderingApi = (payload) =>

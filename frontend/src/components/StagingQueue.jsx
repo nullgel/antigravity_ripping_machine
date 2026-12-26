@@ -8,8 +8,10 @@ import PlexOrderingModal from './staging/PlexOrderingModal';
 import AiMatchAllModal from './staging/AiMatchAllModal';
 import CatalogMatchAllModal from './staging/CatalogMatchAllModal';
 import SeriesProgressCard from './staging/SeriesProgressCard';
+import TrackShowPicker from './staging/TrackShowPicker';
 import StagingDiscGroup from './staging/StagingDiscGroup';
 import TrackPreviewModal from './staging/TrackPreviewModal';
+import { dismissSeriesProgressApi } from '../api/agrmApi';
 import { formatFileSize } from '../utils/formatters';
 import {
   sanitizeFilename,
@@ -103,10 +105,6 @@ export default function StagingQueue({
   }, []);
 
   useEffect(() => {
-    if (!tvSignature) {
-      setSeriesProgress([]);
-      return;
-    }
     const controller = new AbortController();
     const timer = setTimeout(() => {
       fetchSeriesProgress(controller.signal);
@@ -117,6 +115,17 @@ export default function StagingQueue({
       controller.abort();
     };
   }, [tvSignature, fetchSeriesProgress]);
+
+  const handleDismissSeries = useCallback(async (showTitle) => {
+    try {
+      const res = await dismissSeriesProgressApi(showTitle);
+      if (res.ok) {
+        await fetchSeriesProgress();
+      }
+    } catch (err) {
+      console.error('Failed to dismiss tracked series:', err);
+    }
+  }, [fetchSeriesProgress]);
 
   const hasCheckingDiscRelease = useMemo(
     () => (seriesProgress || []).some(item => item?.disc_release?.status === 'checking'),
@@ -171,8 +180,14 @@ export default function StagingQueue({
               <p className="text-xs text-slate-400">Staged tracks ready for Plex library export</p>
             </div>
           </div>
+          <TrackShowPicker onTracked={() => fetchSeriesProgress()} />
         </div>
-        <div className="py-12 text-center">
+        <SeriesProgressCard
+          seriesList={seriesProgress}
+          onRefreshSeriesProgress={() => fetchSeriesProgress()}
+          onDismissSeries={handleDismissSeries}
+        />
+        <div className={seriesProgress.length > 0 ? 'py-8 text-center' : 'py-12 text-center'}>
           <MovieTicketIcon className="w-12 h-12 text-slate-600 mx-auto mb-3" />
           <h3 className="text-slate-300 font-medium text-base">Staging Queue is Empty</h3>
           <p className="text-xs text-slate-500 max-w-sm mx-auto mt-1">
@@ -572,7 +587,8 @@ export default function StagingQueue({
           </div>
         </div>
 
-        <div className="flex items-center space-x-2.5">
+        <div className="flex items-center space-x-2.5 flex-wrap gap-y-2">
+          <TrackShowPicker onTracked={() => fetchSeriesProgress()} />
           {onRevertAiMatch && revertableCount > 0 && (
             <button
               type="button"
@@ -748,6 +764,7 @@ export default function StagingQueue({
       <SeriesProgressCard
         seriesList={seriesProgress}
         onRefreshSeriesProgress={() => fetchSeriesProgress()}
+        onDismissSeries={handleDismissSeries}
       />
 
       {/* Discs Groups Enclosed Inside the Queue Container */}
