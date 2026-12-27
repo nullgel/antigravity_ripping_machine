@@ -1394,5 +1394,43 @@ async def test_disc_collision_reconciliation_and_explicit_season_scoping(tmp_pat
             await db.commit()
 
 
+def test_detect_disc_assignment_anomalies_flags_edge_sequence_outlier_not_disc1_consecutive():
+    from backend.services.reidentifier import _detect_disc_assignment_anomalies
+
+    catalog = [
+        {"season": 6, "episode": e, "title": f"Ep {e}", "runtime": 28}
+        for e in range(1, 14)
+    ]
+
+    # Disc 2 edge outlier: Track #1 misidentified as S06E01 before S06E09..E13 (no collision, no inversion)
+    disc2_tracks = [
+        {"id": f"d2_t{i}", "track_index": i, "raw_filename": f"title_t0{i}.mkv", "duration_seconds": 1650}
+        for i in range(6)
+    ]
+    disc2_results = [
+        IdentificationResult(track_id=f"d2_t{i}", show_title="Community", season=6, episode=ep, episode_title=f"Ep {ep}", confidence=0.99)
+        for i, ep in enumerate([1, 9, 10, 11, 12, 13])
+    ]
+    disc2_anomalies = _detect_disc_assignment_anomalies(disc2_results, disc2_tracks, catalog, 6)
+    assert any(
+        "Sequence outlier" in a and "Track #1" in a and "S06E08" in a
+        for a in disc2_anomalies
+    ), f"Expected sequence outlier suggesting S06E08, got: {disc2_anomalies}"
+
+    # Disc 1 out-of-order consecutive block: E03..E07, E01, E02 should NOT emit a Sequence outlier
+    disc1_tracks = [
+        {"id": f"d1_t{i}", "track_index": i, "raw_filename": f"title_t0{i}.mkv", "duration_seconds": 1650}
+        for i in range(7)
+    ]
+    disc1_results = [
+        IdentificationResult(track_id=f"d1_t{i}", show_title="Community", season=6, episode=ep, episode_title=f"Ep {ep}", confidence=0.99)
+        for i, ep in enumerate([3, 4, 5, 6, 7, 1, 2])
+    ]
+    disc1_anomalies = _detect_disc_assignment_anomalies(disc1_results, disc1_tracks, catalog, 6)
+    assert not any("Sequence outlier" in a for a in disc1_anomalies), (
+        f"Unexpected Sequence outlier on consecutive Disc 1: {disc1_anomalies}"
+    )
+
+
 
 

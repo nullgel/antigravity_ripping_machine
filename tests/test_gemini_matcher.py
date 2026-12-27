@@ -531,6 +531,87 @@ async def test_reconcile_disc_assignments_resolves_collision_and_handles_failure
     assert [r.episode for r in fallback] == [1, 2, 4, 4, 5]
 
 
+@pytest.mark.asyncio
+async def test_reconcile_disc_assignments_attaches_visual_frames_only_for_suspect_outlier(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    outlier_frame = tmp_path / "t1_frame.jpg"
+    outlier_frame.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 200)
+    normal_frame = tmp_path / "t2_frame.jpg"
+    normal_frame.write_bytes(b"\xff\xd8\xff\xe0" + b"1" * 200)
+
+    matcher = GeminiMatcher(api_key="")
+    matcher.api_key = "test-key"
+    matcher.model_name = "gemini-4-hydrogen"
+    matcher.client = MagicMock()
+
+    matcher.client.models.generate_content.return_value = SimpleNamespace(
+        text=(
+            '{"assignments": ['
+            '{"track_id": "t1", "season": 6, "episode": 8, "episode_title": "Intro to Recycled Cinema", "confidence": 0.98, "reasoning": "Attached frames show Chief Starr sci-fi movie, not Ladders."},'
+            '{"track_id": "t2", "season": 6, "episode": 9, "episode_title": "Grifting 101", "confidence": 0.99, "reasoning": "Verified S06E09"},'
+            '{"track_id": "t3", "season": 6, "episode": 10, "episode_title": "Basic RV Repair and Palmistry", "confidence": 0.99, "reasoning": "Verified S06E10"},'
+            '{"track_id": "t4", "season": 6, "episode": 11, "episode_title": "Modern Espionage", "confidence": 1.0, "reasoning": "Verified S06E11"},'
+            '{"track_id": "t5", "season": 6, "episode": 12, "episode_title": "Wedding Videography", "confidence": 0.99, "reasoning": "Verified S06E12"},'
+            '{"track_id": "t6", "season": 6, "episode": 13, "episode_title": "Emotional Consequences of Broadcast Television", "confidence": 0.99, "reasoning": "Verified S06E13"}'
+            ']}'
+        )
+    )
+
+    tracks_in = [
+        {"track_id": "t1", "track_index": 0, "duration_seconds": 1703, "raw_filename": "title_t00.mkv", "subtitles_sample": "", "title_card_images": [outlier_frame]},
+        {"track_id": "t2", "track_index": 1, "duration_seconds": 1728, "raw_filename": "title_t01.mkv", "subtitles_sample": "", "title_card_images": [normal_frame]},
+        {"track_id": "t3", "track_index": 2, "duration_seconds": 1569, "raw_filename": "title_t02.mkv", "subtitles_sample": "", "title_card_images": [normal_frame]},
+        {"track_id": "t4", "track_index": 3, "duration_seconds": 1712, "raw_filename": "title_t03.mkv", "subtitles_sample": "", "title_card_images": [normal_frame]},
+        {"track_id": "t5", "track_index": 4, "duration_seconds": 1569, "raw_filename": "title_t04.mkv", "subtitles_sample": "", "title_card_images": [normal_frame]},
+        {"track_id": "t6", "track_index": 5, "duration_seconds": 1636, "raw_filename": "title_t05.mkv", "subtitles_sample": "", "title_card_images": [normal_frame]},
+    ]
+    initial = [
+        IdentificationResult(track_id="t1", show_title="Community", season=6, episode=1, episode_title="Ladders", confidence=0.99, reasoning="Frisbees callback"),
+        IdentificationResult(track_id="t2", show_title="Community", season=6, episode=9, episode_title="Grifting 101", confidence=0.99, reasoning="S06E09"),
+        IdentificationResult(track_id="t3", show_title="Community", season=6, episode=10, episode_title="Basic RV Repair and Palmistry", confidence=0.99, reasoning="S06E10"),
+        IdentificationResult(track_id="t4", show_title="Community", season=6, episode=11, episode_title="Modern Espionage", confidence=1.0, reasoning="S06E11"),
+        IdentificationResult(track_id="t5", show_title="Community", season=6, episode=12, episode_title="Wedding Videography", confidence=0.99, reasoning="S06E12"),
+        IdentificationResult(track_id="t6", show_title="Community", season=6, episode=13, episode_title="Emotional Consequences of Broadcast Television", confidence=0.99, reasoning="S06E13"),
+    ]
+    catalog = [
+        {"season": 6, "episode": e, "title": t, "runtime": 28}
+        for e, t in [
+            (1, "Ladders"),
+            (8, "Intro to Recycled Cinema"),
+            (9, "Grifting 101"),
+            (10, "Basic RV Repair and Palmistry"),
+            (11, "Modern Espionage"),
+            (12, "Wedding Videography"),
+            (13, "Emotional Consequences of Broadcast Television"),
+        ]
+    ]
+
+    reconciled = await matcher.reconcile_disc_assignments(
+        show_hint="Community",
+        season_hint=6,
+        disc_label="Community",
+        tracks=tracks_in,
+        initial_results=initial,
+        canonical_episodes=catalog,
+        anomalies=["Sequence outlier: Track #1 (title_t00.mkv) assigned to S06E01 jumps 8 episodes from the disc cluster S06E09-E13"],
+    )
+
+    assert [r.episode for r in reconciled] == [8, 9, 10, 11, 12, 13]
+    call_contents = matcher.client.models.generate_content.call_args.kwargs["contents"]
+    assert isinstance(call_contents, list)
+    # Prompt + suspect header + exactly 1 image Part (for t1 only, NOT t2..t6)
+    assert len(call_contents) == 3
+    assert "VISUAL VERIFICATION:" in call_contents[0]
+    assert "track_id='t1'" in call_contents[1]
+    assert "Track #1" in call_contents[1]
+    assert "track_id='t2'" not in call_contents[1]
+    assert hasattr(call_contents[2], "inline_data")
+    assert call_contents[2].inline_data.data == outlier_frame.read_bytes()
+
+
+
 
 
 

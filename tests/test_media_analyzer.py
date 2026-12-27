@@ -210,3 +210,114 @@ async def test_extract_bitmap_subtitles_skips_forced_track_and_selects_full_dial
     assert len(seen_ffmpeg_cmds) == 14
     assert all("[0:3]overlay=eof_action=pass" in " ".join(c) for c in seen_ffmpeg_cmds)
     assert len(text.splitlines()) == 14
+
+
+@pytest.mark.asyncio
+async def test_extract_bitmap_subtitles_uses_bounded_read_intervals_and_filters_na_clear_packets(tmp_path):
+    ma = MediaAnalyzer()
+    ma.has_tesseract = True
+    vid = tmp_path / "bluray_pgs.mkv"
+    vid.write_bytes(b"0")
+
+    probe_data = {
+        "format": {"duration": "1800.0"},
+        "streams": [
+            {"index": 2, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "eng"}},
+        ],
+    }
+
+    # Mix of empty PGS clear packets (N/A) and real timed dialogue packets
+    packet_csv = "\n".join([
+        "61.0,N/A",
+        "61.3,2.1",
+        "70.0,N/A",
+        "70.2,1.9",
+        "120.0,N/A",
+        "120.4,2.3",
+        "820.0,N/A",
+        "820.5,2.0",
+        "900.0,N/A",
+        "900.4,1.8",
+    ]).encode("utf-8")
+
+    ffprobe_cmds = []
+    ffmpeg_cmds = []
+
+    async def _fake_exec(*cmd, **kwargs):
+        proc = MagicMock()
+        proc.returncode = 0
+        exe = os.path.basename(cmd[0])
+        if "ffprobe" in exe:
+            ffprobe_cmds.append(list(cmd))
+            proc.communicate = AsyncMock(return_value=(packet_csv, b""))
+        elif "tesseract" in exe:
+            img_name = os.path.basename(cmd[1])
+            proc.communicate = AsyncMock(return_value=(f"PGS line {img_name}".encode("utf-8"), b""))
+        else:
+            ffmpeg_cmds.append(list(cmd))
+            out_img = cmd[-1]
+            with open(out_img, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + b"0" * 300)
+            proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    with patch.object(ma, "probe", new=AsyncMock(return_value=probe_data)), \
+         patch("asyncio.create_subprocess_exec", side_effect=_fake_exec):
+        text = await ma.extract_subtitles_sample(vid, max_duration_sec=300)
+
+    assert len(ffprobe_cmds) == 1
+    ri_idx = ffprobe_cmds[0].index("-read_intervals")
+    assert ffprobe_cmds[0][ri_idx + 1] == "60%+300,810%+300"
+    # Only the 5 timed dialogue packets were OCR'd; all N/A clear packets were skipped
+    assert len(ffmpeg_cmds) == 5
+    joined_ffmpeg = "\n".join(" ".join(c) for c in ffmpeg_cmds)
+    assert "start=61.000" not in joined_ffmpeg
+    assert "start=61.6" in joined_ffmpeg
+    assert "color=c=black:s=1920x1080:r=5:d=3" in joined_ffmpeg
+    assert len(text.splitlines()) == 5
+
+
+@pytest.mark.asyncio
+async def test_extract_bitmap_subtitles_falls_back_to_secondary_interval_and_na_packets(tmp_path):
+    ma = MediaAnalyzer()
+    ma.has_tesseract = True
+    vid = tmp_path / "bluray_pgs_sparse.mkv"
+    vid.write_bytes(b"0")
+
+    probe_data = {
+        "format": {"duration": "1800.0"},
+        "streams": [
+            {"index": 2, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "eng"}},
+        ],
+    }
+
+    primary_csv = b"65.0,N/A\n72.0,N/A\n"
+    secondary_csv = b"1310.0,N/A\n1325.0,N/A\n1340.0,N/A\n"
+    seen_intervals = []
+
+    async def _fake_exec(*cmd, **kwargs):
+        proc = MagicMock()
+        proc.returncode = 0
+        exe = os.path.basename(cmd[0])
+        if "ffprobe" in exe:
+            ri = cmd[cmd.index("-read_intervals") + 1]
+            seen_intervals.append(ri)
+            payload = primary_csv if len(seen_intervals) == 1 else secondary_csv
+            proc.communicate = AsyncMock(return_value=(payload, b""))
+        elif "tesseract" in exe:
+            img_name = os.path.basename(cmd[1])
+            proc.communicate = AsyncMock(return_value=(f"Fallback {img_name}".encode("utf-8"), b""))
+        else:
+            out_img = cmd[-1]
+            with open(out_img, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + b"0" * 300)
+            proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    with patch.object(ma, "probe", new=AsyncMock(return_value=probe_data)), \
+         patch("asyncio.create_subprocess_exec", side_effect=_fake_exec):
+        text = await ma.extract_subtitles_sample(vid, max_duration_sec=300)
+
+    assert seen_intervals == ["60%+300,810%+300", "0%+300,1296%+240"]
+    assert len(text.splitlines()) == 5
+

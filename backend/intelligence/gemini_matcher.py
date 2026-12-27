@@ -195,7 +195,7 @@ INSTRUCTIONS:
    - IMPORTANT RECAP GUARD: Multi-part episodes often open with a 30-60s "Previously on..." recap of the prior part. Rely on later main-body frames (2-7m+) and post-opening dialogue rather than opening recap lines.
    - IMPORTANT FILENAME GUARD: Never trust SxxEyy numbers from filenames — split segments and DVD rips often carry arbitrary pre-match placeholder numbers. Rely strictly on title cards, opening credits, visual scenes, and subtitle dialogue.
    - NO-SUBTITLE / LOW-CLUE GUARD: If subtitles are unavailable, examine the early title-card frames carefully for episode title text and distinctive visual props/settings rather than guessing by process of elimination.
-   - DVD TRACK ORDER TIEBREAKER: Commercial TV DVDs usually (though not always) store episodes in consecutive order on each disc. Never override clear dialogue or title-card evidence with track order, but use neighboring claimed tracks as a tiebreaker if a track's plot clues are sparse or ambiguous.
+   - DVD TRACK ORDER TIEBREAKER: Commercial TV DVDs usually (though not always) store episodes in consecutive order on each disc. Never override clear dialogue or title-card evidence with track order, but use neighboring claimed tracks as a tiebreaker if a track's plot clues are sparse or ambiguous. Note: Track #1 on a multi-disc set is simply the first track on THIS disc (e.g., E07 or E08 on Disc 2), NOT necessarily Episode 1 of the season.
 2. Determine whether this track is a Feature Film / Standalone Movie ('media_type': 'movie') or a Television Series Episode ('media_type': 'tv').
    - Standalone Movies (e.g. Close Encounters, Star Wars, Matrix, films):
      * Set "media_type": "movie"
@@ -938,6 +938,80 @@ INSTRUCTIONS:
             lib_lines = "\n".join(f"- {item}" for item in already_in_library)
             library_block = f"\nEPISODES ALREADY IN USER'S PLEX LIBRARY OR STAGING:\n{lib_lines}\n"
 
+        # Prioritize up to 4 suspect tracks for direct visual frame verification
+        tv_paired: list[tuple[int, dict, IdentificationResult, int, int, str, str]] = []
+        for tidx, t_in, res in paired:
+            if getattr(res, "media_type", "tv") == "movie" or getattr(res, "episode", None) is None:
+                continue
+            tid = str(getattr(res, "track_id", None) or t_in.get("track_id") or t_in.get("id") or f"idx_{tidx}")
+            s_num = int(getattr(res, "season", None) or season_hint or 1)
+            ep_num = int(res.episode)
+            cur_tag = f"S{s_num:02d}E{ep_num:02d}"
+            if getattr(res, "second_episode", None) is not None:
+                cur_tag += f"-E{int(res.second_episode):02d}"
+            tv_paired.append((tidx, t_in, res, s_num, ep_num, tid, cur_tag))
+
+        suspect_order: list[str] = []
+        suspect_seen: set[str] = set()
+
+        def _mark_suspect(tid_val: str) -> None:
+            if tid_val and tid_val not in suspect_seen:
+                suspect_seen.add(tid_val)
+                suspect_order.append(tid_val)
+
+        # 1) Sequence-jump outliers on single-season discs
+        if len({item[3] for item in tv_paired}) == 1 and len(tv_paired) >= 3:
+            for item in tv_paired:
+                others = [o for o in tv_paired if o is not item]
+                other_eps: set[int] = set()
+                for o in others:
+                    other_eps.add(o[4])
+                    if getattr(o[2], "second_episode", None) is not None:
+                        other_eps.add(int(o[2].second_episode))
+                if len(others) < 2 or not other_eps:
+                    continue
+                o_min, o_max = min(other_eps), max(other_eps)
+                e_ep = item[4]
+                dist = (o_min - e_ep) if e_ep < o_min else ((e_ep - o_max) if e_ep > o_max else 0)
+                if dist >= 3 and (o_max - o_min) <= len(other_eps) + 2:
+                    _mark_suspect(item[5])
+
+        # 2) Duplicate episode collisions
+        ep_counts: dict[tuple[int, int], int] = {}
+        for item in tv_paired:
+            ep_counts[(item[3], item[4])] = ep_counts.get((item[3], item[4]), 0) + 1
+        for item in tv_paired:
+            if ep_counts.get((item[3], item[4]), 0) >= 2:
+                _mark_suspect(item[5])
+
+        # 3) Tracks explicitly referenced in anomaly strings
+        anomaly_texts = [str(a) for a in (anomalies or []) if a]
+        if anomaly_texts:
+            for tidx, t_in, res, _s, _e, tid, _tag in tv_paired:
+                track_marker = f"Track #{tidx + 1}"
+                if any(track_marker in txt or tid in txt for txt in anomaly_texts):
+                    _mark_suspect(tid)
+
+        tv_by_tid = {item[5]: item for item in tv_paired}
+        suspect_visuals: list[tuple[str, int, str, str, list[dict[str, Any]]]] = []
+        for tid in suspect_order[:4]:
+            tidx, t_in, res, _s, _e, _tid, cur_tag = tv_by_tid[tid]
+            img_paths: list[Any] = list(t_in.get("title_card_images") or [])
+            if not img_paths and t_in.get("thumbnail_path"):
+                img_paths = [t_in["thumbnail_path"]]
+            if not img_paths:
+                continue
+            img_parts = self._load_image_parts(img_paths, max_images=4)
+            if img_parts:
+                suspect_visuals.append((tid, tidx, cur_tag, str(getattr(res, "episode_title", "") or ""), img_parts))
+
+        visual_note = (
+            "\nVISUAL VERIFICATION: Direct video frames for the suspect track(s) are attached below after this prompt. "
+            "Inspect those attached frames directly against the candidate episode plots instead of blindly trusting the initial reasoning summary.\n"
+            if suspect_visuals
+            else ""
+        )
+
         prompt = f"""
 You are auditing and reconciling ALL ripped tracks on a single TV DVD/Blu-ray disc as a complete set for Plex.
 
@@ -945,7 +1019,7 @@ DISC CONTEXT:
 - Series: {show_hint}
 - Disc Label: {disc_label}
 - Season Hint: {season_hint if season_hint is not None else 'Auto / Unknown'}
-{anomaly_block}{library_block}
+{anomaly_block}{library_block}{visual_note}
 CANONICAL EPISODE CATALOG:
 {canon_text}
 
@@ -958,8 +1032,9 @@ RECONCILIATION INSTRUCTIONS:
 3. Watch carefully for:
    - Serialized arc overlap where Episode k introduces/pitches an event or visits a location that gives Episode k+1 its title (check which track matches the full plot of Episode k vs Episode k+1).
    - Off-by-one cascades where one early collision shifted subsequent tracks by +1 or -1.
+   - Edge/sequence-jump outliers & callback props: Track #1 on Disc 2/3 of a multi-disc set is NOT Episode 1 of the season. If 4-5 tracks form a tight consecutive block (e.g., E09-E13) while one track jumped 3+ episodes away (e.g., E01 while E08 is missing), re-verify that suspect track's attached visual frames directly against the missing adjacent episode (e.g., E08) and watch for recurring callback props/gags from earlier episodes.
    - Sequence outliers where most tracks on the disc are unowned consecutive episodes from one season, while a single track was assigned to an episode already in Plex/staging or breaking the sequence (e.g., E03 -> E17 -> E05): carefully re-evaluate that track against the missing slot at its position.
-   - Clues in the track's dialogue excerpt AND initial reasoning (visual frame descriptions from per-track matching are summarized there!).
+   - Clues in the track's dialogue excerpt, initial reasoning, and any attached suspect-track visual frames (when present, trust the actual attached frames over a potentially mistaken initial reasoning summary!).
 4. Preserve tracks that are already correct, genuine extras (`"episode": null`), or movies unchanged. Return an assignment entry for EVERY `track_id` listed above.
 5. Output ONLY valid JSON matching this schema:
 {{
@@ -981,6 +1056,17 @@ RECONCILIATION INSTRUCTIONS:
         try:
             response_text = ""
             if self.client:
+                contents: list[Any] = [prompt]
+                if suspect_visuals:
+                    from google.genai import types
+                    for tid, tidx, cur_tag, ep_title, img_parts in suspect_visuals:
+                        contents.append(
+                            f"\nVISUAL FRAMES FOR SUSPECT TRACK track_id='{tid}' "
+                            f"(Track #{tidx + 1}, initially matched as {cur_tag} '{ep_title}'):"
+                        )
+                        for img in img_parts:
+                            contents.append(types.Part.from_bytes(data=img["data"], mime_type=img["mime_type"]))
+
                 models_to_try = [self.model_name]
                 alt_model = "gemini-3.8-flash" if "3.8" not in self.model_name else "gemini-3.6-flash"
                 if alt_model not in models_to_try:
@@ -993,7 +1079,7 @@ RECONCILIATION INSTRUCTIONS:
                             asyncio.to_thread(
                                 self.client.models.generate_content,
                                 model=mod,
-                                contents=[prompt],
+                                contents=contents,
                                 config={
                                     "response_mime_type": "application/json",
                                     "thinking_config": {"thinking_budget": 2048},
@@ -1012,8 +1098,16 @@ RECONCILIATION INSTRUCTIONS:
                 else:
                     raise last_err or RuntimeError("All Gemini models failed during disc reconciliation")
             elif hasattr(self, "legacy_model"):
+                legacy_contents: list[Any] = [prompt]
+                for tid, tidx, cur_tag, ep_title, img_parts in suspect_visuals:
+                    legacy_contents.append(
+                        f"\nVISUAL FRAMES FOR SUSPECT TRACK track_id='{tid}' "
+                        f"(Track #{tidx + 1}, initially matched as {cur_tag} '{ep_title}'):"
+                    )
+                    for img in img_parts:
+                        legacy_contents.append({"mime_type": img["mime_type"], "data": img["data"]})
                 res = await asyncio.wait_for(
-                    asyncio.to_thread(self.legacy_model.generate_content, [prompt]),
+                    asyncio.to_thread(self.legacy_model.generate_content, legacy_contents),
                     timeout=45.0,
                 )
                 response_text = (getattr(res, "text", None) or "").strip()

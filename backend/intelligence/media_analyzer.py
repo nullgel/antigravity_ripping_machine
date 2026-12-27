@@ -585,21 +585,22 @@ class MediaAnalyzer:
                 except (TypeError, ValueError):
                     duration_sec = 0
 
-        async def _probe_stream_packets(rel_idx: int) -> list[tuple[float, float]]:
+        async def _run_packet_probe(rel_idx: int, read_intervals: Optional[str]) -> list[tuple[float, float]]:
             proc_probe: Optional[asyncio.subprocess.Process] = None
             try:
-                cmd_probe = [
-                    self.ffprobe_bin,
-                    "-v", "error",
+                cmd_probe = [self.ffprobe_bin, "-v", "error"]
+                if read_intervals:
+                    cmd_probe.extend(["-read_intervals", read_intervals])
+                cmd_probe.extend([
                     "-select_streams", f"s:{rel_idx}",
                     "-show_entries", "packet=pts_time,duration_time",
                     "-of", "csv=p=0",
                     str(video_path),
-                ]
+                ])
                 proc_probe = await asyncio.create_subprocess_exec(
                     *cmd_probe, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
                 )
-                stdout, _ = await asyncio.wait_for(proc_probe.communicate(), timeout=6.0)
+                stdout, _ = await asyncio.wait_for(proc_probe.communicate(), timeout=12.0)
                 packet_lines = [l.strip() for l in stdout.decode("utf-8", errors="ignore").splitlines() if l.strip()]
             except Exception as e:
                 logger.debug("Bitmap subtitle packet probe failed or timed out: %s", e)
@@ -611,7 +612,8 @@ class MediaAnalyzer:
                         pass
                 return []
 
-            pkts: list[tuple[float, float]] = []
+            timed_pkts: list[tuple[float, float]] = []
+            fallback_pkts: list[tuple[float, float]] = []
             for line in packet_lines:
                 parts = line.split(",")
                 if len(parts) < 2:
@@ -623,10 +625,30 @@ class MediaAnalyzer:
                 try:
                     dur = float(parts[1])
                 except ValueError:
-                    dur = 1.5
+                    fallback_pkts.append((pts, 1.5))
+                    continue
                 if dur >= 0.8:
-                    pkts.append((pts, dur))
-            return pkts
+                    timed_pkts.append((pts, dur))
+            # Prefer packets with explicit duration to skip empty Blu-ray PGS clear packets (duration=N/A)
+            return timed_pkts if timed_pkts else fallback_pkts
+
+        async def _probe_stream_packets(rel_idx: int) -> list[tuple[float, float]]:
+            if duration_sec >= 600:
+                mid_start = max(420, int(duration_sec * 0.45))
+                primary = await _run_packet_probe(rel_idx, f"60%+300,{mid_start}%+300")
+                if len(primary) >= 4:
+                    return primary
+                late_start = max(300, int(duration_sec * 0.72))
+                secondary = await _run_packet_probe(rel_idx, f"0%+300,{late_start}%+240")
+                if not secondary:
+                    return primary
+                dedup: dict[tuple[float, float], tuple[float, float]] = {}
+                for pts, dur in primary + secondary:
+                    dedup[(round(pts, 2), round(dur, 2))] = (pts, dur)
+                return sorted(dedup.values(), key=lambda x: x[0])
+            if duration_sec > 0:
+                return await _run_packet_probe(rel_idx, "0%+360")
+            return await _run_packet_probe(rel_idx, None)
 
         candidates_to_probe: list[Optional[dict]] = list(ordered_candidates) if ordered_candidates else [None]
         best_choice: Optional[tuple[Optional[dict], int, Optional[int], list[tuple[float, float]]]] = None

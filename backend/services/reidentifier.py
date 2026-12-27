@@ -938,6 +938,43 @@ def _detect_disc_assignment_anomalies(
                     f"Interior gap between S{s_only:02d}E{min_ep:02d} and S{s_only:02d}E{max_ep:02d}: missing {gap_str}"
                 )
 
+        # Single-track sequence-jump outlier detection (e.g., Track #1 misidentified as E01 before E09-E13 cluster)
+        for entry in ordered:
+            others = [o for o in ordered if o is not entry]
+            if len(others) < 2:
+                continue
+            other_eps = {o["episode"] for o in others}
+            other_eps.update(o["second_episode"] for o in others if o["second_episode"] is not None)
+            if not other_eps:
+                continue
+            o_min, o_max = min(other_eps), max(other_eps)
+            e_ep = entry["episode"]
+            dist = (o_min - e_ep) if e_ep < o_min else ((e_ep - o_max) if e_ep > o_max else 0)
+            if dist >= 3 and (o_max - o_min) <= len(other_eps) + 2:
+                suggested: list[int] = []
+                if cat_set:
+                    adj_slot = (o_min - 1) if e_ep < o_min else (o_max + 1)
+                    if (
+                        adj_slot in cat_set
+                        and adj_slot not in other_eps
+                        and (not owned_eps or (s_only, adj_slot) not in owned_eps)
+                    ):
+                        suggested.append(adj_slot)
+                    for gap_ep in sorted(cat_set):
+                        if o_min < gap_ep < o_max and gap_ep not in other_eps and gap_ep not in suggested:
+                            if not owned_eps or (s_only, gap_ep) not in owned_eps:
+                                suggested.append(gap_ep)
+                slot_hint = (
+                    " (likely missing adjacent slot: " + ", ".join(f"S{s_only:02d}E{s:02d}" for s in suggested) + ")"
+                    if suggested
+                    else ""
+                )
+                anomalies.append(
+                    f"Sequence outlier: Track #{entry['track_index'] + 1} ({entry['raw_filename']}) "
+                    f"assigned to S{s_only:02d}E{e_ep:02d} jumps {dist} episodes from the disc cluster "
+                    f"S{s_only:02d}E{o_min:02d}-E{o_max:02d}{slot_hint}"
+                )
+
     if owned_eps:
         def _entry_is_owned(entry: dict) -> bool:
             if (entry["season"], entry["episode"]) not in owned_eps:
