@@ -433,3 +433,122 @@ async def test_makemkv_error_summary_filters_startup_and_version_banners(tmp_pat
     assert "Failed to open disc" in msg
     assert "started" not in msg.lower()
     assert "is available for download" not in msg.lower()
+
+
+@pytest.mark.asyncio
+async def test_rip_disc_stall_after_scsi_medium_error_tags_read_error(tmp_path: Path):
+    ripper = MakeMKVRipper(makemkvcon_bin="/usr/bin/makemkvcon")
+    ripper.DISC_OPEN_TIMEOUT = 0.05
+
+    lines = [
+        b'MSG:2003,0,3,"Error \'Scsi error - MEDIUM ERROR:L-EC UNCORRECTABLE ERROR\' occurred while reading"\n',
+        b'PRGC:3103,0,"Processing titles"\n',
+    ]
+    line_idx = 0
+
+    async def _fake_readline():
+        nonlocal line_idx
+        if line_idx < len(lines):
+            val = lines[line_idx]
+            line_idx += 1
+            return val
+        await asyncio.sleep(5.0)
+        return b""
+
+    fake_proc = MagicMock()
+    fake_proc.pid = 77902
+    fake_proc.returncode = None
+    fake_proc.terminate = MagicMock()
+    fake_proc.kill = MagicMock()
+    fake_proc.wait = AsyncMock(return_value=-15)
+    fake_proc.stdout = AsyncMock()
+    fake_proc.stdout.readline = _fake_readline
+
+    with (
+        patch.object(ripper, "_resolve_binary", return_value="/usr/bin/makemkvcon"),
+        patch.object(ripper, "_get_dmesg_lines", return_value=[]),
+        patch.object(ripper, "check_scrambled_errors", return_value=False),
+        patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=fake_proc)),
+    ):
+        with pytest.raises(RuntimeError) as exc_info:
+            await ripper.rip_disc("/dev/sr6", tmp_path)
+
+    msg = str(exc_info.value)
+    assert "MakeMKV stalled" in msg
+    assert "SCSI medium/read error detected" in msg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "err_msg,expected_attempts,expected_speeds",
+    [
+        (
+            "MakeMKV stalled on /dev/sr6: No response received for 120s during 'Processing titles'. "
+            "The disc may be unreadable or copy-protected. (SCSI medium/read error detected)",
+            2,
+            [0, 8],
+        ),
+        (
+            "MakeMKV stalled on /dev/sr6: No response received for 120s during 'Processing titles'. "
+            "The disc may be unreadable or copy-protected.",
+            3,
+            [0, 0, 0],
+        ),
+    ],
+)
+async def test_dvd_scan_stall_falls_back_to_handbrake_salvage(
+    tmp_path: Path, err_msg: str, expected_attempts: int, expected_speeds: list[int]
+):
+    dev = "/dev/sr6"
+    drv = DriveInfo(device_path=dev, sg_device="/dev/sg7", model="BD", vendor="HL-DT-ST", state="busy")
+    ripper = MakeMKVRipper(makemkvcon_bin="/usr/bin/makemkvcon")
+    salvaged_file = tmp_path / "salvaged_t00.mkv"
+    salvaged_file.write_bytes(b"salvaged0")
+
+    rip_mock = AsyncMock(side_effect=RuntimeError(err_msg))
+    salvage_mock = AsyncMock(return_value=[salvaged_file])
+    speed_calls: list[int] = []
+
+    def _capture_speed(_dev: str, speed: int):
+        speed_calls.append(speed)
+        return True
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(api_main, "ripper", ripper))
+        stack.enter_context(patch.object(api_main, "active_pipeline_drives", set()))
+        stack.enter_context(patch.object(api_main, "_is_drive_ejected", return_value=False))
+        stack.enter_context(patch.object(api_main.settings, "staging_dir", tmp_path))
+        stack.enter_context(patch.object(api_main.settings, "max_read_speed", 0))
+        stack.enter_context(patch.object(api_main.settings, "auto_eject_on_finish", False))
+        stack.enter_context(patch.object(api_main.settings, "auto_eject_already_ripped", False))
+        stack.enter_context(patch.object(api_main.drive_manager, "_drives", {dev: drv}))
+        stack.enter_context(patch.object(api_main.drive_manager, "get_disc_fingerprint", return_value="fp-scan-stall"))
+        stack.enter_context(patch.object(api_main.drive_manager, "get_drive_ioctl_status", return_value=CDS_DISC_OK))
+        stack.enter_context(patch.object(api_main.drive_manager, "lock_tray", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "unlock_tray", return_value=True))
+        stack.enter_context(patch.object(api_main.drive_manager, "ensure_dvd_region"))
+        stack.enter_context(patch.object(api_main.drive_manager, "set_drive_busy"))
+        stack.enter_context(patch.object(api_main.drive_manager, "set_drive_error"))
+        stack.enter_context(patch.object(api_main.drive_manager, "clear_drive_error"))
+        stack.enter_context(patch.object(api_main.drive_manager, "set_drive_read_speed", side_effect=_capture_speed))
+        stack.enter_context(patch.object(api_main.drive_manager, "record_completed_disc"))
+        stack.enter_context(patch.object(api_main.metadata_fetcher, "clean_disc_title", return_value=("The Simpsons", None, None)))
+        stack.enter_context(patch("backend.services.pipeline._check_pre_rip_animated", new=AsyncMock(return_value=True)))
+        stack.enter_context(patch.object(api_main.transcoder, "salvage_failed_dvd_titles", new=salvage_mock))
+        stack.enter_context(patch.object(api_main.job_store, "create_job", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "update_job", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "record_drive_rip_result", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main.job_store, "get_staged_tracks", new=AsyncMock(return_value=[])))
+        stack.enter_context(patch.object(api_main, "emit_log", new=AsyncMock()))
+        stack.enter_context(patch.object(api_main, "broadcast_ws", new=AsyncMock()))
+        stack.enter_context(patch("backend.services.pipeline.spawn", side_effect=lambda coro, **kw: coro.close() if hasattr(coro, "close") else None))
+        stack.enter_context(patch("backend.services.pipeline.asyncio.sleep", new=AsyncMock()))
+        stack.enter_context(patch.object(ripper, "rip_disc", new=rip_mock))
+        await run_disc_pipeline("SIMPSONS_S9D3", "DVD", dev)
+
+    assert rip_mock.await_count == expected_attempts
+    # Ignore final unlock/reset speed call if appended after extraction succeeds
+    assert speed_calls[:expected_attempts] == expected_speeds
+    salvage_mock.assert_awaited_once()
+    assert salvage_mock.await_args.kwargs["saved_files"] == []
+    assert salvaged_file.exists()

@@ -580,6 +580,9 @@ class MakeMKVRipper:
                         makemkv_titles=makemkv_titles,
                         is_read_error=has_read_error,
                     )
+            if has_read_error and "read error" not in err_msg.lower():
+                log_msg = f"{log_msg} [SCSI medium/read error]"
+                err_msg = f"{err_msg} (SCSI medium/read error detected)"
             logger.warning("%s", log_msg)
             raise RuntimeError(err_msg)
 
@@ -704,7 +707,7 @@ class MakeMKVRipper:
                         msg_upper = msg_text.upper()
                         if "SCRAMBLED SECTOR" in msg_upper:
                             has_scrambled_error = True
-                        if "READ ERROR" in msg_upper or "FAILED TO SAVE TITLE" in msg_upper:
+                        if any(tok in msg_upper for tok in ("READ ERROR", "MEDIUM ERROR", "UNCORRECTABLE", "FAILED TO SAVE TITLE")):
                             has_read_error = True
                         if "FAILED TO SAVE TITLE" in msg_upper:
                             failed_title_count += 1

@@ -1730,11 +1730,24 @@ async def run_disc_pipeline(
                             and "makemkv stalled" in err_msg
                             and bool(getattr(makemkv_err, "saved_files", None))
                         )
+                        is_dvd_scan_stall = (
+                            disc_type == "DVD"
+                            and ("makemkv stalled" in err_msg or "opening disc exceeded" in err_msg)
+                        )
+                        is_dvd_read_error_stall = is_dvd_scan_stall and any(
+                            k in err_msg for k in ("read error", "medium error", "uncorrectable")
+                        )
                         is_salvage_eligible = (not is_open_failure) and (
                             isinstance(makemkv_err, PartialExtractionError)
-                            or any(k in err_msg for k in ("read error", "failed to save", "incomplete extraction"))
+                            or any(k in err_msg for k in ("read error", "medium error", "uncorrectable", "failed to save", "incomplete extraction"))
+                            or is_dvd_scan_stall
                         )
-                        if (rip_attempt >= max_rip_attempts or is_mid_rip_stall_with_saved) and is_salvage_eligible and not api._is_drive_ejected(dev):
+                        should_salvage_now = (
+                            rip_attempt >= max_rip_attempts
+                            or is_mid_rip_stall_with_saved
+                            or (is_dvd_read_error_stall and rip_attempt >= 2)
+                        )
+                        if should_salvage_now and is_salvage_eligible and not api._is_drive_ejected(dev):
                             healthy_files = list(getattr(makemkv_err, "saved_files", []) or [])
                             if not healthy_files:
                                 healthy_files = sorted(
@@ -1750,6 +1763,12 @@ async def run_disc_pipeline(
                                         f"[{dev}] MakeMKV stalled mid-rip ({len(healthy_files)} healthy title(s) preserved). "
                                         f"Skipping full retry and falling back to HandBrake salvage for missing title(s) "
                                         f"with profile '{disc_profile.name}'...",
+                                        "warning",
+                                    )
+                                elif is_dvd_scan_stall and not healthy_files:
+                                    await api.emit_log(
+                                        f"[{dev}] MakeMKV stalled during disc scan/title processing on DVD (0 healthy title(s) preserved). "
+                                        f"Falling back to HandBrake direct-from-disc salvage with profile '{disc_profile.name}'...",
                                         "warning",
                                     )
                                 else:
