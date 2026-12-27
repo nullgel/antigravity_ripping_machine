@@ -568,7 +568,12 @@ class HandBrakeSalvageRipper:
             out_file = output_dir / out_name
             binary = self._transcoder._resolve_binary()
 
-            async with self._transcoder._acquire_transcode_slot(profile=profile, preset=preset) as (slot, engine_label):
+            async with self._transcoder._acquire_transcode_slot(
+                profile=profile,
+                preset=preset,
+                local_only=True,
+                priority=True,
+            ) as (slot, engine_label):
                 cmd_copy = self._transcoder.build_command(
                     Path(device),
                     out_file,

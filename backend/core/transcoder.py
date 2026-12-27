@@ -174,6 +174,8 @@ class HandBrakeTranscoder:
         self._in_flight_cpu_slots: dict[int, dict] = {}
         self._queued_current_slot_ids: set[int] = set()
         self._init_cpu_slots(self.max_cpu_transcodes)
+        self._local_salvage_queue: asyncio.Queue = asyncio.Queue()
+        self._init_local_salvage_slots()
 
         self._cpu_semaphore = asyncio.Semaphore(self.max_cpu_transcodes)
         self._gpu_semaphore = asyncio.Semaphore(self.max_gpu_transcodes)
@@ -788,19 +790,95 @@ class HandBrakeTranscoder:
             return (profile.encoder_type or "").lower()
         return getattr(self, "encoder_type", "nvenc").lower()
 
+    def _init_local_salvage_slots(self) -> None:
+        while not self._local_salvage_queue.empty():
+            try:
+                self._local_salvage_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        if self._has_numa and self._numa_nodes:
+            for idx, node in enumerate(self._numa_nodes):
+                pool_spec = ",".join("+" if n["node_id"] == node["node_id"] else "-" for n in self._numa_nodes)
+                self._local_salvage_queue.put_nowait({
+                    "slot_id": -(idx + 1),
+                    "node_id": node["node_id"],
+                    "cpulist": node["cpulist"],
+                    "pool_spec": pool_spec,
+                    "remote": False,
+                })
+        else:
+            self._local_salvage_queue.put_nowait({
+                "slot_id": -1,
+                "node_id": None,
+                "cpulist": None,
+                "pool_spec": None,
+                "remote": False,
+            })
+
     @asynccontextmanager
-    async def _acquire_transcode_slot(self, profile: Optional[Any] = None, preset: str = ""):
-        """Acquires either a NUMA-aware CPU slot or a GPU semaphore slot."""
+    async def _acquire_transcode_slot(
+        self,
+        profile: Optional[Any] = None,
+        preset: str = "",
+        *,
+        local_only: bool = True,
+        priority: bool = True,
+    ):
+        """Acquires either a local-only priority CPU slot (for direct-from-disc salvage) or a GPU semaphore slot."""
         enc = self._effective_encoder_type(profile, preset)
-        if enc == "cpu":
-            slot = await self._acquire_cpu_slot()
+        if enc != "cpu":
+            async with self._gpu_semaphore:
+                yield None, "GPU"
+            return
+
+        if not local_only:
+            slot = await self._acquire_cpu_slot(priority=priority)
             try:
                 yield slot, "CPU"
             finally:
                 self._release_cpu_slot(slot)
-        else:
-            async with self._gpu_semaphore:
-                yield None, "GPU"
+            return
+
+        while True:
+            has_local_pool_slots = self.local_cpu_enabled and any(not s.get("remote") for s in self._cpu_slots)
+            if has_local_pool_slots:
+                remote_hosts = {
+                    t.get("host") for t in self._remote_slot_templates if t.get("host")
+                } | {
+                    s.get("host") for s in self._cpu_slots if s.get("remote") and s.get("host")
+                }
+                try:
+                    slot = await asyncio.wait_for(
+                        self._acquire_cpu_slot(exclude_hosts=remote_hosts or None, priority=priority),
+                        timeout=2.0,
+                    )
+                except asyncio.TimeoutError:
+                    continue
+                try:
+                    async with self._track_node_job("controller"):
+                        yield slot, "CPU"
+                finally:
+                    self._release_cpu_slot(slot)
+                return
+
+            while "controller" in self._thermal_paused_nodes:
+                await asyncio.sleep(1.0)
+            salvage_slot = await self._local_salvage_queue.get()
+            if salvage_slot.get("node_id") is not None:
+                logger.info(
+                    "Direct-from-disc HandBrake salvage using dedicated local CPU slot (NUMA Socket %s) while controller MKV queue is paused.",
+                    salvage_slot.get("node_id"),
+                )
+            else:
+                logger.info(
+                    "Direct-from-disc HandBrake salvage using dedicated local CPU slot while controller MKV queue is paused."
+                )
+            try:
+                async with self._track_node_job("controller"):
+                    yield salvage_slot, "CPU"
+            finally:
+                self._local_salvage_queue.put_nowait(salvage_slot)
+            return
 
     def set_quality(self, new_quality: int) -> None:
         """Dynamically adjusts the transcode quality CQ/RF setting."""

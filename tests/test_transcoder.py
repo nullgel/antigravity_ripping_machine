@@ -1992,6 +1992,129 @@ async def test_unlock_dvd_css_terminates_early_on_cinfo_and_runs_for_hba_in_rip_
         assert mock_unlock.await_count == 1
 
 
+@pytest.mark.asyncio
+async def test_acquire_transcode_slot_never_steals_remote_slot_and_prioritizes_over_queued_mkvs():
+    from backend.core.quality_profiles import PROFILES as QUALITY_PROFILES
+
+    worker = {"host": "192.0.2.10", "user": "worker", "name": "Worker 10", "slots": 1, "enabled": True}
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=2,
+            local_cpu_enabled=True,
+            remote_nodes=[worker],
+        )
+
+    cpu_profile = QUALITY_PROFILES["dvd_animation"]
+    # Hold the single local slot busy; leave the remote worker slot FREE
+    local_slot = await tx._acquire_cpu_slot(exclude_hosts={"192.0.2.10"})
+    assert local_slot.get("remote") is False
+
+    acquired_order: list[str] = []
+    salvage_ready = asyncio.Event()
+    release_salvage = asyncio.Event()
+
+    async def normal_mkv_waiter():
+        slot = await tx._acquire_cpu_slot(exclude_hosts={"192.0.2.10"}, priority=False)
+        acquired_order.append("mkv")
+        tx._release_cpu_slot(slot)
+
+    async def salvage_waiter():
+        async with tx._acquire_transcode_slot(
+            profile=cpu_profile, local_only=True, priority=True
+        ) as (slot, engine_label):
+            assert engine_label == "CPU"
+            assert slot.get("remote") is False
+            acquired_order.append("salvage")
+            salvage_ready.set()
+            await release_salvage.wait()
+
+    mkv_task = asyncio.create_task(normal_mkv_waiter())
+    await asyncio.sleep(0.02)
+    salvage_task = asyncio.create_task(salvage_waiter())
+    await asyncio.sleep(0.05)
+
+    # Salvage MUST NOT steal the free remote worker slot
+    assert not salvage_ready.is_set()
+    assert acquired_order == []
+
+    # Release the local slot: salvage must jump ahead of normal queued MKV waiter
+    tx._release_cpu_slot(local_slot)
+    await asyncio.wait_for(salvage_ready.wait(), timeout=2.0)
+    assert acquired_order == ["salvage"]
+
+    release_salvage.set()
+    await asyncio.wait_for(asyncio.gather(salvage_task, mkv_task), timeout=2.0)
+    assert acquired_order == ["salvage", "mkv"]
+
+
+@pytest.mark.asyncio
+async def test_acquire_transcode_slot_uses_dedicated_local_slot_when_local_cpu_paused():
+    from backend.core.quality_profiles import PROFILES as QUALITY_PROFILES
+
+    worker = {"host": "192.0.2.10", "user": "worker", "name": "Worker 10", "slots": 1, "enabled": True}
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=1,
+            local_cpu_enabled=False,
+            remote_nodes=[worker],
+        )
+
+    cpu_profile = QUALITY_PROFILES["dvd_animation"]
+    # Occupy the sole remote worker slot
+    busy_remote = await tx._acquire_cpu_slot()
+    assert busy_remote.get("remote") is True
+
+    async with tx._acquire_transcode_slot(
+        profile=cpu_profile, local_only=True, priority=True
+    ) as (slot, engine_label):
+        assert engine_label == "CPU"
+        assert slot.get("remote") is False
+        assert tx.get_active_node_jobs().get("controller") == 1
+
+    assert "controller" not in tx.get_active_node_jobs()
+    tx._release_cpu_slot(busy_remote)
+
+
+@pytest.mark.asyncio
+async def test_acquire_transcode_slot_switches_to_dedicated_local_slot_when_local_cpu_toggled_off_while_waiting():
+    from backend.core.quality_profiles import PROFILES as QUALITY_PROFILES
+
+    worker = {"host": "192.0.2.10", "user": "worker", "name": "Worker 10", "slots": 1, "enabled": True}
+    with patch("backend.core.transcoder.detect_numa_nodes", return_value=[]):
+        tx = HandBrakeTranscoder(
+            encoder_type="cpu",
+            max_cpu_transcodes=2,
+            local_cpu_enabled=True,
+            remote_nodes=[worker],
+        )
+
+    cpu_profile = QUALITY_PROFILES["dvd_animation"]
+    busy_local = await tx._acquire_cpu_slot(exclude_hosts={"192.0.2.10"})
+    busy_remote = await tx._acquire_cpu_slot()
+    assert busy_local.get("remote") is False
+    assert busy_remote.get("remote") is True
+
+    async def salvage_waiter():
+        async with tx._acquire_transcode_slot(
+            profile=cpu_profile, local_only=True, priority=True
+        ) as (slot, engine_label):
+            return slot, engine_label
+
+    task = asyncio.create_task(salvage_waiter())
+    await asyncio.sleep(0.05)
+    assert not task.done()
+
+    tx.set_local_cpu_enabled(False)
+    slot, engine_label = await asyncio.wait_for(task, timeout=3.0)
+    assert engine_label == "CPU"
+    assert slot.get("remote") is False
+
+    tx._release_cpu_slot(busy_local)
+    tx._release_cpu_slot(busy_remote)
+
+
 
 
 
