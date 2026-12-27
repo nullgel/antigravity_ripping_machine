@@ -198,6 +198,227 @@ def _resolve_best_track_for_title(
     return None
 
 
+_EXTRA_KEYWORDS = (
+    "deleted scene",
+    "special feature",
+    "bonus",
+    "featurette",
+    "behind the scenes",
+    "storyboard",
+    "animatic",
+    "commentary",
+    "trailer",
+    "gag reel",
+    "outtake",
+    "blooper",
+)
+
+
+def _is_known_extra_track(tr: dict, t_dur: int, median_ep_dur: float) -> bool:
+    """Returns True when an ignored track is a bonus extra (short runtime or explicit extra label), not a skipped episode/duplicate."""
+    tr_title = (tr.get("canonical_title") or "").strip()
+    tr_reason = (tr.get("reasoning") or "").strip()
+    combined = f"{tr_title} {tr_reason}".lower()
+    if "duplicate" in combined:
+        return False
+    if tr.get("canonical_episode") is not None:
+        return False
+    if median_ep_dur > 0 and 0 < t_dur < median_ep_dur * 0.65:
+        return True
+    return any(kw in combined for kw in _EXTRA_KEYWORDS)
+
+
+def _dp_align_segment(
+    titles: list[dict],
+    title_positions: list[int],
+    tracks: list[dict],
+) -> list[tuple[int, dict]]:
+    """Order-preserving 1-to-1 duration alignment DP between unmatched title positions and tracks."""
+    m = len(title_positions)
+    n = len(tracks)
+    if not m or not n:
+        return []
+
+    def _pair_score(pos: int, tr: dict) -> tuple[int, int, int, int]:
+        t = titles[pos]
+        t_index = int(t.get("index") or 0)
+        tr_idx = int(tr.get("track_index") if tr.get("track_index") is not None else -1)
+        t_dur = int(t.get("duration_seconds") or 0)
+        tr_dur = int(tr.get("duration_seconds") or 0)
+        prio = _STATUS_PRIORITY.get((tr.get("status") or "").lower(), 0)
+        if tr_idx in (pos, t_index, t_index - 1):
+            shift_pen = 0
+        elif tr_idx >= 0:
+            shift_pen = min(abs(tr_idx - pos), abs(tr_idx - (t_index - 1)))
+        else:
+            shift_pen = 1
+        return (1, prio, -shift_pen, -abs(tr_dur - t_dur))
+
+    def _add(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+        return (a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3])
+
+    zero = (0, 0, 0, 0)
+    dp: list[list[tuple[int, int, int, int]]] = [[zero] * (n + 1) for _ in range(m + 1)]
+    choice: list[list[int]] = [[0] * (n + 1) for _ in range(m + 1)]  # 1=skip title, 2=skip track, 3=match
+
+    for i in range(1, m + 1):
+        pos = title_positions[i - 1]
+        t_dur = int(titles[pos].get("duration_seconds") or 0)
+        for j in range(1, n + 1):
+            tr = tracks[j - 1]
+            tr_dur = int(tr.get("duration_seconds") or 0)
+
+            best = dp[i - 1][j]
+            best_c = 1
+            if dp[i][j - 1] > best:
+                best = dp[i][j - 1]
+                best_c = 2
+            if _dur_within_tolerance(tr_dur, t_dur):
+                cand = _add(dp[i - 1][j - 1], _pair_score(pos, tr))
+                if cand > best:
+                    best = cand
+                    best_c = 3
+            dp[i][j] = best
+            choice[i][j] = best_c
+
+    pairs: list[tuple[int, dict]] = []
+    i, j = m, n
+    while i > 0 and j > 0:
+        c = choice[i][j]
+        if c == 3:
+            pairs.append((title_positions[i - 1], tracks[j - 1]))
+            i -= 1
+            j -= 1
+        elif c == 1:
+            i -= 1
+        else:
+            j -= 1
+    pairs.reverse()
+    return pairs
+
+
+def _align_tracks_positionally(
+    titles: list[dict],
+    base_tracks: list[dict],
+    matched_tracks: list[Optional[dict]],
+) -> None:
+    """
+    Fills unmatched non-Play-All `titles` using `base_tracks` when filenames don't match (e.g. HandBrake/lsdvd scan):
+      1. Episode-offset locking when a prior single-season TV rip has an interior episode gap.
+      2. Order-preserving 1-to-1 duration alignment (DP) within each unlocked segment.
+    """
+    used_track_ids = {id(tr) for tr in matched_tracks if tr is not None}
+    sorted_tracks = sorted(
+        (tr for tr in base_tracks if id(tr) not in used_track_ids),
+        key=lambda tr: int(tr.get("track_index") if tr.get("track_index") is not None else 0),
+    )
+    if not sorted_tracks:
+        return
+
+    unmatched_positions = [
+        pos for pos, t in enumerate(titles)
+        if matched_tracks[pos] is None and not t.get("is_play_all")
+    ]
+    if not unmatched_positions:
+        return
+
+    locked_anchors: list[tuple[int, int]] = []  # (title_pos, track_index)
+
+    # Stage 1: Episode-offset locking for prior TV rips with an interior episode gap (e.g. E21, E22, E23, E25)
+    ep_tracks = [
+        tr for tr in sorted_tracks
+        if (tr.get("status") or "").lower() in ("staged", "identified", "exported")
+        and (tr.get("media_type") or "tv").lower() != "movie"
+        and tr.get("canonical_episode") is not None
+        and tr.get("second_episode") is None
+        and int(tr.get("duration_seconds") or 0) > 0
+    ]
+    show_seasons = {
+        ((tr.get("canonical_show") or "").strip().lower(), int(tr.get("canonical_season") or 1))
+        for tr in ep_tracks
+    }
+    if len(ep_tracks) >= 2 and len(show_seasons) == 1:
+        ep_nums = [int(tr["canonical_episode"]) for tr in ep_tracks]
+        is_strictly_inc = all(a < b for a, b in zip(ep_nums, ep_nums[1:]))
+        span = ep_nums[-1] - ep_nums[0] + 1
+        if is_strictly_inc and span > len(ep_tracks):
+            ep_median_dur = int(round(statistics.median(int(tr["duration_seconds"]) for tr in ep_tracks)))
+            ep_title_positions = [
+                pos for pos in unmatched_positions
+                if _dur_within_tolerance(int(titles[pos].get("duration_seconds") or 0), ep_median_dur)
+            ]
+            if len(ep_title_positions) >= span:
+                e0 = ep_nums[0]
+                best_score: Optional[tuple[int, int]] = None
+                best_mapping: Optional[list[tuple[int, dict]]] = None
+                for start_idx in range(0, len(ep_title_positions) - span + 1):
+                    valid = True
+                    dur_diff_sum = 0
+                    mapping: list[tuple[int, dict]] = []
+                    for tr, ep_num in zip(ep_tracks, ep_nums):
+                        cand_pos = ep_title_positions[start_idx + (ep_num - e0)]
+                        tr_dur = int(tr.get("duration_seconds") or 0)
+                        t_dur = int(titles[cand_pos].get("duration_seconds") or 0)
+                        if not _dur_within_tolerance(tr_dur, t_dur):
+                            valid = False
+                            break
+                        dur_diff_sum += abs(tr_dur - t_dur)
+                        mapping.append((cand_pos, tr))
+                    if valid:
+                        score = (abs(start_idx), dur_diff_sum)
+                        if best_score is None or score < best_score:
+                            best_score = score
+                            best_mapping = mapping
+
+                if best_mapping:
+                    for pos, tr in best_mapping:
+                        matched_tracks[pos] = tr
+                        used_track_ids.add(id(tr))
+                        locked_anchors.append(
+                            (pos, int(tr.get("track_index") if tr.get("track_index") is not None else -1))
+                        )
+                    locked_anchors.sort(key=lambda item: item[0])
+
+    # Stage 2: Order-preserving 1-to-1 duration alignment (DP) in each unlocked segment
+    remaining_positions = [
+        pos for pos in unmatched_positions
+        if matched_tracks[pos] is None
+    ]
+    remaining_tracks = [
+        tr for tr in sorted_tracks
+        if id(tr) not in used_track_ids
+    ]
+    if not remaining_positions or not remaining_tracks:
+        return
+
+    if not locked_anchors:
+        for pos, tr in _dp_align_segment(titles, remaining_positions, remaining_tracks):
+            matched_tracks[pos] = tr
+        return
+
+    boundaries: list[tuple[Optional[int], Optional[int], Optional[int], Optional[int]]] = []
+    prev_pos: Optional[int] = None
+    prev_tr_idx: Optional[int] = None
+    for a_pos, a_tr_idx in locked_anchors:
+        boundaries.append((prev_pos, a_pos, prev_tr_idx, a_tr_idx))
+        prev_pos = a_pos
+        prev_tr_idx = a_tr_idx
+    boundaries.append((prev_pos, None, prev_tr_idx, None))
+
+    for lo_pos, hi_pos, lo_tr, hi_tr in boundaries:
+        seg_positions = [
+            pos for pos in remaining_positions
+            if (lo_pos is None or pos > lo_pos) and (hi_pos is None or pos < hi_pos)
+        ]
+        seg_tracks = [
+            tr for tr in remaining_tracks
+            if (lo_tr is None or int(tr.get("track_index") if tr.get("track_index") is not None else -1) > lo_tr)
+            and (hi_tr is None or int(tr.get("track_index") if tr.get("track_index") is not None else -1) < hi_tr)
+        ]
+        for pos, tr in _dp_align_segment(titles, seg_positions, seg_tracks):
+            matched_tracks[pos] = tr
+
+
 async def _infer_likely_missing_episodes(api: Any, titles: list[dict], matched_tracks: list[Optional[dict]]) -> None:
     show_season_counts: dict[tuple[str, int], int] = {}
     ep_slots: list[tuple[dict, Optional[dict], Optional[int], Optional[int]]] = []
@@ -404,9 +625,11 @@ async def annotate_titles_with_rip_history(api: Any, disc_label: Optional[str], 
     allow_pos_fallback = (not scanned_name_keys) or (not has_any_filename_match)
 
     matched_tracks: list[Optional[dict]] = [
-        _resolve_best_track_for_title(t, pos, base_tracks, followup_tracks, allow_pos_fallback)
+        _resolve_best_track_for_title(t, pos, base_tracks, followup_tracks, False)
         for pos, t in enumerate(titles)
     ]
+    if allow_pos_fallback:
+        _align_tracks_positionally(titles, base_tracks, matched_tracks)
 
     ep_durations = [
         int(tr.get("duration_seconds") or 0)
@@ -457,15 +680,7 @@ async def annotate_titles_with_rip_history(api: Any, disc_label: Optional[str], 
             title["matched_label"] = _format_track_label(tr)
         elif st == "ignored":
             tr_title = (tr.get("canonical_title") or "").strip()
-            tr_reason = (tr.get("reasoning") or "").strip()
-            is_dup_skip = "duplicate" in f"{tr_title} {tr_reason}".lower()
-            is_short_extra = (
-                (not is_dup_skip)
-                and tr.get("canonical_episode") is None
-                and median_ep_dur > 0
-                and 0 < t_dur < median_ep_dur * 0.65
-            )
-            if is_short_extra:
+            if _is_known_extra_track(tr, t_dur, median_ep_dur):
                 title["rip_status"] = "extra_skipped"
                 title["is_missing"] = False
                 title["status_reason"] = f"Previously skipped extra ({tr_title or 'Special Feature'})"

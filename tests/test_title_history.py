@@ -213,3 +213,75 @@ async def test_brand_new_disc_and_handbrake_position_matching_endpoint(tmp_path)
     assert body_hb["titles"][0]["matched_label"] == 'S01E01 "Pilot"'
     assert body_hb["titles"][1]["is_missing"] is True
     assert body_hb["titles"][1]["likely_episode"] == 'Likely S01E02 "Second Story"'
+
+
+@pytest.mark.asyncio
+async def test_handbrake_scan_aligns_shifted_makemkv_episode_gap_and_extras(tmp_path):
+    store = JobStore(tmp_path / "simpsons_s9d4.db")
+    await store.init_db()
+
+    # Reproduce SIMPSONS_S9D4: MakeMKV skipped Title #4 (S09E24 "Lost Our Lisa"), shifting subsequent track_index down by 1
+    await store.create_job("6d81192f", "SIMPSONS_S9D4", "DVD", "/dev/sr4")
+    prior_specs = [
+        ("6d81192f_t01", 0, 1368, "title_t00.mkv", "staged", 9, 21, "Girly Edition", "AI match"),
+        ("6d81192f_t02", 1, 1368, "title_t01.mkv", "staged", 9, 22, "Trash of the Titans", "AI match"),
+        ("6d81192f_t03", 2, 1369, "title_t02.mkv", "staged", 9, 23, "King of the Hill", "AI match"),
+        ("6d81192f_t04", 3, 1371, "title_t03.mkv", "staged", 9, 25, "Natural Born Kissers", "AI match"),
+        ("6d81192f_t05", 4, 960, "title_t04.mkv", "ignored", 9, None, "Deleted Scenes", "Bonus feature / deleted scenes compilation"),
+        ("6d81192f_t06", 5, 515, "title_t05.mkv", "ignored", 9, None, "Storyboard Animatic Special Feature", "Black-and-white storyboard animatics"),
+        ("6d81192f_t08", 7, 723, "title_t07.mkv", "ignored", 9, None, "Special Feature (Illustrated Commentary)", "Illustrated commentary extra"),
+    ]
+    for tid, idx, dur, fn, st, sea, ep, title, reason in prior_specs:
+        await store.add_track(tid, "6d81192f", idx, dur, fn, str(tmp_path / fn))
+        await store.update_track(
+            tid,
+            status=st,
+            canonical_show="The Simpsons",
+            canonical_season=sea,
+            canonical_episode=ep,
+            canonical_title=title,
+            reasoning=reason,
+        )
+
+    # HandBrake/lsdvd scan has NO filenames and sees all 8 titles (including missing Title #4!)
+    scanned_titles = [
+        {"index": 1, "name": "Title 1", "duration_seconds": 1367, "chapters": 7, "is_play_all": False},
+        {"index": 2, "name": "Title 2", "duration_seconds": 1367, "chapters": 7, "is_play_all": False},
+        {"index": 3, "name": "Title 3", "duration_seconds": 1368, "chapters": 7, "is_play_all": False},
+        {"index": 4, "name": "Title 4", "duration_seconds": 1368, "chapters": 7, "is_play_all": False},
+        {"index": 5, "name": "Title 5", "duration_seconds": 1370, "chapters": 7, "is_play_all": False},
+        {"index": 7, "name": "Title 7", "duration_seconds": 964, "chapters": 37, "is_play_all": False},
+        {"index": 8, "name": "Title 8", "duration_seconds": 514, "chapters": 1, "is_play_all": False},
+        {"index": 10, "name": "Title 10", "duration_seconds": 722, "chapters": 2, "is_play_all": False},
+    ]
+    canonical = [
+        {"season": 9, "episode": 21, "title": "Girly Edition"},
+        {"season": 9, "episode": 22, "title": "Trash of the Titans"},
+        {"season": 9, "episode": 23, "title": "King of the Hill"},
+        {"season": 9, "episode": 24, "title": "Lost Our Lisa"},
+        {"season": 9, "episode": 25, "title": "Natural Born Kissers"},
+    ]
+
+    with patch.object(api_main, "job_store", store), \
+         patch.object(api_main.metadata_fetcher, "get_canonical_episodes", new=AsyncMock(return_value=canonical)), \
+         patch.object(api_main.settings, "media_dir", tmp_path / "empty_plex"):
+        meta = await annotate_titles_with_rip_history(api_main, "SIMPSONS_S9D4", scanned_titles)
+
+    assert meta == {"has_prior_rip": True, "missing_count": 1, "prior_job_id": "6d81192f"}
+    assert [scanned_titles[i]["matched_label"] for i in range(3)] == [
+        'S09E21 "Girly Edition"',
+        'S09E22 "Trash of the Titans"',
+        'S09E23 "King of the Hill"',
+    ]
+    assert scanned_titles[3]["rip_status"] == "missing"
+    assert scanned_titles[3]["is_missing"] is True
+    assert scanned_titles[3]["likely_episode"] == 'Likely S09E24 "Lost Our Lisa"'
+
+    assert scanned_titles[4]["rip_status"] == "staged"
+    assert scanned_titles[4]["is_missing"] is False
+    assert scanned_titles[4]["matched_label"] == 'S09E25 "Natural Born Kissers"'
+
+    # All 3 bonus features (including 16m Deleted Scenes) are classified extra_skipped, NOT missing
+    for idx in (5, 6, 7):
+        assert scanned_titles[idx]["rip_status"] == "extra_skipped"
+        assert scanned_titles[idx]["is_missing"] is False
