@@ -98,6 +98,7 @@ class DriveManager:
         self._profile_overrides: dict[str, str] = {}
         self._completed_disc_fingerprints: dict[str, dict] = {}
         self._drive_last_ripped_fingerprint: dict[str, str] = {}
+        self._retry_selections: dict[str, dict] = {}
         self._drive_serials: dict[str, str] = {}
         self._fingerprints_file = Path(os.getenv("AGRM_CONFIG_DIR", "/config")) / "completed_disc_fingerprints.json"
 
@@ -614,6 +615,7 @@ class DriveManager:
                             drive.disc_type = hw_dtype
                             if hw_state in (DriveState.EMPTY, DriveState.TRAY_OPEN):
                                 drive.last_error = None
+                                self.clear_retry_selection(device_path)
                         except Exception:
                             drive.state = DriveState.DISC_DETECTED.value if drive.disc_label else DriveState.EMPTY.value
                     else:
@@ -645,6 +647,53 @@ class DriveManager:
         if drive:
             drive.already_ripped = already_ripped
             drive.already_ripped_info = info
+
+    def set_retry_selection(
+        self,
+        device_path: str,
+        disc_label: Optional[str],
+        selected_titles: Optional[list[int]],
+        title_backend: Optional[str] = None,
+    ) -> None:
+        cleaned = [int(t) for t in selected_titles] if selected_titles else []
+        drive = self._drives.get(device_path)
+        if cleaned:
+            self._retry_selections[device_path] = {
+                "disc_label": disc_label,
+                "selected_titles": cleaned,
+                "title_backend": title_backend,
+            }
+            if drive:
+                drive.retry_selected_titles = list(cleaned)
+                drive.retry_title_backend = title_backend
+        else:
+            self._retry_selections.pop(device_path, None)
+            if drive:
+                drive.retry_selected_titles = None
+                drive.retry_title_backend = None
+
+    def get_retry_selection(
+        self,
+        device_path: str,
+        disc_label: Optional[str] = None,
+    ) -> tuple[Optional[list[int]], Optional[str]]:
+        entry = self._retry_selections.get(device_path)
+        if not entry:
+            return None, None
+        saved_label = entry.get("disc_label")
+        if disc_label and saved_label and saved_label != disc_label:
+            return None, None
+        titles = entry.get("selected_titles")
+        if not titles:
+            return None, None
+        return list(titles), entry.get("title_backend")
+
+    def clear_retry_selection(self, device_path: str) -> None:
+        self._retry_selections.pop(device_path, None)
+        drive = self._drives.get(device_path)
+        if drive:
+            drive.retry_selected_titles = None
+            drive.retry_title_backend = None
 
     def _read_live_disc_sectors(self, device_path: str) -> Optional[int]:
         """Queries live optical disc capacity in 512-byte sectors via BLKGETSIZE64."""
@@ -1160,6 +1209,7 @@ class DriveManager:
                 d.already_ripped = False
                 d.already_ripped_info = None
                 d.last_error = None
+                self.clear_retry_selection(dev)
                 d.read_speed_multiplier = None
                 d.read_speed_mb = None
                 self._notify(d, old_state, DriveState.TRAY_OPEN)
@@ -1347,6 +1397,7 @@ class DriveManager:
                             drive.already_ripped = False
                             drive.already_ripped_info = None
                             drive.last_error = None
+                            self.clear_retry_selection(drive.device_path)
                             drive.disc_type = None
                             drive.disc_label = None
                             drive.active_profile = None
@@ -1355,9 +1406,13 @@ class DriveManager:
                             self._profile_overrides.pop(drive.device_path, None)
                         elif state == DriveState.DISC_DETECTED and label != old_label:
                             drive.last_error = None
+                            self.clear_retry_selection(drive.device_path)
                         self._notify(drive, old_state, state)
-                    elif drive.state in (DriveState.EMPTY.value, DriveState.TRAY_OPEN.value) and drive.last_error:
+                    elif drive.state in (DriveState.EMPTY.value, DriveState.TRAY_OPEN.value) and (
+                        drive.last_error or drive.retry_selected_titles
+                    ):
                         drive.last_error = None
+                        self.clear_retry_selection(drive.device_path)
                         self._notify(drive, old_state, old_state)
             except Exception as e:
                 logger.error("Error in drives poll loop: %s", e)

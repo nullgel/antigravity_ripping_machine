@@ -765,6 +765,7 @@ export default function App() {
   };
 
   const handleRetry = async (devicePath) => {
+    const driveObj = drives.find(d => d.device_path === devicePath);
     addLog(`Retrying rip for ${devicePath}...`, 'ai');
     try {
       addLog(`Retracting optical drive tray for ${devicePath}...`);
@@ -785,7 +786,12 @@ export default function App() {
 
       addLog(`Waiting for disc spin-up on ${devicePath}...`);
       await new Promise(r => setTimeout(r, 6000));
-      await handleStartRip(devicePath, true);
+      await handleStartRip(
+        devicePath,
+        true,
+        driveObj?.retry_selected_titles || null,
+        driveObj?.retry_title_backend || null,
+      );
       refreshData();
     } catch (err) {
       addLog(`Retry error for ${devicePath}: ${err}`, 'error');

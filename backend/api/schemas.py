@@ -27,6 +27,8 @@ class DriveInfo(BaseModel):
     tray_label: Optional[str] = None
     tray_color: Optional[str] = None
     last_error: Optional[str] = None
+    retry_selected_titles: Optional[list[int]] = None
+    retry_title_backend: Optional[str] = None
     active_profile: Optional[str] = None
     profile_override: Optional[str] = None
     profile_confirmed: bool = True
@@ -55,6 +57,8 @@ class DriveStatusResponse(BaseModel):
     tray_label: Optional[str] = None
     tray_color: Optional[str] = None
     last_error: Optional[str] = None
+    retry_selected_titles: Optional[list[int]] = None
+    retry_title_backend: Optional[str] = None
     active_profile: Optional[str] = None
     profile_override: Optional[str] = None
     read_speed_multiplier: Optional[float] = None

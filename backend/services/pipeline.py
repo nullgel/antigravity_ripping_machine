@@ -1378,6 +1378,10 @@ async def run_disc_pipeline(
 
     api.active_pipeline_drives.add(dev)
     api.ripper.clear_cancelled(dev)
+    if selected_list:
+        api.drive_manager.set_retry_selection(dev, disc_label, selected_list, title_backend)
+    else:
+        api.drive_manager.clear_retry_selection(dev)
     job_id = str(uuid.uuid4())[:8]
     disc_fingerprint = api.drive_manager.get_disc_fingerprint(dev, disc_label)
 
@@ -1833,6 +1837,7 @@ async def run_disc_pipeline(
 
                 # Success!
                 api.drive_manager.clear_drive_error(dev)
+                api.drive_manager.clear_retry_selection(dev)
                 break
 
             except Exception as extract_err:
@@ -1987,6 +1992,7 @@ async def run_disc_pipeline(
             await api.emit_log(f"[{dev}] Disc '{disc_label}' ejected before rip completed. Operation cancelled.", "warning")
             await api.job_store.update_job(job_id, status="cancelled", error_message="Rip aborted: Disc was ejected during extraction")
             api.drive_manager.clear_drive_error(dev)
+            api.drive_manager.clear_retry_selection(dev)
             await api.broadcast_ws("rip_aborted", {"device_path": dev, "disc_label": disc_label})
             await api.broadcast_ws("job_finished", {"job_id": job_id})
         else:

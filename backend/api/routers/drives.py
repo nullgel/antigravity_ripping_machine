@@ -181,6 +181,8 @@ async def get_drive_status(device_path: Optional[str] = None):
             tray_label=drive.tray_label,
             tray_color=drive.tray_color,
             last_error=drive.last_error,
+            retry_selected_titles=drive.retry_selected_titles,
+            retry_title_backend=drive.retry_title_backend,
         )
 
     state, label, dtype = api.drive_manager.get_hardware_status(dev)
@@ -222,6 +224,7 @@ async def eject_drive(req: Optional[DriveActionRequest] = None):
     api = _api()
     dev = req.device_path if req and req.device_path else api.drive_manager.device_path
     api.drive_manager.clear_drive_error(dev)
+    api.drive_manager.clear_retry_selection(dev)
     if dev in api.active_pipeline_drives or api.ripper.has_active_process(dev):
         await api.ripper.cancel(dev)
     else:
@@ -344,11 +347,35 @@ async def retry_drive_rip(background_tasks: BackgroundTasks, req: Optional[Drive
     drive.disc_label = label
     drive.disc_type = dtype
 
+    if req and req.selected_titles:
+        selected_titles = [int(t) for t in req.selected_titles]
+        title_backend = req.title_backend
+    else:
+        selected_titles, title_backend = api.drive_manager.get_retry_selection(dev, label)
+
+    if selected_titles:
+        await api.emit_log(
+            f"[{dev}] Preserving selective rip title list for '{label}': {selected_titles} (backend={title_backend or 'auto'}).",
+            "info",
+        )
+
     api.drive_manager.set_already_ripped(dev, False, None)
     api.drive_manager.set_drive_busy(dev, True)
-    background_tasks.add_task(api.run_disc_pipeline, label, dtype, dev)
+    background_tasks.add_task(
+        api.run_disc_pipeline,
+        label,
+        dtype,
+        dev,
+        selected_titles=selected_titles,
+        title_backend=title_backend,
+    )
     await api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()])
-    return {"status": "retrying", "device_path": dev, "disc_label": label}
+    return {
+        "status": "retrying",
+        "device_path": dev,
+        "disc_label": label,
+        "selected_titles": selected_titles,
+    }
 
 
 @router.post("/api/drive/ignore")
@@ -358,6 +385,7 @@ async def ignore_drive_disc(req: Optional[DriveActionRequest] = None):
     drive = api.drive_manager.get_drive(dev)
     if drive:
         api.drive_manager.set_already_ripped(dev, False, None)
+        api.drive_manager.clear_retry_selection(dev)
         await api.emit_log(f"[{dev}] Disc '{drive.disc_label}' notification dismissed by user.", "info")
         await api.broadcast_ws("drives_update", [d.model_dump() for d in api.drive_manager.get_drives()])
         await api.broadcast_ws("drive_status", drive.model_dump())
@@ -603,6 +631,10 @@ async def manual_start_rip(background_tasks: BackgroundTasks, req: Optional[Driv
 
     api.drive_manager.clear_drive_error(dev)
     api.drive_manager.set_already_ripped(dev, False, None)
+    if selected_titles:
+        api.drive_manager.set_retry_selection(dev, label, selected_titles, title_backend)
+    else:
+        api.drive_manager.clear_retry_selection(dev)
     api.drive_manager.set_drive_busy(dev, True)
     background_tasks.add_task(
         api.run_disc_pipeline,

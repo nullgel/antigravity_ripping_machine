@@ -491,7 +491,11 @@ export default function DriveCard({ drive, driveStatus, activeJob, latestJob, on
                 <button
                   onClick={() => onRetry && onRetry(currentDrive.device_path)}
                   className="flex items-center space-x-1 px-2.5 py-1 text-xs font-semibold rounded-lg bg-rose-600 hover:bg-rose-500 text-white transition shadow-sm shadow-rose-500/20"
-                  title="Retract tray and retry ripping this disc"
+                  title={
+                    currentDrive.retry_selected_titles?.length
+                      ? `Retract tray and retry ripping selected title(s): #${currentDrive.retry_selected_titles.join(', #')}`
+                      : 'Retract tray and retry ripping this disc'
+                  }
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                   <span>Retry</span>
