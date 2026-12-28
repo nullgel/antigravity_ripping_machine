@@ -653,15 +653,15 @@ INSTRUCTIONS:
         if len(valid_candidates) < 2:
             return None
 
-        candidate_media: list[tuple[dict, dict]] = []
+        candidate_media: list[tuple[dict, list[dict]]] = []
         valid_indices: set[int] = set()
         for cand in valid_candidates:
             tidx = int(cand["track_index"])
             valid_indices.add(tidx)
             img_paths = [Path(p) for p in (cand.get("image_paths") or []) if p]
-            parts = self._load_image_parts(img_paths, max_images=1)
+            parts = self._load_image_parts(img_paths, max_images=2)
             if parts:
-                candidate_media.append((cand, parts[0]))
+                candidate_media.append((cand, parts))
 
         if not candidate_media:
             return None
@@ -671,36 +671,65 @@ INSTRUCTIONS:
             tidx = int(cand["track_index"])
             dur = int(cand.get("duration_seconds") or 0)
             src = cand.get("source_file") or "unknown"
-            cand_lines.append(
-                f"- Image {idx}: track_index={tidx} | file='{cand.get('raw_filename') or tidx}' | "
-                f"duration={dur // 60}m {dur % 60}s ({dur}s) | source={src}"
-            )
+            line_parts = [
+                f"Candidate {idx}: track_index={tidx}",
+                f"file='{cand.get('raw_filename') or tidx}'",
+                f"duration={dur // 60}m {dur % 60}s ({dur}s)",
+                f"source={src}",
+            ]
+            size_bytes = int(cand.get("video_bytes") or cand.get("raw_size_bytes") or 0)
+            if size_bytes > 0:
+                line_parts.append(f"size={size_bytes / (1024 ** 3):.2f} GB")
+            audio_summary = str(cand.get("audio_summary") or "").strip()
+            audio_cnt = int(cand.get("audio_track_count") or 0)
+            if audio_summary or audio_cnt > 0:
+                label = f"audio=[{audio_summary}]" if audio_summary else "audio=[]"
+                if audio_cnt > 0:
+                    label += f" ({audio_cnt} track(s))"
+                line_parts.append(label)
+            v_cnt = int(cand.get("video_stream_count") or 0)
+            if v_cnt > 1:
+                line_parts.append(f"video_streams={v_cnt} (possible PiP)")
+            cand_lines.append("- " + " | ".join(line_parts))
 
         prompt = f"""
-You are selecting the English theatrical main-feature track on a multi-angle Blu-ray disc for '{movie_title}'.
-Studios (especially Disney/Pixar) place parallel playlists on the same disc with localized title cards or credits (e.g., English "BRAVE" vs French "REBELLE" vs Spanish "VALIENTE").
+You are selecting the true English theatrical main-feature track on a multi-playlist / multi-angle Blu-ray disc for '{movie_title}'.
+Studios commonly place parallel same-length playlists on the same disc:
+- Studio Ghibli/anime full-length storyboard or animatic angles alongside the finished theatrical animation.
+- Picture-in-Picture (PiP), behind-the-scenes overlays, video commentary, or stereo-only alternate playlists alongside the main 5.1/7.1 feature.
+- Localized title-card / opening-credit playlists (e.g., English "BRAVE" vs French "REBELLE" vs Spanish "VALIENTE").
 
-CANDIDATE TRACKS (each followed in order by its sample frame):
+CANDIDATE TRACKS (each followed in order by its sample frame(s)):
 {chr(10).join(cand_lines)}
 
-INSTRUCTIONS:
-1. Inspect the visible title text or on-screen text in each labeled frame image.
-2. Select the single `track_index` corresponding to the **English** theatrical version.
-3. If the text is unreadable or identical across all frames, set `"selected_track_index": null` and `confidence < 0.75`.
-4. Output ONLY valid JSON:
+INSTRUCTIONS (evaluate in priority order):
+1. **Finished theatrical film vs bonus/alternate video**: Reject any track showing storyboard sketches, animatics, rough pencil drawings, Picture-in-Picture overlays, behind-the-scenes boxes, or video commentary. Select the clean, finished theatrical movie.
+2. **English theatrical version vs localized alternate playlists**: If multiple clean theatrical tracks show different on-screen title cards or credits (e.g., English vs French/Spanish), select the **English** theatrical version.
+3. **Primary surround/lossless audio & full-bitrate video**: If frames across clean theatrical tracks look visually identical, select the track with **primary surround/lossless audio** (e.g., 5.1/7.1 TrueHD, DTS-HD MA, or 5.1 AC-3/DTS over 2.0 Stereo-only or commentary-only audio) and higher bitrate/file size.
+4. Only set `"selected_track_index": null` and `confidence < 0.75` if all candidates are truly indistinguishable in both frames and metadata.
+5. Output ONLY valid JSON:
 {{
   "selected_track_index": <int or null>,
   "confidence": <float 0.0 to 1.0>,
-  "reasoning": "<brief explanation referencing the text observed in the winning frame>"
+  "reasoning": "<brief explanation referencing the winning frame/content and/or audio/size metadata>"
 }}
 """
+        def _frame_label(cand_dict: dict, frame_pos: int, total_frames: int) -> str:
+            tidx_val = int(cand_dict["track_index"])
+            fname = cand_dict.get("raw_filename") or ""
+            if total_frames >= 2:
+                kind = "Opening frame" if frame_pos == 0 else "Mid-film frame"
+                return f"{kind} for track_index={tidx_val} ({fname}):"
+            return f"Frame for track_index={tidx_val} ({fname}):"
+
         try:
             if self.client:
                 from google.genai import types
                 contents: list[Any] = [prompt]
-                for cand, img in candidate_media:
-                    contents.append(f"Frame for track_index={int(cand['track_index'])} ({cand.get('raw_filename') or ''}):")
-                    contents.append(types.Part.from_bytes(data=img["data"], mime_type=img["mime_type"]))
+                for cand, imgs in candidate_media:
+                    for f_pos, img in enumerate(imgs):
+                        contents.append(_frame_label(cand, f_pos, len(imgs)))
+                        contents.append(types.Part.from_bytes(data=img["data"], mime_type=img["mime_type"]))
 
                 res = await asyncio.wait_for(
                     asyncio.to_thread(
@@ -716,9 +745,10 @@ INSTRUCTIONS:
                 )
             elif hasattr(self, "legacy_model"):
                 legacy_contents: list[Any] = [prompt]
-                for cand, img in candidate_media:
-                    legacy_contents.append(f"Frame for track_index={int(cand['track_index'])} ({cand.get('raw_filename') or ''}):")
-                    legacy_contents.append({"mime_type": img["mime_type"], "data": img["data"]})
+                for cand, imgs in candidate_media:
+                    for f_pos, img in enumerate(imgs):
+                        legacy_contents.append(_frame_label(cand, f_pos, len(imgs)))
+                        legacy_contents.append({"mime_type": img["mime_type"], "data": img["data"]})
                 res = await asyncio.wait_for(
                     asyncio.to_thread(self.legacy_model.generate_content, legacy_contents),
                     timeout=25.0,

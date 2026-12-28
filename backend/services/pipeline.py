@@ -2135,21 +2135,36 @@ async def _resolve_movie_duplicate_tracks(
                     if ct_path and ct_path.exists():
                         first_ch_end = ct.get("first_chapter_end_sec")
                         dur = int(ct.get("duration_seconds") or 0)
-                        ts = (
+                        open_ts = (
                             max(5, int(first_ch_end) - 3)
                             if isinstance(first_ch_end, int) and 15 <= first_ch_end <= 900
                             else max(15, int(dur * 0.045))
                         )
-                        branch_img = thumbs_dir / f"{job_id}_branch_t{tidx}.jpg"
-                        temp_imgs.append(branch_img)
-                        extracted = await media_analyzer.extract_frame_at(ct_path, branch_img, ts)
-                        if extracted and extracted.exists():
-                            img_list.append(extracted)
+                        open_img = thumbs_dir / f"{job_id}_branch_t{tidx}_open.jpg"
+                        temp_imgs.append(open_img)
+                        extracted_open = await media_analyzer.extract_frame_at(ct_path, open_img, open_ts)
+                        if extracted_open and extracted_open.exists():
+                            img_list.append(extracted_open)
+                        mid_ts = max(120, int(dur * 0.35)) if dur >= 360 else max(30, dur // 2)
+                        if abs(mid_ts - open_ts) >= 30:
+                            mid_img = thumbs_dir / f"{job_id}_branch_t{tidx}_mid.jpg"
+                            temp_imgs.append(mid_img)
+                            extracted_mid = await media_analyzer.extract_frame_at(ct_path, mid_img, mid_ts)
+                            if extracted_mid and extracted_mid.exists():
+                                img_list.append(extracted_mid)
                     candidates.append({
                         "track_index": tidx,
                         "raw_filename": ct.get("raw_filename"),
                         "duration_seconds": ct.get("duration_seconds"),
                         "source_file": ct.get("source_file"),
+                        "raw_size_bytes": ct.get("raw_size_bytes"),
+                        "video_bytes": ct.get("video_bytes"),
+                        "audio_track_count": ct.get("audio_track_count"),
+                        "max_audio_channels": ct.get("max_audio_channels"),
+                        "has_lossless_audio": ct.get("has_lossless_audio"),
+                        "has_english_surround": ct.get("has_english_surround"),
+                        "audio_summary": ct.get("audio_summary"),
+                        "video_stream_count": ct.get("video_stream_count"),
                         "image_paths": img_list,
                     })
                 await api.emit_log(
@@ -2275,6 +2290,12 @@ async def process_ripped_tracks(
             chapter_count: Optional[int] = None
             first_chapter_end_sec: Optional[int] = None
             raw_size_bytes = 0
+            audio_track_count = 0
+            max_audio_channels = 0
+            has_lossless_audio = False
+            has_english_surround = False
+            audio_summary = ""
+            video_stream_count = 0
             mkv_meta = makemkv_meta_by_file.get(raw_file.name) or {}
             try:
                 raw_size_bytes = int(raw_file.stat().st_size)
@@ -2283,8 +2304,12 @@ async def process_ripped_tracks(
             try:
                 probe_info = await api.media_analyzer.probe(raw_file)
                 if isinstance(probe_info, dict):
+                    streams = probe_info.get("streams") or []
+                    video_stream_count = sum(
+                        1 for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"
+                    )
                     v_stream = next(
-                        (s for s in probe_info.get("streams", []) if s.get("codec_type") == "video"),
+                        (s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"),
                         None,
                     )
                     if isinstance(v_stream, dict):
@@ -2296,6 +2321,45 @@ async def process_ripped_tracks(
                                 v_bytes = int(tv or 0)
                             elif tk.startswith("NUMBER_OF_FRAMES"):
                                 v_frames = int(tv or 0)
+                    audio_streams = [
+                        s for s in streams if isinstance(s, dict) and s.get("codec_type") == "audio"
+                    ]
+                    audio_track_count = len(audio_streams)
+                    audio_parts: list[str] = []
+                    for a_idx, a_stream in enumerate(audio_streams):
+                        codec = str(a_stream.get("codec_name") or "").lower()
+                        profile = str(a_stream.get("profile") or "").lower()
+                        ch = int(a_stream.get("channels") or 0)
+                        a_tags = a_stream.get("tags") or {}
+                        lang = str(a_tags.get("language") or a_tags.get("LANGUAGE") or "").strip().lower()
+                        title = str(a_tags.get("title") or a_tags.get("TITLE") or "").strip()
+                        title_low = title.lower()
+                        if ch > max_audio_channels:
+                            max_audio_channels = ch
+                        if (
+                            codec in ("truehd", "flac", "mlp")
+                            or codec.startswith("pcm_")
+                            or (codec == "dts" and any(k in profile for k in ("hd", "ma", "hra")))
+                        ):
+                            has_lossless_audio = True
+                        if (
+                            ch >= 6
+                            and lang in ("", "eng", "en", "und")
+                            and not any(k in title_low for k in ("commentary", "descriptive", "audio description"))
+                        ):
+                            has_english_surround = True
+                        if a_idx < 4:
+                            ch_label = {8: "7.1", 6: "5.1", 2: "2.0", 1: "1.0"}.get(
+                                ch, f"{ch}ch" if ch > 0 else ""
+                            )
+                            part_tokens = [tok for tok in (codec or "audio", ch_label) if tok]
+                            part = " ".join(part_tokens)
+                            if lang:
+                                part += f" ({lang})"
+                            if title and any(k in title_low for k in ("commentary", "stereo", "surround", "descriptive")):
+                                part += f" [{title[:24]}]"
+                            audio_parts.append(part)
+                    audio_summary = ", ".join(audio_parts)
                     chapters_list = probe_info.get("chapters")
                     if isinstance(chapters_list, list):
                         chapter_count = len(chapters_list)
@@ -2322,6 +2386,12 @@ async def process_ripped_tracks(
                 "video_height": v_height,
                 "resolution": res_str,
                 "raw_size_bytes": raw_size_bytes,
+                "audio_track_count": audio_track_count,
+                "max_audio_channels": max_audio_channels,
+                "has_lossless_audio": has_lossless_audio,
+                "has_english_surround": has_english_surround,
+                "audio_summary": audio_summary,
+                "video_stream_count": video_stream_count,
                 "chapter_count": chapter_count,
                 "first_chapter_end_sec": first_chapter_end_sec,
                 "source_file": mkv_meta.get("source_file"),

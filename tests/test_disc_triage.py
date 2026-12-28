@@ -1399,4 +1399,331 @@ async def test_tmdb_movie_match_prevents_profile_pause_when_triage_fails(tmp_pat
     assert final_job["active_profile"] == "bluray_live_action"
 
 
+def test_pick_deterministic_movie_winner_audio_and_size_priority():
+    from backend.intelligence.disc_triage import pick_deterministic_movie_winner
+
+    # 1. Goonies scenario: t00 is 2.0 stereo only; t01 is 5.1 TrueHD + commentary
+    goonies_cluster = [
+        {
+            "track_index": 0,
+            "raw_filename": "The Goonies_t00.mkv",
+            "duration_seconds": 6835,
+            "chapter_count": 32,
+            "raw_size_bytes": 22 * 1024**3,
+            "audio_track_count": 1,
+            "max_audio_channels": 2,
+            "has_lossless_audio": False,
+            "has_english_surround": False,
+            "audio_summary": "ac3 2.0 (eng) [Stereo]",
+        },
+        {
+            "track_index": 1,
+            "raw_filename": "The Goonies_t01.mkv",
+            "duration_seconds": 6835,
+            "chapter_count": 32,
+            "raw_size_bytes": 24 * 1024**3,
+            "audio_track_count": 3,
+            "max_audio_channels": 6,
+            "has_lossless_audio": True,
+            "has_english_surround": True,
+            "audio_summary": "truehd 5.1 (eng), ac3 5.1 (eng), ac3 2.0 (eng) [Commentary]",
+        },
+    ]
+    winner, reason = pick_deterministic_movie_winner(goonies_cluster)
+    assert winner["track_index"] == 1
+    assert "Primary audio priority" in reason
+    assert "truehd 5.1" in reason
+
+    # 2. Spirited Away scenario: storyboard is 16 GB 5.1 AC-3; finished film is 26 GB 5.1 DTS-HD MA
+    spirited_cluster = [
+        {
+            "track_index": 1,
+            "raw_filename": "Spirited Away_t01.mkv",
+            "duration_seconds": 7475,
+            "chapter_count": 28,
+            "raw_size_bytes": 16 * 1024**3,
+            "audio_track_count": 2,
+            "max_audio_channels": 6,
+            "has_lossless_audio": False,
+            "has_english_surround": True,
+            "audio_summary": "ac3 5.1 (eng), ac3 5.1 (jpn)",
+        },
+        {
+            "track_index": 2,
+            "raw_filename": "Spirited Away_t02.mkv",
+            "duration_seconds": 7475,
+            "chapter_count": 28,
+            "raw_size_bytes": 26 * 1024**3,
+            "audio_track_count": 2,
+            "max_audio_channels": 6,
+            "has_lossless_audio": True,
+            "has_english_surround": True,
+            "audio_summary": "dts 5.1 (eng), dts 5.1 (jpn)",
+        },
+    ]
+    winner_sa, reason_sa = pick_deterministic_movie_winner(spirited_cluster)
+    assert winner_sa["track_index"] == 2
+    assert "Primary audio priority" in reason_sa
+
+    # 3. Equal audio, >10% smaller storyboard/PiP video -> picks larger main feature
+    size_cluster = [
+        {
+            "track_index": 1,
+            "raw_filename": "Ghibli_t01.mkv",
+            "duration_seconds": 7475,
+            "chapter_count": 28,
+            "raw_size_bytes": 16 * 1024**3,
+            "audio_track_count": 1,
+            "max_audio_channels": 6,
+            "has_lossless_audio": False,
+            "has_english_surround": True,
+        },
+        {
+            "track_index": 2,
+            "raw_filename": "Ghibli_t02.mkv",
+            "duration_seconds": 7475,
+            "chapter_count": 28,
+            "raw_size_bytes": 26 * 1024**3,
+            "audio_track_count": 1,
+            "max_audio_channels": 6,
+            "has_lossless_audio": False,
+            "has_english_surround": True,
+        },
+    ]
+    winner_sz, reason_sz = pick_deterministic_movie_winner(size_cluster)
+    assert winner_sz["track_index"] == 2
+    assert "bitrate/size" in reason_sz
+
+    # 4. Equal audio & <1% size jitter -> respects playlist order / shorter theatrical cut
+    jitter_cluster = [
+        {
+            "track_index": 0,
+            "raw_filename": "Clone_t00.mkv",
+            "duration_seconds": 5652,
+            "chapter_count": 37,
+            "source_file": "00802.mpls",
+            "raw_size_bytes": int(28.15 * 1024**3),
+            "audio_track_count": 2,
+            "max_audio_channels": 6,
+            "has_lossless_audio": True,
+            "has_english_surround": True,
+        },
+        {
+            "track_index": 1,
+            "raw_filename": "Clone_t01.mkv",
+            "duration_seconds": 5652,
+            "chapter_count": 37,
+            "source_file": "00801.mpls",
+            "raw_size_bytes": int(28.12 * 1024**3),
+            "audio_track_count": 2,
+            "max_audio_channels": 6,
+            "has_lossless_audio": True,
+            "has_english_surround": True,
+        },
+    ]
+    winner_jit, reason_jit = pick_deterministic_movie_winner(jitter_cluster)
+    assert winner_jit["track_index"] == 1
+    assert "Playlist order priority" in reason_jit
+
+
+@pytest.mark.asyncio
+async def test_select_english_feature_track_attaches_two_frames_and_metadata(tmp_path: Path):
+    imgs = []
+    for name in ("t1_open.jpg", "t1_mid.jpg", "t2_open.jpg", "t2_mid.jpg"):
+        p = tmp_path / name
+        p.write_bytes(b"\xff\xd8\xff\xe0" + name.encode())
+        imgs.append(p)
+
+    matcher = GeminiMatcher(api_key="")
+    matcher.api_key = "test-key"
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = SimpleNamespace(
+        text=json.dumps({
+            "selected_track_index": 2,
+            "confidence": 0.96,
+            "reasoning": "Track 2 shows finished full-color animation and lossless 5.1 audio; track 1 shows storyboard sketches.",
+        })
+    )
+    matcher.client = mock_client
+
+    candidates = [
+        {
+            "track_index": 1,
+            "raw_filename": "Spirited Away_t01.mkv",
+            "duration_seconds": 7475,
+            "source_file": "unknown",
+            "raw_size_bytes": 18 * 1024**3,
+            "audio_track_count": 1,
+            "max_audio_channels": 2,
+            "audio_summary": "ac3 2.0 (eng) [Stereo]",
+            "video_stream_count": 2,
+            "image_paths": [imgs[0], imgs[1]],
+        },
+        {
+            "track_index": 2,
+            "raw_filename": "Spirited Away_t02.mkv",
+            "duration_seconds": 7475,
+            "source_file": "unknown",
+            "raw_size_bytes": 26 * 1024**3,
+            "audio_track_count": 2,
+            "max_audio_channels": 6,
+            "audio_summary": "dts 5.1 (eng), dts 5.1 (jpn)",
+            "video_stream_count": 1,
+            "image_paths": [imgs[2], imgs[3]],
+        },
+    ]
+
+    result = await matcher.select_english_feature_track("Spirited Away", candidates)
+    assert result is not None
+    sel_idx, conf, _reason = result
+    assert sel_idx == 2
+    assert conf == 0.96
+
+    call_contents = mock_client.models.generate_content.call_args.kwargs["contents"]
+    prompt_text = call_contents[0]
+    assert "storyboard" in prompt_text.lower()
+    assert "picture-in-picture" in prompt_text.lower()
+    assert "18.00 GB" in prompt_text
+    assert "26.00 GB" in prompt_text
+    assert "ac3 2.0 (eng) [Stereo]" in prompt_text
+    assert "dts 5.1 (eng)" in prompt_text
+    assert "video_streams=2 (possible PiP)" in prompt_text
+
+    labels = [item for item in call_contents[1:] if isinstance(item, str)]
+    assert len(labels) == 4
+    assert "Opening frame for track_index=1" in labels[0]
+    assert "Mid-film frame for track_index=1" in labels[1]
+    assert "Opening frame for track_index=2" in labels[2]
+    assert "Mid-film frame for track_index=2" in labels[3]
+
+
+@pytest.mark.asyncio
+async def test_pipeline_movie_branch_check_sends_mid_frame_and_falls_back_to_surround(tmp_path: Path):
+    store = JobStore(tmp_path / "goonies_dedup.db")
+    await store.init_db()
+    job_id = "job_goonies_fb"
+    staging_dir = tmp_path / "staging"
+    raw_dir = _make_raw_disc(
+        staging_dir,
+        job_id,
+        "THE_GOONIES",
+        [(0, 6835, 2000), (1, 6835, 2200)],
+    )
+    await store.create_job(job_id, "THE_GOONIES", "BD", "/dev/sr5")
+
+    transcoded: list[str] = []
+
+    async def fake_transcode(input_file, output_file, preset="", progress_callback=None, on_start=None, **kwargs):
+        transcoded.append(Path(input_file).name)
+        if progress_callback:
+            progress_callback(100.0, 100.0, 0)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        output_file.write_bytes(b"encoded")
+        return output_file
+
+    fake_tx = MagicMock()
+    fake_tx.transcode_track = fake_transcode
+    fake_tx.cancel = AsyncMock()
+
+    probe_map = {
+        "THE_GOONIES_t00.mkv": {
+            "streams": [
+                {"codec_type": "video", "width": 1920, "height": 1080},
+                {"codec_type": "audio", "codec_name": "ac3", "channels": 2, "tags": {"language": "eng", "title": "Stereo"}},
+            ],
+            "chapters": [{"end_time": "240.0"}] * 32,
+        },
+        "THE_GOONIES_t01.mkv": {
+            "streams": [
+                {"codec_type": "video", "width": 1920, "height": 1080},
+                {"codec_type": "audio", "codec_name": "truehd", "channels": 6, "tags": {"language": "eng", "title": "Surround"}},
+                {"codec_type": "audio", "codec_name": "ac3", "channels": 2, "tags": {"language": "eng", "title": "Commentary"}},
+            ],
+            "chapters": [{"end_time": "240.0"}] * 32,
+        },
+    }
+
+    frame_calls: list[tuple[str, int]] = []
+
+    async def fake_extract_frame_at(video_path: Path, output_path: Path, ts: int):
+        frame_calls.append((video_path.name, ts))
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"\xff\xd8\xff\xe0FRAME")
+        return output_path
+
+    fake_analyzer = MagicMock()
+    fake_analyzer.get_duration = AsyncMock(return_value=6835)
+    fake_analyzer.probe = AsyncMock(side_effect=lambda p: probe_map[Path(p).name])
+    fake_analyzer.extract_triage_preview_frames = AsyncMock(return_value=[])
+    fake_analyzer.extract_subtitles_sample = AsyncMock(return_value="")
+    fake_analyzer.extract_thumbnail = AsyncMock(return_value=None)
+    fake_analyzer.extract_frame_at = AsyncMock(side_effect=fake_extract_frame_at)
+
+    fake_fetcher = MagicMock()
+    fake_fetcher.clean_disc_title.return_value = ("The Goonies", 1985, None)
+    fake_fetcher.get_canonical_episodes = AsyncMock(return_value=[])
+    fake_fetcher.search_show = AsyncMock(return_value=None)
+    fake_fetcher.is_show_animated = AsyncMock(return_value=False)
+    fake_fetcher.map_disc_tracks_deterministically.return_value = []
+    fake_fetcher.boxset_registry = None
+
+    triage_res = DiscTriageResult(
+        media_type="movie",
+        canonical_title="The Goonies",
+        year=1985,
+        is_animated=False,
+        confidence=0.99,
+        tracks=[
+            TrackTriageDecision(track_index=0, role="main_feature", title="The Goonies", confidence=0.99),
+            TrackTriageDecision(track_index=1, role="main_feature", title="The Goonies", confidence=0.99),
+        ],
+    )
+    fake_matcher = MagicMock()
+    fake_matcher.api_key = "test-key"
+    fake_matcher.model_name = "gemini-test"
+    fake_matcher.client = MagicMock()
+    fake_matcher.triage_disc = AsyncMock(return_value=triage_res)
+    # Simulate inconclusive AI branch result -> fallback MUST still pick TrueHD 5.1 (t01) over Stereo (t00)
+    fake_matcher.select_english_feature_track = AsyncMock(return_value=None)
+
+    with (
+        patch.object(api_main, "job_store", store),
+        patch.object(api_main.settings, "staging_dir", staging_dir),
+        patch.object(api_main.settings, "transcode_enabled", True),
+        patch.object(api_main.settings, "review_mode", True),
+        patch.object(api_main.settings, "quality_profile", "auto"),
+        patch.object(api_main.settings, "pre_transcode_ai_triage", True),
+        patch.object(api_main.settings, "gemini_api_key", "test-key"),
+        patch.object(api_main, "gemini_matcher", fake_matcher),
+        patch.object(api_main, "transcoder", fake_tx),
+        patch.object(api_main, "media_analyzer", fake_analyzer),
+        patch.object(api_main, "metadata_fetcher", fake_fetcher),
+        patch.object(api_main, "_probe_video_size", return_value=(1920, 1080)),
+        patch.object(api_main, "broadcast_ws", new=AsyncMock()),
+        patch.object(api_main, "emit_log", new=AsyncMock()),
+    ):
+        await process_ripped_tracks(job_id, "THE_GOONIES", "BD", raw_dir, "/dev/sr5")
+
+    # Opening (237s) + mid-film (~35% = 2392s) frames extracted for both candidates
+    assert ("THE_GOONIES_t00.mkv", 237) in frame_calls
+    assert ("THE_GOONIES_t00.mkv", 2392) in frame_calls
+    assert ("THE_GOONIES_t01.mkv", 237) in frame_calls
+    assert ("THE_GOONIES_t01.mkv", 2392) in frame_calls
+
+    passed_candidates = fake_matcher.select_english_feature_track.await_args.args[1]
+    assert len(passed_candidates[0]["image_paths"]) == 2
+    assert passed_candidates[0]["max_audio_channels"] == 2
+    assert passed_candidates[1]["has_lossless_audio"] is True
+    assert passed_candidates[1]["max_audio_channels"] == 6
+    assert "truehd 5.1 (eng)" in passed_candidates[1]["audio_summary"]
+
+    # Deterministic fallback chose t01 (5.1 TrueHD) instead of t00 (2.0 Stereo)
+    assert transcoded == ["THE_GOONIES_t01.mkv"]
+    tracks = {t["track_index"]: t for t in await store.get_tracks_for_job(job_id)}
+    assert tracks[1]["status"] == "staged"
+    assert tracks[0]["status"] == "ignored"
+    assert "Primary audio priority" in tracks[0]["reasoning"]
+
+
+
 

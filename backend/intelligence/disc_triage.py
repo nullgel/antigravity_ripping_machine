@@ -75,7 +75,41 @@ def pick_deterministic_movie_winner(cluster_tracks: list[dict]) -> tuple[dict, s
         dur = int(t.get("duration_seconds") or 0)
         return longer_count >= 2 and 5 <= (max_dur - dur) <= 120
 
+    def _size_of(t: dict) -> int:
+        return int(t.get("video_bytes") or t.get("raw_size_bytes") or 0)
+
+    def _has_eng_surround(t: dict) -> bool:
+        if "has_english_surround" in t:
+            return bool(t.get("has_english_surround"))
+        return int(t.get("max_audio_channels") or 0) >= 6
+
+    has_audio_signal = any(
+        int(t.get("max_audio_channels") or 0) > 0
+        or bool(t.get("has_lossless_audio"))
+        or bool(t.get("has_english_surround"))
+        for t in cluster_tracks
+    )
+    any_eng_surround = any(_has_eng_surround(t) for t in cluster_tracks)
+    any_lossless = any(bool(t.get("has_lossless_audio")) for t in cluster_tracks)
+    max_size = max((_size_of(t) for t in cluster_tracks), default=0)
+
+    def _audio_rank(t: dict) -> tuple[int, int, int, int]:
+        if not has_audio_signal:
+            return (0, 0, 0, 0)
+        no_eng_surround = (0 if _has_eng_surround(t) else 1) if any_eng_surround else 0
+        no_lossless = (0 if t.get("has_lossless_audio") else 1) if any_lossless else 0
+        neg_max_ch = -int(t.get("max_audio_channels") or 0)
+        neg_audio_cnt = -int(t.get("audio_track_count") or 0)
+        return (no_eng_surround, no_lossless, neg_max_ch, neg_audio_cnt)
+
+    def _small_video_penalty(t: dict) -> int:
+        sz = _size_of(t)
+        if max_size > 0 and sz > 0 and ((max_size - sz) / max_size) >= 0.10:
+            return 1
+        return 0
+
     def _sort_key(t: dict) -> tuple:
+        no_eng_surround, no_lossless, neg_max_ch, neg_audio_cnt = _audio_rank(t)
         src = str(t.get("source_file") or "")
         is_not_mpls = 0 if src.lower().endswith(".mpls") else 1
         ch = t.get("chapter_count")
@@ -83,9 +117,28 @@ def pick_deterministic_movie_winner(cluster_tracks: list[dict]) -> tuple[dict, s
         mpls_num = _mpls_number(src)
         mpls_rank = mpls_num if mpls_num is not None else 999999
         shorter_rank = 0 if _is_unique_shorter_credits(t) else 1
-        return (is_not_mpls, un_chaptered, mpls_rank, shorter_rank, int(t.get("track_index") or 0))
+        return (
+            no_eng_surround,
+            no_lossless,
+            neg_max_ch,
+            neg_audio_cnt,
+            _small_video_penalty(t),
+            is_not_mpls,
+            un_chaptered,
+            mpls_rank,
+            shorter_rank,
+            int(t.get("track_index") or 0),
+        )
 
     winner = min(cluster_tracks, key=_sort_key)
+    others = [t for t in cluster_tracks if t is not winner]
+    w_audio = _audio_rank(winner)
+    if has_audio_signal and any(w_audio < _audio_rank(o) for o in others):
+        audio_label = str(winner.get("audio_summary") or "").strip() or f"{int(winner.get('max_audio_channels') or 0)}ch"
+        return winner, f"Primary audio priority ({audio_label})"
+    w_small = _small_video_penalty(winner)
+    if w_small == 0 and any(_small_video_penalty(o) == 1 for o in others):
+        return winner, "Higher video bitrate/size main-feature priority"
     src = str(winner.get("source_file") or "")
     if _mpls_number(src) is not None:
         return winner, f"Playlist order priority ({src})"
