@@ -75,7 +75,7 @@ export default function LiveLogs({ logs, onClear }) {
         <div className="p-5 pt-4">
           <div 
             ref={containerRef}
-            className="h-48 overflow-y-auto font-mono text-[11px] space-y-1 p-3.5 bg-slate-950/60 rounded-xl border border-slate-800/80 text-slate-300 min-h-0"
+            className="h-[42rem] min-h-[12rem] resize-y overflow-y-auto font-mono text-[11px] space-y-1 p-3.5 bg-slate-950/60 rounded-xl border border-slate-800/80 text-slate-300"
           >
             {logs.length === 0 ? (
               <div className="text-slate-600 italic py-4">Waiting for rip and identification events...</div>
