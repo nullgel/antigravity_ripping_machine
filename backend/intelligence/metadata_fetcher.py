@@ -1117,7 +1117,8 @@ class MetadataFetcher:
         (e.g. A1/B1/C1 triplets with identical runtimes, C/D cuts matching an A track,
         or non-sequential alternate PGCs like F4/F8 in the same VTS).
         Never flags distinct episodes in sequential VTS slots (e.g. C4, D4, E4, F4)
-        or consecutive multi-episode titles (e.g. D1, D2) even when durations match.
+        or consecutive/constant-step multi-episode titles (e.g. D1, D2 or Fox B1, B3, B5, B7, B9)
+        even when durations match.
         Returns a set of 0-based positions in `tracks` to treat as duplicate cuts.
         """
         def _parse_track(t: dict) -> Optional[tuple[str, int, str, int]]:
@@ -1164,10 +1165,21 @@ class MetadataFetcher:
         for idx, (letter, num, _, _) in parsed_entries.items():
             prev_p = parsed_entries.get(idx - 1)
             next_p = parsed_entries.get(idx + 1)
-            if (prev_p and prev_p[0] == letter and prev_p[1] == num - 1) or (
-                next_p and next_p[0] == letter and next_p[1] == num + 1
+            # 1. Adjacent same-VTS titles with small episode step (+1 like C1,C2,C3 or +2 like Fox B1,B3,B5,B7,B9)
+            if (prev_p and prev_p[0] == letter and 1 <= (num - prev_p[1]) <= 2) or (
+                next_p and next_p[0] == letter and 1 <= (next_p[1] - num) <= 2
             ):
                 consecutive_same_vts_indices.add(idx)
+            # 2. Runs of 3+ adjacent same-VTS titles with any constant positive step (e.g. B1, B4, B7)
+            elif (
+                prev_p
+                and next_p
+                and prev_p[0] == letter
+                and next_p[0] == letter
+                and (num - prev_p[1]) > 0
+                and (next_p[1] - num) == (num - prev_p[1])
+            ):
+                consecutive_same_vts_indices.update((idx - 1, idx, idx + 1))
 
         duplicates: set[int] = set()
         group_primary_idx: Optional[int] = None

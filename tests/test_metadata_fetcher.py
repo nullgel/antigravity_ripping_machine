@@ -1279,6 +1279,49 @@ def test_flintstones_cross_vts_c6_after_b5_not_marked_duplicate():
     assert fetcher._find_duplicate_title_cuts(identical_tracks) == {4}
 
 
+def test_simpsons_step2_same_vts_cbr_episodes_not_marked_duplicate():
+    """
+    Mirrors SIMPSONS_S11_D1 (f1941f2d): Fox authors consecutive episodes in the same VTS
+    stepping by +2 (B1, B3, B5, B7, B9), all ~1355s with nearly identical CBR video_bytes
+    (<0.1% diff). None must be dropped unless video_bytes AND video_frames are byte-identical.
+    """
+    fetcher = MetadataFetcher()
+    catalog = [
+        {"season": 11, "episode": ep, "title": f"S11E{ep:02d}", "runtime": 23}
+        for ep in range(1, 23)
+    ]
+
+    tracks = [
+        {"id": "s11d1_t01", "track_index": 0, "duration_seconds": 1355, "raw_filename": "B1_t00.mkv", "video_frames": 32520, "video_bytes": 800_000_000},
+        {"id": "s11d1_t02", "track_index": 1, "duration_seconds": 1355, "raw_filename": "B3_t01.mkv", "video_frames": 32520, "video_bytes": 800_400_000},
+        {"id": "s11d1_t03", "track_index": 2, "duration_seconds": 1355, "raw_filename": "B5_t02.mkv", "video_frames": 32521, "video_bytes": 800_250_000},
+        {"id": "s11d1_t04", "track_index": 3, "duration_seconds": 1356, "raw_filename": "B7_t03.mkv", "video_frames": 32544, "video_bytes": 801_100_000},
+        {"id": "s11d1_t05", "track_index": 4, "duration_seconds": 1355, "raw_filename": "B9_t04.mkv", "video_frames": 32520, "video_bytes": 800_100_000},
+        {"id": "s11d1_t06", "track_index": 5, "duration_seconds": 436, "raw_filename": "D1_t05.mkv", "video_frames": 10464, "video_bytes": 210_000_000},
+    ]
+
+    assert fetcher._find_duplicate_title_cuts(tracks) == set()
+    mapped = fetcher.map_disc_tracks_deterministically(
+        "The Simpsons", 11, 1, tracks, catalog, raw_label="SIMPSONS_S11_D1"
+    )
+    assert [(m["canonical_season"], m["canonical_episode"]) for m in mapped[:5]] == [
+        (11, ep) for ep in range(1, 6)
+    ]
+    assert all(not m.get("is_duplicate_cut") for m in mapped[:5])
+
+    # Exact byte-identical + frame-identical B9_t04.mkv matching B1_t00.mkv must still be flagged
+    exact_dup = [dict(t) for t in tracks]
+    exact_dup[4].update({"video_frames": 32520, "video_bytes": 800_000_000})
+    assert fetcher._find_duplicate_title_cuts(exact_dup) == {4}
+
+    # Isolated adjacent +4 jump (F4 -> F8) with <0.1% CBR diff must still be flagged
+    jump_tracks = [
+        {"id": "j_t01", "track_index": 0, "duration_seconds": 1324, "raw_filename": "F4_t00.mkv", "video_frames": 31776, "video_bytes": 500_000_000},
+        {"id": "j_t02", "track_index": 1, "duration_seconds": 1324, "raw_filename": "F8_t01.mkv", "video_frames": 31776, "video_bytes": 500_100_000},
+    ]
+    assert fetcher._find_duplicate_title_cuts(jump_tracks) == {1}
+
+
 
 
 
