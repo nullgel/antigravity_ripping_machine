@@ -1,10 +1,10 @@
 import React from 'react';
-import { Sparkles, Check, ListOrdered, Clapperboard, Tv, X, Copy, RotateCcw, ChevronDown, ChevronUp } from 'lucide-react';
+import { Sparkles, Check, ListOrdered, Clapperboard, Tv, X, Copy, RotateCcw, ChevronDown, ChevronUp, Zap, Cpu, Film } from 'lucide-react';
 import OpticalDiscIcon from '../icons/OpticalDiscIcon';
 import FilmCutIcon from '../icons/FilmCutIcon';
 import { DvdLogoIcon, BluRayLogoIcon, UltraHdLogoIcon } from '../icons/MediaFormatLogos';
 import { formatFileSize } from '../../utils/formatters';
-import { getDiscMediaFormat, partitionDiscTracksByDuplicates, analyzeDuplicateGroupRecommendations } from '../../utils/stagingHelpers';
+import { getDiscMediaFormat, getStagingProfileInfo, partitionDiscTracksByDuplicates, analyzeDuplicateGroupRecommendations } from '../../utils/stagingHelpers';
 import StagingTrackCard from './StagingTrackCard';
 
 export default function StagingDiscGroup({
@@ -65,6 +65,7 @@ export default function StagingDiscGroup({
   const discRevertableCount = discTracks.filter(t => Boolean(t.can_revert_ai_match)).length;
 
   const fmt = getDiscMediaFormat(firstTrack);
+  const profileInfo = getStagingProfileInfo(firstTrack);
   const is4K = fmt === '4K';
   const isBd = fmt === 'BD';
   const isDvd = fmt === 'DVD';
@@ -172,6 +173,23 @@ export default function StagingDiscGroup({
                     <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 text-[11px] font-mono font-semibold uppercase tracking-wider bg-slate-800/90 even:bg-slate-900/90 text-slate-300 border border-slate-700/80 shrink-0 rounded-none first:rounded-l-full last:rounded-r-full">
                       <Clapperboard className="w-3 h-3 text-slate-400 shrink-0" />
                       <span>Movie Mode</span>
+                    </span>
+                  )}
+                  {profileInfo && (
+                    <span
+                      className="inline-flex items-center space-x-1 px-2.5 py-0.5 text-[11px] font-mono font-semibold bg-slate-800/90 even:bg-slate-900/90 text-slate-300 border border-slate-700/80 shrink-0 rounded-none first:rounded-l-full last:rounded-r-full"
+                      title={`Quality Profile: ${profileInfo.title}`}
+                    >
+                      {profileInfo.icon === 'sparkles' ? (
+                        <Sparkles className="w-3 h-3 text-slate-400 shrink-0" />
+                      ) : profileInfo.icon === 'zap' ? (
+                        <Zap className="w-3 h-3 text-slate-400 shrink-0" />
+                      ) : profileInfo.icon === 'film' ? (
+                        <Film className="w-3 h-3 text-slate-400 shrink-0" />
+                      ) : (
+                        <Cpu className="w-3 h-3 text-slate-400 shrink-0" />
+                      )}
+                      <span>{profileInfo.label}</span>
                     </span>
                   )}
                 </div>

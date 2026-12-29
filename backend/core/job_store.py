@@ -362,9 +362,11 @@ class JobStore:
                 return results
 
     async def get_staged_tracks(self) -> list[dict]:
+        from backend.core.quality_profiles import PROFILES
+
         async with self.get_connection() as db:
             async with db.execute("""
-                SELECT t.*, j.disc_label, j.disc_type 
+                SELECT t.*, j.disc_label, j.disc_type, j.active_profile
                 FROM tracks t
                 JOIN jobs j ON t.job_id = j.id
                 WHERE t.status IN ('identified', 'staged')
@@ -382,6 +384,10 @@ class JobStore:
                         except Exception:
                             pass
                     d['file_size_bytes'] = size_bytes
+                    prof_id = d.get("active_profile")
+                    prof = PROFILES.get(prof_id) if prof_id else None
+                    d["profile_name"] = prof.name if prof else None
+                    d["encoder_type"] = prof.encoder_type if prof else None
                     results.append(d)
                 return results
 

@@ -37,6 +37,64 @@ export function getDiscMediaFormat(track) {
   return 'UNKNOWN';
 }
 
+export function getStagingProfileInfo(track) {
+  const profileId = track?.active_profile;
+  const profileName = track?.profile_name;
+  if (!profileId && !profileName) {
+    return null;
+  }
+  switch (profileId) {
+    case 'dvd_animation':
+      return {
+        label: 'Animation (CPU)',
+        icon: 'sparkles',
+        title: profileName || 'DVD: Animation (CPU x265)',
+      };
+    case 'dvd_live_action':
+      return {
+        label: 'Live Action (CPU)',
+        icon: 'film',
+        title: profileName || 'DVD: Live Action (CPU x265)',
+      };
+    case 'bluray_animation':
+      return {
+        label: 'Animation (GPU)',
+        icon: 'sparkles',
+        title: profileName || 'Blu-ray: Animation & CGI (10-bit NVENC)',
+      };
+    case 'bluray_live_action':
+      return {
+        label: 'Live Action (GPU)',
+        icon: 'zap',
+        title: profileName || 'Blu-ray: Live Action (NVIDIA NVENC)',
+      };
+    case 'bluray_archival':
+      return {
+        label: 'Archival (CPU)',
+        icon: 'cpu',
+        title: profileName || 'Blu-ray: Archival (CPU x265)',
+      };
+    case 'uhd_4k':
+      return {
+        label: 'Remux Passthrough',
+        icon: 'zap',
+        title: profileName || '4K UHD: Remux Passthrough (Original Quality)',
+      };
+    case 'uhd_4k_compressed':
+      return {
+        label: 'Compressed (GPU)',
+        icon: 'zap',
+        title: profileName || '4K UHD: Compressed (NVIDIA NVENC 2160p)',
+      };
+    default:
+      return {
+        label: profileName || profileId,
+        icon: 'cpu',
+        title: profileName || profileId,
+      };
+  }
+}
+
 export function formatDestinationPreview(track, formOverride = null) {
   const mediaType = (formOverride?.media_type || track.media_type || 'tv').toLowerCase();
   const rawShow = (formOverride?.show_title !== undefined ? formOverride.show_title : (track.canonical_show || 'Unknown Title')).trim();

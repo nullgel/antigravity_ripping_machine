@@ -251,3 +251,43 @@ async def test_drive_stats_isolated_by_serial_number_on_drive_swap(tmp_path: Pat
     assert len(old_moved_stats["recent_jobs"]) == 1
     assert old_moved_stats["recent_jobs"][0]["id"] == "job_old_1"
 
+
+@pytest.mark.asyncio
+async def test_get_staged_tracks_includes_job_profile_metadata(tmp_path: Path):
+    db_file = tmp_path / "test_staged_profile.db"
+    store = JobStore(db_file)
+    await store.init_db()
+
+    await store.create_job("job_moana", "MOANA", "BD", "/dev/sr5", active_profile="bluray_animation")
+    await store.add_track(
+        track_id="job_moana_t01",
+        job_id="job_moana",
+        track_index=0,
+        duration_sec=6420,
+        raw_filename="Moana_t00.mkv",
+        raw_path="/tmp/moana.mkv",
+    )
+    await store.update_track("job_moana_t01", status="staged")
+
+    await store.create_job("job_noprof", "MYSTERY", "DVD", "/dev/sr0")
+    await store.add_track(
+        track_id="job_noprof_t01",
+        job_id="job_noprof",
+        track_index=0,
+        duration_sec=1320,
+        raw_filename="title_t00.mkv",
+        raw_path="/tmp/m.mkv",
+    )
+    await store.update_track("job_noprof_t01", status="staged")
+
+    staged = {t["id"]: t for t in await store.get_staged_tracks()}
+    moana = staged["job_moana_t01"]
+    assert moana["active_profile"] == "bluray_animation"
+    assert moana["profile_name"] == "Blu-ray: Animation & CGI (10-bit NVENC)"
+    assert moana["encoder_type"] == "nvenc"
+
+    noprof = staged["job_noprof_t01"]
+    assert noprof["active_profile"] is None
+    assert noprof["profile_name"] is None
+    assert noprof["encoder_type"] is None
+
