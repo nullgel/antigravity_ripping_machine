@@ -31,18 +31,24 @@ export default function ApproveConfirmModal({ modal, onClose, onConfirm }) {
 
   const heading = modalType === 'all'
     ? 'Confirm Approve All'
+    : modalType === 'season'
+    ? `Confirm Approve Season ${modal.season}`
     : modalType === 'disc'
     ? 'Confirm Approve Disc'
     : 'Confirm Approve Track';
 
   const subtitle = modalType === 'all'
     ? `Move all ${previewItems.length} staged ${previewItems.length === 1 ? 'track' : 'tracks'} across ${modal.discCount} ${modal.discCount === 1 ? 'disc' : 'discs'} into the Plex library.`
+    : modalType === 'season'
+    ? `Move ${previewItems.length} staged ${previewItems.length === 1 ? 'track' : 'tracks'} for ${modal.showTitle} • Season ${modal.season} into the Plex library.`
     : modalType === 'disc'
     ? `Move ${previewItems.length} staged ${previewItems.length === 1 ? 'track' : 'tracks'} from ${modal.rawLabel} (${modal.show}) into the Plex library.`
     : 'Move this track into the Plex library.';
 
   const confirmLabel = modalType === 'all'
     ? `Confirm & Export All (${previewItems.length})`
+    : modalType === 'season'
+    ? `Confirm & Export Season (${previewItems.length})`
     : modalType === 'disc'
     ? `Confirm & Export Disc (${previewItems.length})`
     : 'Confirm & Export';
@@ -57,7 +63,7 @@ export default function ApproveConfirmModal({ modal, onClose, onConfirm }) {
                 ? 'bg-amber-500/10 border-amber-500/30 text-amber-400'
                 : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
             }`}>
-              {modalType === 'all' ? <CheckCheck className="w-5 h-5" /> : <Check className="w-5 h-5" />}
+              {modalType === 'all' || modalType === 'season' ? <CheckCheck className="w-5 h-5" /> : <Check className="w-5 h-5" />}
             </div>
             <div>
               <h3 className="text-base font-bold text-white tracking-wide">{heading}</h3>

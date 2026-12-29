@@ -2,7 +2,9 @@ import React, { useState } from 'react';
 import {
   Tv,
   Check,
+  CheckCheck,
   CheckCircle2,
+  Clock,
   AlertCircle,
   AlertTriangle,
   Copy,
@@ -149,7 +151,15 @@ function getSeasonMarkerStyle(season) {
   };
 }
 
-export default function SeriesProgressCard({ seriesList, onRefreshSeriesProgress, onDismissSeries }) {
+export default function SeriesProgressCard({
+  seriesList,
+  stagedByShowSeason = {},
+  approvingSeasonKeys,
+  isQueueBusy = false,
+  onRequestApproveSeason,
+  onRefreshSeriesProgress,
+  onDismissSeries,
+}) {
   const [expandedByShow, setExpandedByShow] = useState({});
   const [seasonFilterByShow, setSeasonFilterByShow] = useState({});
   const [showUnreleasedByShow, setShowUnreleasedByShow] = useState({});
@@ -610,6 +620,46 @@ export default function SeriesProgressCard({ seriesList, onRefreshSeriesProgress
                             {activeSeasonObj.on_disc === false ? 'Include in Tracker' : 'Mark Not on Disc'}
                           </span>
                         </button>
+
+                        {(() => {
+                          const seasonKey = `${(showTitle || '').toLowerCase().replace(/[^a-z0-9]/g, '')}::${Number(activeSeasonObj.season)}`;
+                          const seasonStaged = stagedByShowSeason?.[seasonKey] || { totalCount: 0, readyTracks: [], encodingCount: 0 };
+                          const isSeasonApproving = Boolean(approvingSeasonKeys && approvingSeasonKeys.has(seasonKey));
+                          if (!onRequestApproveSeason || seasonStaged.totalCount === 0) return null;
+                          const isReadyZero = seasonStaged.readyTracks.length === 0;
+                          return (
+                            <button
+                              type="button"
+                              disabled={isQueueBusy || isSeasonApproving || isReadyZero}
+                              onClick={() =>
+                                onRequestApproveSeason({
+                                  showTitle,
+                                  season: activeSeasonObj.season,
+                                  tracks: seasonStaged.readyTracks,
+                                })
+                              }
+                              className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-md border text-[11px] font-semibold transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed bg-emerald-600/20 hover:bg-emerald-600/35 border-emerald-500/40 text-emerald-200 hover:text-white"
+                              title={
+                                isReadyZero
+                                  ? `Waiting for encoding and Auto AI Match to finish on Season ${activeSeasonObj.season}`
+                                  : seasonStaged.encodingCount > 0
+                                  ? `Approve and export ${seasonStaged.readyTracks.length} ready staged track(s) in Season ${activeSeasonObj.season} to Plex (${seasonStaged.encodingCount} track(s) still encoding will be skipped)`
+                                  : `Approve and export all ${seasonStaged.readyTracks.length} staged track(s) in Season ${activeSeasonObj.season} to Plex`
+                              }
+                            >
+                              {isReadyZero && !isSeasonApproving ? (
+                                <Clock className="w-3 h-3 shrink-0" />
+                              ) : (
+                                <CheckCheck className={`w-3 h-3 shrink-0 ${isSeasonApproving ? 'animate-pulse' : ''}`} />
+                              )}
+                              <span>
+                                {isSeasonApproving
+                                  ? 'Exporting...'
+                                  : `Approve Season (${seasonStaged.readyTracks.length})`}
+                              </span>
+                            </button>
+                          );
+                        })()}
 
                         {discRelease.has_manual_overrides && (
                           <button

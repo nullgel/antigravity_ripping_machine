@@ -59,6 +59,7 @@ export default function StagingQueue({
   const [discSeasonLocks, setDiscSeasonLocks] = useState({});
   const [episodesCatalog, setEpisodesCatalog] = useState({});
   const [approvingDiscKeys, setApprovingDiscKeys] = useState(() => new Set());
+  const [approvingSeasonKeys, setApprovingSeasonKeys] = useState(() => new Set());
   const [isGlobalApproving, setIsGlobalApproving] = useState(false);
   const [splittingDisc, setSplittingDisc] = useState(null);
   const [previewTrack, setPreviewTrack] = useState(null);
@@ -225,6 +226,23 @@ export default function StagingQueue({
     );
   };
   const readyUniqueTracks = allUniqueTracks.filter(t => !isJobStillEncoding(t.job_id, t));
+  const normSeriesKey = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const stagedByShowSeason = {};
+  for (const t of allUniqueTracks) {
+    if ((t?.media_type || 'tv').toLowerCase() === 'movie') continue;
+    const sKey = normSeriesKey(t.canonical_show);
+    if (!sKey) continue;
+    const seasonKey = `${sKey}::${Number(t.canonical_season || 1)}`;
+    if (!stagedByShowSeason[seasonKey]) {
+      stagedByShowSeason[seasonKey] = { totalCount: 0, readyTracks: [], encodingCount: 0 };
+    }
+    stagedByShowSeason[seasonKey].totalCount += 1;
+    if (isJobStillEncoding(t.job_id, t)) {
+      stagedByShowSeason[seasonKey].encodingCount += 1;
+    } else {
+      stagedByShowSeason[seasonKey].readyTracks.push(t);
+    }
+  }
   const readyDiscCount = Object.values(discs).filter(list => !isJobStillEncoding(list[0]?.job_id, list[0])).length;
   const encodingDiscCount = Object.keys(discs).length - readyDiscCount;
   const revertableCount = allUniqueTracks.filter(t => Boolean(t.can_revert_ai_match)).length;
@@ -241,6 +259,7 @@ export default function StagingQueue({
   );
   const hasActiveDiscExports = Boolean(
     approvingDiscKeys.size > 0 ||
+    approvingSeasonKeys.size > 0 ||
     Object.entries(resolvedProgressMap).some(([k, v]) => k !== '__all__' && v && !v.is_complete)
   );
   const hasExportingTracks = Boolean(exportingTrackIds && exportingTrackIds.size > 0);
@@ -442,12 +461,60 @@ export default function StagingQueue({
     }
   };
 
+  const handleApproveSeason = async (showTitle, season, explicitTrackIds = null, extraOptions = null) => {
+    const seasonKey = `${normSeriesKey(showTitle)}::${Number(season)}`;
+    const targetTracks = explicitTrackIds
+      ? readyUniqueTracks.filter(t => explicitTrackIds.includes(t.id))
+      : (stagedByShowSeason[seasonKey]?.readyTracks || []);
+    if (!onApproveAll || targetTracks.length === 0) return;
+
+    const trackIds = targetTracks.map(t => t.id);
+    setApprovingSeasonKeys(prev => {
+      const next = new Set(prev);
+      next.add(seasonKey);
+      return next;
+    });
+    try {
+      const result = await onApproveAll({
+        track_ids: trackIds,
+        ...(extraOptions || {})
+      });
+      if (result?.plexOrderingMismatch) {
+        setPlexOrderingModal({
+          type: 'season',
+          showTitle,
+          season,
+          trackIds,
+          extraOptions: extraOptions || null,
+          mismatch: result.plexOrderingMismatch
+        });
+      } else if (result?.conflict) {
+        enqueueOverwriteModal({
+          type: 'season',
+          showTitle,
+          season,
+          trackIds,
+          extraOptions: extraOptions || null,
+          conflict: result.conflict
+        });
+      }
+    } finally {
+      setApprovingSeasonKeys(prev => {
+        const next = new Set(prev);
+        next.delete(seasonKey);
+        return next;
+      });
+    }
+  };
+
   const handleConfirmApprove = async () => {
     const pending = confirmApproveModal;
     setConfirmApproveModal(null);
     if (!pending) return;
     if (pending.type === 'all') {
       await handleApproveAllTracks();
+    } else if (pending.type === 'season') {
+      await handleApproveSeason(pending.showTitle, pending.season, pending.tracks.map(t => t.id));
     } else if (pending.type === 'disc') {
       await handleApproveDisc(pending.groupKey);
     } else if (pending.type === 'track') {
@@ -494,6 +561,8 @@ export default function StagingQueue({
           mismatch: result.plexOrderingMismatch
         });
       }
+    } else if (pending.type === 'season') {
+      await handleApproveSeason(pending.showTitle, pending.season, pending.trackIds, Object.keys(mergedExtra).length > 0 ? mergedExtra : null);
     } else if (pending.type === 'disc') {
       await handleApproveDisc(pending.groupKey, Object.keys(mergedExtra).length > 0 ? mergedExtra : null);
     } else if (pending.type === 'all') {
@@ -522,6 +591,8 @@ export default function StagingQueue({
     if (!pending) return;
     if (pending.type === 'track') {
       await onApprove(pending.track.id, { ...(pending.payload || {}), overwrite_existing: true });
+    } else if (pending.type === 'season') {
+      await handleApproveSeason(pending.showTitle, pending.season, pending.trackIds, { ...(pending.extraOptions || {}), overwrite_existing: true });
     } else if (pending.type === 'disc') {
       await handleApproveDisc(pending.groupKey, { ...(pending.extraOptions || {}), overwrite_existing: true });
     } else if (pending.type === 'all') {
@@ -534,7 +605,9 @@ export default function StagingQueue({
     dismissOverwriteModal();
     if (!pending) return;
     const opts = { ...(pending.extraOptions || {}), overwrite_track_ids: selectedTrackIds, skip_existing: true };
-    if (pending.type === 'disc') {
+    if (pending.type === 'season') {
+      await handleApproveSeason(pending.showTitle, pending.season, pending.trackIds, opts);
+    } else if (pending.type === 'disc') {
       await handleApproveDisc(pending.groupKey, opts);
     } else if (pending.type === 'all') {
       await handleApproveAllTracks(opts);
@@ -546,7 +619,9 @@ export default function StagingQueue({
     dismissOverwriteModal();
     if (!pending) return;
     const opts = { ...(pending.extraOptions || {}), overwrite_track_ids: [], skip_existing: true };
-    if (pending.type === 'disc') {
+    if (pending.type === 'season') {
+      await handleApproveSeason(pending.showTitle, pending.season, pending.trackIds, opts);
+    } else if (pending.type === 'disc') {
       await handleApproveDisc(pending.groupKey, opts);
     } else if (pending.type === 'all') {
       await handleApproveAllTracks(opts);
@@ -801,6 +876,20 @@ export default function StagingQueue({
       {/* Complete Series / Box Set Progress Cards */}
       <SeriesProgressCard
         seriesList={seriesProgress}
+        stagedByShowSeason={stagedByShowSeason}
+        approvingSeasonKeys={approvingSeasonKeys}
+        isQueueBusy={isGlobalBusy}
+        onRequestApproveSeason={
+          onApproveAll
+            ? ({ showTitle, season, tracks: seasonTracks }) =>
+                setConfirmApproveModal({
+                  type: 'season',
+                  showTitle,
+                  season,
+                  tracks: seasonTracks,
+                })
+            : undefined
+        }
         onRefreshSeriesProgress={() => fetchSeriesProgress()}
         onDismissSeries={handleDismissSeries}
       />
