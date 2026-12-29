@@ -147,6 +147,7 @@ class TrackResponse(BaseModel):
     created_at: Optional[str] = None
     disc_label: Optional[str] = None
     disc_type: Optional[str] = None
+    job_status: Optional[str] = None
     active_profile: Optional[str] = None
     profile_name: Optional[str] = None
     encoder_type: Optional[str] = None

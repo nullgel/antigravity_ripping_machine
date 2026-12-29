@@ -1052,6 +1052,8 @@ async def get_staging_series_progress():
     for t in staged_tracks:
         if (t.get("media_type") or "tv").lower() == "movie":
             continue
+        if (t.get("job_status") or "").lower() == "transcoding" and not t.get("ai_matched"):
+            continue
         show_name = (t.get("canonical_show") or "").strip()
         key = _norm_series_key(show_name)
         if len(key) < 3 or key in _IGNORED_SERIES_KEYS:

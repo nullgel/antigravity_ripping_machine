@@ -1,5 +1,5 @@
-import React from 'react';
-import { Sparkles, Check, Clock, ListOrdered, Clapperboard, Tv, X, Copy, RotateCcw, ChevronDown, ChevronUp, Zap, Cpu, Film } from 'lucide-react';
+import React, { useState } from 'react';
+import { Sparkles, Check, Clock, Eye, EyeOff, ListOrdered, Clapperboard, Tv, X, Copy, RotateCcw, ChevronDown, ChevronUp, Zap, Cpu, Film } from 'lucide-react';
 import OpticalDiscIcon from '../icons/OpticalDiscIcon';
 import FilmCutIcon from '../icons/FilmCutIcon';
 import { DvdLogoIcon, BluRayLogoIcon, UltraHdLogoIcon } from '../icons/MediaFormatLogos';
@@ -57,6 +57,8 @@ export default function StagingDiscGroup({
   isCollapsed = false,
   onToggleCollapse,
 }) {
+  const [peekWhileEncoding, setPeekWhileEncoding] = useState(false);
+  const isHeldWhileEncoding = isDiscStillEncoding && !peekWhileEncoding;
   const firstTrack = discTracks[0];
   const isMovieDisc = discTracks.some(t => (t.media_type || '').toLowerCase() === 'movie');
   const rawLabel = firstTrack.disc_label || 'Unlabeled Disc';
@@ -195,6 +197,25 @@ export default function StagingDiscGroup({
                     </span>
                   )}
                 </div>
+                {isDiscStillEncoding && (
+                  encodingTrackCount > 0 ? (
+                    <span
+                      className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/35 shrink-0"
+                      title={`${encodingTrackCount} track(s) still encoding`}
+                    >
+                      <Clock className="w-3 h-3 shrink-0" />
+                      <span>{encodingTrackCount} Encoding</span>
+                    </span>
+                  ) : (
+                    <span
+                      className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-violet-500/15 text-violet-300 border border-violet-500/35 shrink-0"
+                      title="Running disc-level Auto AI Match"
+                    >
+                      <Sparkles className="w-3 h-3 shrink-0 animate-pulse" />
+                      <span>AI Matching...</span>
+                    </span>
+                  )
+                )}
                 {discDupCount > 0 && (
                   <span className="pill-amber" title={`${discDupCount} tracks on this disc match a duplicate episode`}>
                     <Copy className="w-3 h-3 shrink-0" />
@@ -285,7 +306,7 @@ export default function StagingDiscGroup({
         </div>
 
         {/* Bottom Row: Disc Actions Toolbar */}
-        {!isCollapsed && (
+        {!isCollapsed && !isHeldWhileEncoding && (
         <div className="flex flex-wrap items-center gap-2">
           {movieForm.isOpen ? (
             <div className="flex items-center space-x-2 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 shadow-inner">
@@ -546,8 +567,43 @@ export default function StagingDiscGroup({
         )}
       </div>
 
+      {/* Holding Banner While Disc Is Still Encoding / AI Matching */}
+      {!isCollapsed && isDiscStillEncoding && (
+        <div className="flex items-center justify-between gap-3 px-5 py-3 bg-amber-500/5 border-b border-slate-800/70">
+          <div className="flex items-center space-x-2.5 min-w-0 text-xs text-slate-300">
+            {encodingTrackCount > 0 ? (
+              <Clock className="w-4 h-4 text-amber-400 shrink-0" />
+            ) : (
+              <Sparkles className="w-4 h-4 text-violet-400 shrink-0 animate-pulse" />
+            )}
+            <span>
+              {encodingTrackCount > 0
+                ? `${encodingTrackCount} remaining ${encodingTrackCount === 1 ? 'track' : 'tracks'} still encoding — ${discTracks.length} finished ${discTracks.length === 1 ? 'track is' : 'tracks are'} held until encoding and Auto AI Match complete.`
+                : `All tracks transcoded — running disc-level Auto AI Match across ${discTracks.length} ${discTracks.length === 1 ? 'track' : 'tracks'}...`}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPeekWhileEncoding(v => !v)}
+            className="inline-flex items-center space-x-1.5 px-2.5 py-1 text-xs font-medium rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700/80 transition shrink-0"
+          >
+            {peekWhileEncoding ? (
+              <>
+                <EyeOff className="w-3.5 h-3.5 text-slate-400" />
+                <span>Hide preview</span>
+              </>
+            ) : (
+              <>
+                <Eye className="w-3.5 h-3.5 text-slate-400" />
+                <span>Preview tracks</span>
+              </>
+            )}
+          </button>
+        </div>
+      )}
+
       {/* Track Cards Grid */}
-      {!isCollapsed && (() => {
+      {!isCollapsed && !isHeldWhileEncoding && (() => {
         const { duplicateGroups, regularTracks } = partitionDiscTracksByDuplicates(discTracks, duplicateMap);
         const dupRecommendations = {};
         for (const group of duplicateGroups) {
@@ -586,6 +642,8 @@ export default function StagingDiscGroup({
               track={track}
               fileSizeBytes={fileSizeBytes}
               isTrackExporting={isTrackExporting}
+              isDiscStillEncoding={isDiscStillEncoding}
+              encodingTrackCount={encodingTrackCount}
               isQueueBusy={isQueueBusy}
               isReidentifying={isReidentifying}
               isEditing={editingId === track.id}

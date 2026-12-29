@@ -366,7 +366,7 @@ class JobStore:
 
         async with self.get_connection() as db:
             async with db.execute("""
-                SELECT t.*, j.disc_label, j.disc_type, j.active_profile
+                SELECT t.*, j.disc_label, j.disc_type, j.active_profile, j.status AS job_status
                 FROM tracks t
                 JOIN jobs j ON t.job_id = j.id
                 WHERE t.status IN ('identified', 'staged')

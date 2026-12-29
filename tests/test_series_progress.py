@@ -296,3 +296,71 @@ async def test_library_shows_and_manual_track_endpoint(tmp_path: Path):
         assert len(prog) == 1
         assert prog[0]["show_title"] == "Parks and Recreation"
         assert prog[0]["can_dismiss"] is True
+
+
+@pytest.mark.asyncio
+async def test_series_progress_skips_unmatched_transcoding_placeholders(tmp_path: Path):
+    from fastapi.testclient import TestClient
+    from backend.api import main as api_main
+    from backend.core.job_store import JobStore
+    from backend.intelligence.file_organizer import FileOrganizer
+
+    client = TestClient(api_main.app)
+    store = JobStore(tmp_path / "transcoding_filter.db")
+    await store.init_db()
+
+    # Job 1: still transcoding, un-AI-matched placeholder -> must be hidden from series progress
+    await store.create_job("job_tx", "SIMPSONS_S11_D4", "DVD", "/dev/sr3")
+    await store.update_job("job_tx", status="transcoding")
+    await store.add_track("trk_tx", "job_tx", 0, 1355, "B9_t04.mkv", str(tmp_path / "b9.mkv"))
+    await store.update_track(
+        "trk_tx",
+        status="staged",
+        canonical_show="The Simpsons",
+        canonical_season=12,
+        canonical_episode=1,
+        canonical_title="Treehouse of Horror XI",
+        ai_matched=0,
+    )
+
+    # Job 2: completed job -> must appear in series progress
+    await store.create_job("job_done", "SIMPSONS_S11_D1", "DVD", "/dev/sr0")
+    await store.update_job("job_done", status="completed")
+    await store.add_track("trk_done", "job_done", 0, 1355, "B1_t00.mkv", str(tmp_path / "b1.mkv"))
+    await store.update_track(
+        "trk_done",
+        status="staged",
+        canonical_show="The Simpsons",
+        canonical_season=11,
+        canonical_episode=1,
+        canonical_title="Beyond Blunderdome",
+        ai_matched=1,
+    )
+
+    fake_simpsons = {
+        "title": "The Simpsons",
+        "year": 1989,
+        "episodes": [
+            {"season": 11, "episode": 1, "title": "Beyond Blunderdome", "runtime": 23},
+            {"season": 12, "episode": 1, "title": "Treehouse of Horror XI", "runtime": 23},
+        ],
+    }
+
+    fake_plex_svc = AsyncMock()
+    fake_plex_svc.check_shows_ordering = AsyncMock(return_value={})
+    organizer = FileOrganizer(media_dir=tmp_path, plex_url="http://plex.local:32400", plex_token="tok")
+
+    with (
+        patch.object(api_main, "job_store", store),
+        patch.object(api_main.settings, "media_dir", tmp_path),
+        patch.object(api_main, "file_organizer", organizer),
+        patch.object(api_main, "plex_ordering_service", fake_plex_svc),
+        patch.object(api_main.metadata_fetcher, "search_show", new=AsyncMock(return_value=fake_simpsons)),
+    ):
+        res = client.get("/api/staging/series-progress")
+        assert res.status_code == 200
+        data = res.json()
+        assert len(data) == 1
+        by_season = {s["season"]: s for s in data[0]["seasons"]}
+        assert by_season[11]["staged_episodes"] == 1
+        assert by_season[12]["staged_episodes"] == 0

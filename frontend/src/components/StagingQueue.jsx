@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Sparkles, CheckCheck, ListOrdered, Copy, RotateCcw } from 'lucide-react';
+import { Sparkles, CheckCheck, Clock, ListOrdered, Copy, RotateCcw } from 'lucide-react';
 import MovieTicketIcon from './icons/MovieTicketIcon';
 import SplitTrackModal from './SplitTrackModal';
 import ApproveConfirmModal from './staging/ApproveConfirmModal';
@@ -214,6 +214,19 @@ export default function StagingQueue({
   const { discs, jobsByLabel } = groupAndDeduplicateTracks(tracks);
   const allUniqueTracks = Object.values(discs).flatMap(list => list);
   const totalUniqueTracks = allUniqueTracks.length;
+  const isJobStillEncoding = (jobId, sampleTrack = null) => {
+    const encCount = jobId ? (encodingCountByJobId[jobId] || 0) : 0;
+    const activeDiscJob = jobId ? activeJobs?.[jobId] : null;
+    const statusFromTrack = (sampleTrack?.job_status || '').toLowerCase();
+    return Boolean(
+      encCount > 0 ||
+      statusFromTrack === 'transcoding' ||
+      (activeDiscJob && ['ripping', 'transcoding', 'processing', 'awaiting_profile'].includes(activeDiscJob.status))
+    );
+  };
+  const readyUniqueTracks = allUniqueTracks.filter(t => !isJobStillEncoding(t.job_id, t));
+  const readyDiscCount = Object.values(discs).filter(list => !isJobStillEncoding(list[0]?.job_id, list[0])).length;
+  const encodingDiscCount = Object.keys(discs).length - readyDiscCount;
   const revertableCount = allUniqueTracks.filter(t => Boolean(t.can_revert_ai_match)).length;
   const { duplicateMap, duplicateTrackCount, duplicateEpisodeCount } = computeDuplicateTracksMap(allUniqueTracks);
   const resolvedProgressMap = exportProgressMap || (
@@ -401,11 +414,12 @@ export default function StagingQueue({
 
   const handleApproveAllTracks = async (extraOptions = null) => {
     if (onApproveAll) {
+      if (readyUniqueTracks.length === 0) return;
       setIsGlobalApproving(true);
       try {
-        const allUniqueTrackIds = allUniqueTracks.map(t => t.id);
+        const readyTrackIds = readyUniqueTracks.map(t => t.id);
         const payload = {
-          ...(allUniqueTrackIds.length > 0 ? { track_ids: allUniqueTrackIds } : {}),
+          ...(readyTrackIds.length > 0 ? { track_ids: readyTrackIds } : {}),
           ...(extraOptions || {})
         };
         const result = await onApproveAll(Object.keys(payload).length > 0 ? payload : null);
@@ -706,9 +720,10 @@ export default function StagingQueue({
           </div>
 
           {onApproveAll && (() => {
-            const has4kTracks = tracks.some(t => getDiscMediaFormat(t) === '4K');
-            const hasBdTracks = tracks.some(t => getDiscMediaFormat(t) === 'BD');
-            const hasDvdTracks = tracks.some(t => getDiscMediaFormat(t) === 'DVD');
+            const colorSourceTracks = readyUniqueTracks.length > 0 ? readyUniqueTracks : tracks;
+            const has4kTracks = colorSourceTracks.some(t => getDiscMediaFormat(t) === '4K');
+            const hasBdTracks = colorSourceTracks.some(t => getDiscMediaFormat(t) === 'BD');
+            const hasDvdTracks = colorSourceTracks.some(t => getDiscMediaFormat(t) === 'DVD');
 
             let approveAllColor = 'bg-gradient-to-r from-sky-400 via-blue-600 to-purple-600 hover:from-sky-300 hover:via-blue-500 hover:to-purple-500 text-white shadow-lg shadow-blue-600/25 border border-white/40';
             let approveAllProgressFill = 'bg-gradient-to-r from-sky-300 via-blue-400 to-purple-400';
@@ -740,12 +755,18 @@ export default function StagingQueue({
               <button
                 onClick={() => setConfirmApproveModal({
                   type: 'all',
-                  tracks: allUniqueTracks,
-                  discCount: Object.keys(discs).length
+                  tracks: readyUniqueTracks,
+                  discCount: readyDiscCount
                 })}
-                disabled={isGlobalExporting || isGlobalBusy}
+                disabled={isGlobalExporting || isGlobalBusy || readyUniqueTracks.length === 0}
                 className={`relative overflow-hidden bg-origin-border flex items-center justify-center space-x-1.5 px-4 py-1.5 text-xs font-semibold rounded-lg ${approveAllColor} transition-all duration-200 min-w-[150px] disabled:opacity-50 disabled:cursor-not-allowed`}
-                title="Export all staged tracks to Plex in one click"
+                title={
+                  readyUniqueTracks.length === 0
+                    ? 'Waiting for encoding and Auto AI Match to finish on staged discs'
+                    : encodingDiscCount > 0
+                    ? `Export ${readyUniqueTracks.length} ready track(s) to Plex (${encodingDiscCount} still-encoding ${encodingDiscCount === 1 ? 'disc' : 'discs'} will be skipped)`
+                    : 'Export all staged tracks to Plex in one click'
+                }
               >
                 {(isGlobalExporting || globalExportProgress) && (
                   <div
@@ -754,7 +775,11 @@ export default function StagingQueue({
                   />
                 )}
                 <span className="relative z-10 flex items-center space-x-1.5 font-medium">
-                  <CheckCheck className={`w-4 h-4 shrink-0 ${isGlobalExporting ? 'animate-pulse' : ''}`} />
+                  {readyUniqueTracks.length === 0 && !isGlobalExporting && !(globalExportProgress && globalExportProgress.is_complete) ? (
+                    <Clock className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <CheckCheck className={`w-4 h-4 shrink-0 ${isGlobalExporting ? 'animate-pulse' : ''}`} />
+                  )}
                   <span>
                     {globalExportProgress && globalExportProgress.is_complete ? (
                       '✓ Export Complete!'
@@ -763,7 +788,7 @@ export default function StagingQueue({
                         ? `Exporting (${globalExportProgress.current || 0}/${globalExportProgress.total}) • ${Math.round(globalExportProgress.percentage || 0)}%`
                         : 'Exporting...'
                     ) : (
-                      `Approve All (${totalUniqueTracks})`
+                      `Approve All (${readyUniqueTracks.length})`
                     )}
                   </span>
                 </span>
@@ -790,11 +815,7 @@ export default function StagingQueue({
           const rawLabel = visibleTracks[0]?.disc_label || 'Unlabeled Disc';
           const discJobId = visibleTracks[0]?.job_id;
           const encodingTrackCount = discJobId ? (encodingCountByJobId[discJobId] || 0) : 0;
-          const activeDiscJob = discJobId ? activeJobs?.[discJobId] : null;
-          const isDiscStillEncoding = Boolean(
-            encodingTrackCount > 0 ||
-            (activeDiscJob && ['ripping', 'transcoding', 'processing', 'awaiting_profile'].includes(activeDiscJob.status))
-          );
+          const isDiscStillEncoding = isJobStillEncoding(discJobId, visibleTracks[0]);
           const isMultiJob = (jobsByLabel[rawLabel]?.size || 0) > 1;
           const discExportProgress = (discJobId && resolvedProgressMap[discJobId]) || resolvedProgressMap[rawLabel] || null;
           const isDiscApproving = approvingDiscKeys.has(groupKey);

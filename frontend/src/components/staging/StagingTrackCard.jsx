@@ -1,6 +1,6 @@
 import React from 'react';
 import {
-  Sparkles, Check, Edit2, HelpCircle, ListOrdered, Trash2, Clapperboard, Tv, Folder, Save, X, AlertTriangle, Copy, Play, RotateCcw
+  Sparkles, Check, Clock, Edit2, HelpCircle, ListOrdered, Trash2, Clapperboard, Tv, Folder, Save, X, AlertTriangle, Copy, Play, RotateCcw
 } from 'lucide-react';
 import FilmCutIcon from '../icons/FilmCutIcon';
 import ThumbnailScrubber from '../ThumbnailScrubber';
@@ -44,6 +44,8 @@ export default function StagingTrackCard({
   track,
   fileSizeBytes,
   isTrackExporting,
+  isDiscStillEncoding = false,
+  encodingTrackCount = 0,
   isQueueBusy,
   isReidentifying,
   isEditing,
@@ -647,10 +649,22 @@ export default function StagingTrackCard({
             </button>
           )}
           <button
-            disabled={!fileSizeBytes || isTrackExporting || isQueueBusy}
-            title={!fileSizeBytes ? "Source file is missing from staging disk. Use Discard (trash icon) to clear this record and re-insert the disc to re-rip." : isTrackExporting ? "Moving track to Plex library..." : isReidentifying ? "Identification in progress..." : undefined}
+            disabled={!fileSizeBytes || isTrackExporting || isQueueBusy || isDiscStillEncoding}
+            title={
+              !fileSizeBytes
+                ? "Source file is missing from staging disk. Use Discard (trash icon) to clear this record and re-insert the disc to re-rip."
+                : isTrackExporting
+                ? "Moving track to Plex library..."
+                : isDiscStillEncoding
+                ? (encodingTrackCount > 0
+                    ? "Waiting for remaining tracks on this disc to finish encoding"
+                    : "Waiting for disc-level Auto AI Match to finish")
+                : isReidentifying
+                ? "Identification in progress..."
+                : undefined
+            }
             onClick={() => {
-              if (!fileSizeBytes || isTrackExporting || isQueueBusy) return;
+              if (!fileSizeBytes || isTrackExporting || isQueueBusy || isDiscStillEncoding) return;
               let payload = null;
               let activeForm = null;
               if (isEditing) {
@@ -678,12 +692,16 @@ export default function StagingTrackCard({
               });
             }}
             className={`flex items-center space-x-1 px-3 py-1.5 ${
-              !fileSizeBytes || isTrackExporting || isQueueBusy
+              !fileSizeBytes || isTrackExporting || isQueueBusy || isDiscStillEncoding
                 ? 'bg-slate-800 text-slate-500 border border-slate-700/50 opacity-60 cursor-not-allowed'
                 : 'bg-black hover:bg-slate-900 text-white border border-slate-700 hover:border-slate-500 shadow-sm'
             } rounded-lg text-xs font-semibold transition`}
           >
-            <Check className="w-3.5 h-3.5" />
+            {isDiscStillEncoding && !isTrackExporting ? (
+              <Clock className="w-3.5 h-3.5" />
+            ) : (
+              <Check className="w-3.5 h-3.5" />
+            )}
             <span>Approve</span>
           </button>
         </div>
