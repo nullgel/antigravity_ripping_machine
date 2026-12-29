@@ -1677,6 +1677,8 @@ export default function App() {
         <section className="flex-shrink-0">
           <StagingQueue
             tracks={stagingTracks}
+            transcodeQueue={transcodeQueue}
+            activeJobs={activeJobs}
             onApprove={handleApprove}
             onDiscard={handleDiscard}
             onReidentify={handleReidentify}

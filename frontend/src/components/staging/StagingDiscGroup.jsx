@@ -1,5 +1,5 @@
 import React from 'react';
-import { Sparkles, Check, ListOrdered, Clapperboard, Tv, X, Copy, RotateCcw, ChevronDown, ChevronUp, Zap, Cpu, Film } from 'lucide-react';
+import { Sparkles, Check, Clock, ListOrdered, Clapperboard, Tv, X, Copy, RotateCcw, ChevronDown, ChevronUp, Zap, Cpu, Film } from 'lucide-react';
 import OpticalDiscIcon from '../icons/OpticalDiscIcon';
 import FilmCutIcon from '../icons/FilmCutIcon';
 import { DvdLogoIcon, BluRayLogoIcon, UltraHdLogoIcon } from '../icons/MediaFormatLogos';
@@ -20,6 +20,8 @@ export default function StagingDiscGroup({
   isReidentifying,
   exportProgress,
   isDiscExporting: propIsDiscExporting,
+  encodingTrackCount = 0,
+  isDiscStillEncoding = false,
   bulkApproveScope,
   isQueueBusy,
   isGlobalExporting,
@@ -226,9 +228,15 @@ export default function StagingDiscGroup({
                     tracks: discTracks
                   });
                 }}
-                disabled={isQueueBusy}
+                disabled={isQueueBusy || isDiscStillEncoding}
                 className={`relative overflow-hidden flex items-center justify-center space-x-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg ${approveBtnColor} transition-all duration-200 min-w-[130px] disabled:opacity-50 disabled:cursor-not-allowed`}
-                title={`Export all ${discTracks.length} tracks on this disc to Plex`}
+                title={
+                  isDiscStillEncoding
+                    ? (encodingTrackCount > 0
+                        ? `Waiting for ${encodingTrackCount} remaining ${encodingTrackCount === 1 ? 'track' : 'tracks'} to finish encoding before approving this disc`
+                        : 'Waiting for disc processing and Auto AI Match to finish before approving this disc')
+                    : `Export all ${discTracks.length} tracks on this disc to Plex`
+                }
               >
                 {isDiscExporting && (
                   <div
@@ -237,7 +245,11 @@ export default function StagingDiscGroup({
                   />
                 )}
                 <span className="relative z-10 flex items-center space-x-1 font-medium">
-                  <Check className={`w-3.5 h-3.5 shrink-0 ${isDiscExporting ? 'animate-pulse' : ''}`} />
+                  {isDiscStillEncoding && !isDiscExporting && !(exportProgress && exportProgress.is_complete && matchesDiscProgress) ? (
+                    <Clock className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <Check className={`w-3.5 h-3.5 shrink-0 ${isDiscExporting ? 'animate-pulse' : ''}`} />
+                  )}
                   <span>
                     {exportProgress && exportProgress.is_complete && matchesDiscProgress ? (
                       '✓ Complete!'

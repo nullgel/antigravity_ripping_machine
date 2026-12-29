@@ -26,6 +26,8 @@ export { sanitizeFilename, combineEpisodeTitles, formatDestinationPreview };
 
 export default function StagingQueue({
   tracks,
+  transcodeQueue = [],
+  activeJobs = {},
   onApprove,
   onReidentify,
   onRevertAiMatch,
@@ -79,6 +81,17 @@ export default function StagingQueue({
       [groupKey]: !prev[groupKey],
     }));
   };
+
+  const encodingCountByJobId = useMemo(() => {
+    const counts = {};
+    for (const item of (transcodeQueue || [])) {
+      const jid = item?.job_id;
+      if (jid) {
+        counts[jid] = (counts[jid] || 0) + 1;
+      }
+    }
+    return counts;
+  }, [transcodeQueue]);
 
   const tvSignature = useMemo(() => {
     return (tracks || [])
@@ -776,6 +789,12 @@ export default function StagingQueue({
           if (visibleTracks.length === 0) return null;
           const rawLabel = visibleTracks[0]?.disc_label || 'Unlabeled Disc';
           const discJobId = visibleTracks[0]?.job_id;
+          const encodingTrackCount = discJobId ? (encodingCountByJobId[discJobId] || 0) : 0;
+          const activeDiscJob = discJobId ? activeJobs?.[discJobId] : null;
+          const isDiscStillEncoding = Boolean(
+            encodingTrackCount > 0 ||
+            (activeDiscJob && ['ripping', 'transcoding', 'processing', 'awaiting_profile'].includes(activeDiscJob.status))
+          );
           const isMultiJob = (jobsByLabel[rawLabel]?.size || 0) > 1;
           const discExportProgress = (discJobId && resolvedProgressMap[discJobId]) || resolvedProgressMap[rawLabel] || null;
           const isDiscApproving = approvingDiscKeys.has(groupKey);
@@ -805,6 +824,8 @@ export default function StagingQueue({
               isReidentifying={isReidentifying}
               exportProgress={discExportProgress}
               isDiscExporting={isDiscExporting}
+              encodingTrackCount={encodingTrackCount}
+              isDiscStillEncoding={isDiscStillEncoding}
               isQueueBusy={isDiscBusy}
               isGlobalExporting={isGlobalExporting}
               exportingTrackIds={exportingTrackIds}
