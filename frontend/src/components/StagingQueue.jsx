@@ -246,7 +246,7 @@ export default function StagingQueue({
   const readyDiscCount = Object.values(discs).filter(list => !isJobStillEncoding(list[0]?.job_id, list[0])).length;
   const encodingDiscCount = Object.keys(discs).length - readyDiscCount;
   const revertableCount = allUniqueTracks.filter(t => Boolean(t.can_revert_ai_match)).length;
-  const { duplicateMap, duplicateTrackCount, duplicateEpisodeCount } = computeDuplicateTracksMap(allUniqueTracks);
+  const { duplicateMap, duplicateTrackCount, duplicateEpisodeCount } = computeDuplicateTracksMap(readyUniqueTracks);
   const resolvedProgressMap = exportProgressMap || (
     exportProgress
       ? { [exportProgress.job_id || exportProgress.disc_label || '__all__']: exportProgress }
