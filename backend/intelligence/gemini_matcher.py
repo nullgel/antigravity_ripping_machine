@@ -482,6 +482,8 @@ INSTRUCTIONS:
             extra_meta = ""
             if t.get("chapter_count") is not None:
                 extra_meta += f" | chapters={t.get('chapter_count')}"
+            if t.get("audio_summary"):
+                extra_meta += f" | audio={t.get('audio_summary')}"
             if t.get("source_file"):
                 extra_meta += f" | source={t.get('source_file')}"
             track_lines.append(
@@ -528,8 +530,8 @@ INSTRUCTIONS:
    - "is_animated": true if "2d" or "3d_cgi", false if "none", null if "unknown".
 3. Classify every track by "track_index" into one of these exact "role" values:
    - Movie discs:
-     * Full-length feature film(s), including theatrical/extended cuts -> "main_feature". NEVER mark a movie feature film as "play_all".
-     * Short featurettes, behind-the-scenes, deleted scenes, trailers, or SD (480p/576p) extras on HD discs -> "extra".
+     * Full-length feature film(s), including theatrical/extended/director's cuts or a second feature film on a multi-movie/double-feature disc -> "main_feature". NEVER mark a movie feature film as "play_all".
+     * Bonus extras — short featurettes, behind-the-scenes, deleted scenes, trailers, SD (480p/576p) extras on HD discs, or feature-length bonus documentaries / making-of films (e.g. a shorter 2.0 stereo documentary on a single-movie disc whose full-length main feature is already present) -> "extra".
    - TV discs:
      * Uniform-length episodes (including ~2x two-part episodes) -> "episode".
      * A single long track duplicating multiple individual episodes on the same disc -> "play_all" (ONLY when individual episodes are ALSO present; do NOT mark a single-file marathon disc with no separate episodes as "play_all").

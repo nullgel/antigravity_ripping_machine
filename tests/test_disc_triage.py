@@ -1725,5 +1725,240 @@ async def test_pipeline_movie_branch_check_sends_mid_frame_and_falls_back_to_sur
     assert "Primary audio priority" in tracks[0]["reasoning"]
 
 
+def test_build_triage_plan_skips_clockwork_orange_long_bonus_documentary():
+    # Real A Clockwork Orange BD layout: 136m 1080p 5.1 feature + 86m 1080p 2.0 doc + shorter extras
+    tracks = [
+        {
+            "track_index": 0,
+            "duration_seconds": 8196,
+            "raw_size_bytes": 24 * 1024**3,
+            "video_width": 1920,
+            "video_height": 1080,
+            "max_audio_channels": 6,
+            "has_english_surround": True,
+            "has_lossless_audio": False,
+            "chapter_count": 35,
+            "source_file": "00001.mpls",
+        },
+        {
+            "track_index": 1,
+            "duration_seconds": 330,
+            "raw_size_bytes": 600 * 1024**2,
+            "video_width": 1920,
+            "video_height": 1080,
+        },
+        {
+            "track_index": 2,
+            "duration_seconds": 5170,
+            "raw_size_bytes": 12 * 1024**3,
+            "video_width": 1920,
+            "video_height": 1080,
+            "max_audio_channels": 2,
+            "has_english_surround": False,
+            "has_lossless_audio": False,
+            "chapter_count": 17,
+            "source_file": "00002.mpls",
+        },
+        {
+            "track_index": 3,
+            "duration_seconds": 2620,
+            "raw_size_bytes": 2 * 1024**3,
+            "video_width": 720,
+            "video_height": 480,
+        },
+        {
+            "track_index": 4,
+            "duration_seconds": 1697,
+            "raw_size_bytes": 1 * 1024**3,
+            "video_width": 720,
+            "video_height": 480,
+        },
+    ]
+    triage = DiscTriageResult(
+        media_type="movie",
+        canonical_title="A Clockwork Orange",
+        year=1971,
+        is_animated=False,
+        confidence=0.98,
+        tracks=[
+            TrackTriageDecision(track_index=0, role="main_feature", title="A Clockwork Orange", confidence=0.99),
+            TrackTriageDecision(track_index=1, role="extra", title="Short Featurette", confidence=0.96),
+            TrackTriageDecision(track_index=2, role="extra", title="O Lucky Malcolm! Documentary", confidence=0.95),
+            TrackTriageDecision(track_index=3, role="extra", title="SD Featurette 1", confidence=0.96),
+            TrackTriageDecision(track_index=4, role="extra", title="SD Featurette 2", confidence=0.96),
+        ],
+    )
+
+    plan_excl = build_triage_plan(triage, tracks, exclude_extras=True)
+    assert plan_excl.skipped_extra_indices == {1, 2, 3, 4}
+
+    plan_keep = build_triage_plan(triage, tracks, exclude_extras=False)
+    assert plan_keep.skipped_extra_indices == set()
+
+
+def test_build_triage_plan_skips_sd_long_documentary_on_hd_bluray():
+    tracks = [
+        {
+            "track_index": 0,
+            "duration_seconds": 5400,  # 90m HD main feature
+            "raw_size_bytes": 22 * 1024**3,
+            "video_width": 1920,
+            "video_height": 1080,
+            "max_audio_channels": 6,
+            "has_english_surround": True,
+        },
+        {
+            "track_index": 1,
+            "duration_seconds": 4500,  # 75m SD doc (>80% of 90m, still SD on HD disc)
+            "raw_size_bytes": 3 * 1024**3,
+            "video_width": 720,
+            "video_height": 480,
+            "max_audio_channels": 2,
+            "has_english_surround": False,
+        },
+    ]
+    triage = DiscTriageResult(
+        media_type="movie",
+        canonical_title="Example Film",
+        confidence=0.96,
+        tracks=[
+            TrackTriageDecision(track_index=0, role="main_feature", confidence=0.98),
+            TrackTriageDecision(track_index=1, role="extra", title="SD Making-Of", confidence=0.95),
+        ],
+    )
+    plan = build_triage_plan(triage, tracks, exclude_extras=True)
+    assert plan.skipped_extra_indices == {1}
+
+
+def test_build_triage_plan_long_extra_guardrails_protect_non_extras():
+    base_main = {
+        "track_index": 0,
+        "duration_seconds": 8196,
+        "raw_size_bytes": 24 * 1024**3,
+        "video_width": 1920,
+        "video_height": 1080,
+        "max_audio_channels": 6,
+        "has_english_surround": True,
+        "has_lossless_audio": False,
+        "segment_map": ["10", "11", "12"],
+    }
+    base_candidate = {
+        "track_index": 1,
+        "duration_seconds": 5170,
+        "raw_size_bytes": 12 * 1024**3,
+        "video_width": 1920,
+        "video_height": 1080,
+        "max_audio_channels": 2,
+        "has_english_surround": False,
+        "has_lossless_audio": False,
+        "segment_map": ["20", "21"],
+    }
+
+    def _run_case(
+        *,
+        main_override: dict | None = None,
+        cand_override: dict | None = None,
+        title: str = "A Clockwork Orange",
+        triage_conf: float = 0.96,
+        main_role: str = "main_feature",
+        main_conf: float = 0.98,
+        cand_conf: float = 0.95,
+    ):
+        main_t = {**base_main, **(main_override or {})}
+        cand_t = {**base_candidate, **(cand_override or {})}
+        triage = DiscTriageResult(
+            media_type="movie",
+            canonical_title=title,
+            confidence=triage_conf,
+            tracks=[
+                TrackTriageDecision(track_index=0, role=main_role, confidence=main_conf),
+                TrackTriageDecision(track_index=1, role="extra", title="Candidate", confidence=cand_conf),
+            ],
+        )
+        return build_triage_plan(triage, [main_t, cand_t], exclude_extras=True)
+
+    # Alternate cut (similar duration: 120m / 136m ~= 88%) -> protected
+    assert 1 not in _run_case(cand_override={"duration_seconds": 7200}).skipped_extra_indices
+
+    # Seamless-branching cut sharing a segment with main feature -> protected
+    assert 1 not in _run_case(cand_override={"segment_map": ["11", "99"]}).skipped_extra_indices
+
+    # Second feature with surround audio (double-feature Blu-ray) -> protected
+    assert 1 not in _run_case(
+        cand_override={"max_audio_channels": 6, "has_english_surround": True}
+    ).skipped_extra_indices
+
+    # Second feature with lossless audio -> protected
+    assert 1 not in _run_case(cand_override={"has_lossless_audio": True}).skipped_extra_indices
+
+    # Multi-movie / double-feature canonical titles -> protected
+    assert 1 not in _run_case(title="Grindhouse / Planet Terror").skipped_extra_indices
+    assert 1 not in _run_case(title="Sci-Fi Double Feature").skipped_extra_indices
+
+    # Lower AI confidence -> protected
+    assert 1 not in _run_case(cand_conf=0.90).skipped_extra_indices
+    assert 1 not in _run_case(triage_conf=0.88).skipped_extra_indices
+
+    # No confirmed main_feature anchor -> protected
+    assert 1 not in _run_case(main_role="unknown", main_conf=0.50).skipped_extra_indices
+
+    # English master playlist (.mpls 00800) -> protected
+    assert 1 not in _run_case(cand_override={"source_file": "00800.mpls"}).skipped_extra_indices
+
+
+@pytest.mark.asyncio
+async def test_triage_disc_prompt_includes_audio_metadata():
+    matcher = GeminiMatcher(api_key="")
+    matcher.api_key = "test-key"
+    mock_client = MagicMock()
+    matcher.client = mock_client
+
+    payload = {
+        "media_type": "movie",
+        "canonical_title": "A Clockwork Orange",
+        "year": 1971,
+        "season": None,
+        "is_animated": False,
+        "animation_style": "none",
+        "confidence": 0.98,
+        "reasoning": "Single feature plus stereo documentary extra.",
+        "tracks": [
+            {"track_index": 0, "role": "main_feature", "title": "A Clockwork Orange", "confidence": 0.99},
+            {"track_index": 2, "role": "extra", "title": "O Lucky Malcolm!", "confidence": 0.95},
+        ],
+    }
+    mock_client.models.generate_content.return_value = SimpleNamespace(text=json.dumps(payload))
+
+    await matcher.triage_disc(
+        "A_CLOCKWORK_ORANGE",
+        "BD",
+        [
+            {
+                "track_index": 0,
+                "raw_filename": "title_t00.mkv",
+                "duration_seconds": 8196,
+                "resolution": "1920x1080",
+                "raw_size_bytes": 24 * 1024**3,
+                "chapter_count": 35,
+                "audio_summary": "ac3 5.1 (eng)",
+            },
+            {
+                "track_index": 2,
+                "raw_filename": "title_t02.mkv",
+                "duration_seconds": 5170,
+                "resolution": "1920x1080",
+                "raw_size_bytes": 12 * 1024**3,
+                "chapter_count": 17,
+                "audio_summary": "ac3 2.0 (eng) [Stereo]",
+            },
+        ],
+    )
+
+    sent_prompt = mock_client.models.generate_content.call_args.kwargs["contents"][0]
+    assert "audio=ac3 5.1 (eng)" in sent_prompt
+    assert "audio=ac3 2.0 (eng) [Stereo]" in sent_prompt
+    assert "feature-length bonus documentaries" in sent_prompt
+
+
 
 

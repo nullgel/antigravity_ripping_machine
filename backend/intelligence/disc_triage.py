@@ -10,6 +10,10 @@ from backend.intelligence.gemini_matcher import DiscTriageResult, TrackTriageDec
 _ENGLISH_MASTER_MPLS_RE = re.compile(r"^0*800\.mpls$", re.IGNORECASE)
 _MPLS_NUMBER_RE = re.compile(r"^0*(\d+)\.mpls$", re.IGNORECASE)
 _DISNEY_BRANCH_MPLS_RE = re.compile(r"^0*80\d\.mpls$", re.IGNORECASE)
+_MULTI_FEATURE_TITLE_RE = re.compile(
+    r"(?:\b(?:double|triple|quadruple)\s+feature\b|\b[2-9]\s*-?\s*(?:movie|film)\b|\btwo\s*-?\s*(?:movie|film)\b|\s[/+]\s)",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -309,6 +313,90 @@ def detect_movie_duplicate_tracks(
     return dup_indices, dup_reasons, ambiguous_clusters
 
 
+def _is_corroborated_long_movie_extra(
+    track: dict,
+    decision: Optional[TrackTriageDecision],
+    triage: DiscTriageResult,
+    main_features: list[dict],
+    max_dur: int,
+    max_size: int,
+) -> bool:
+    """
+    Allows a >=60m track on a single-movie disc (e.g. an 86m making-of documentary)
+    to bypass the >=3600s protection guardrail ONLY when AI is highly confident it is
+    an extra AND deterministic technical signals corroborate that it is not an alternate
+    cut or second feature film.
+    """
+    if triage.confidence < 0.90:
+        return False
+    if decision is None or decision.role != "extra" or decision.confidence < 0.92:
+        return False
+    if _MULTI_FEATURE_TITLE_RE.search((triage.canonical_title or "").strip()):
+        return False
+
+    tidx = track["track_index"]
+    dur = int(track.get("duration_seconds") or 0)
+    raw_size = int(track.get("raw_size_bytes") or 0)
+    if (max_dur > 0 and dur == max_dur) or (max_size > 0 and raw_size == max_size):
+        return False
+    if _is_english_master_mpls(track.get("source_file")):
+        return False
+
+    other_mains = [m for m in main_features if m["track_index"] != tidx]
+    if not other_mains:
+        return False
+
+    # Never skip a track that shares seamless-branching segments with a main feature
+    t_segs = {str(s) for s in (track.get("segment_map") or []) if s}
+    if t_segs:
+        for m in other_mains:
+            m_segs = {str(s) for s in (m.get("segment_map") or []) if s}
+            if m_segs and (t_segs & m_segs):
+                return False
+
+    primary_main = max(
+        other_mains,
+        key=lambda m: (int(m.get("duration_seconds") or 0), int(m.get("raw_size_bytes") or 0)),
+    )
+    main_dur = int(primary_main.get("duration_seconds") or 0)
+    main_size = int(primary_main.get("raw_size_bytes") or 0)
+    if main_dur <= 0:
+        return False
+
+    # Signal 1: SD documentary/extra on an HD/4K movie disc
+    if _resolution_tier(track) == "sd" and _resolution_tier(primary_main) == "hd":
+        return True
+
+    # Signal 2: Substantially shorter & smaller non-surround / non-lossless documentary
+    track_has_surround = bool(
+        track.get("has_english_surround") or int(track.get("max_audio_channels") or 0) >= 6
+    )
+    track_has_lossless = bool(track.get("has_lossless_audio"))
+    if track_has_surround or track_has_lossless:
+        return False
+
+    main_has_surround = bool(
+        primary_main.get("has_english_surround") or int(primary_main.get("max_audio_channels") or 0) >= 6
+    )
+    main_has_lossless = bool(primary_main.get("has_lossless_audio"))
+    track_audio_known = bool(
+        int(track.get("max_audio_channels") or 0) > 0 or track_has_lossless or track_has_surround
+    )
+    audio_downgrade = bool(track_audio_known and (main_has_surround or main_has_lossless))
+
+    if audio_downgrade:
+        size_ok = main_size <= 0 or raw_size <= 0 or raw_size <= 0.70 * main_size
+        return dur < 0.80 * main_dur and size_ok
+
+    # No surround/lossless audio downgrade (e.g. mono/stereo classic film or unprobed audio):
+    # require stricter duration & size gap
+    return (
+        dur < 0.75 * main_dur
+        and main_size > 0
+        and 0 < raw_size <= 0.60 * main_size
+    )
+
+
 def build_triage_plan(
     triage: Optional[DiscTriageResult],
     track_durations: list[dict],
@@ -345,6 +433,15 @@ def build_triage_plan(
         if exclude_extras and triage.confidence >= 0.85:
             max_dur = max((t.get("duration_seconds") or 0) for t in track_durations)
             max_size = max((t.get("raw_size_bytes") or 0) for t in track_durations)
+            confirmed_main_features = [
+                t for t in track_durations
+                if (
+                    (dec := decisions_by_idx.get(t["track_index"])) is not None
+                    and dec.role == "main_feature"
+                    and dec.confidence >= 0.90
+                    and ((t.get("duration_seconds") or 0) >= 3600 or (max_dur > 0 and (t.get("duration_seconds") or 0) == max_dur))
+                )
+            ]
 
             protected: set[int] = set()
             for t in track_durations:
@@ -357,7 +454,9 @@ def build_triage_plan(
                     protected.add(tidx)
                 if max_size > 0 and raw_size == max_size:
                     protected.add(tidx)
-                if dur >= 3600:
+                if dur >= 3600 and not _is_corroborated_long_movie_extra(
+                    t, dec, triage, confirmed_main_features, max_dur, max_size
+                ):
                     protected.add(tidx)
                 if dec and dec.role == "main_feature":
                     protected.add(tidx)
