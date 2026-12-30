@@ -401,6 +401,8 @@ class StorageFileItem(BaseModel):
     size_formatted: str
     modified_at: str
     is_dir: bool = False
+    cleanup_status: Optional[str] = None
+    cleanable: bool = False
 
 
 class StorageFolderInfo(BaseModel):
@@ -413,6 +415,9 @@ class StorageFolderInfo(BaseModel):
     total_size_formatted: str
     file_count: int
     purgeable: bool = False
+    cleanable_file_count: int = 0
+    cleanable_size_bytes: int = 0
+    cleanable_size_formatted: str = "0 B"
     files: list[StorageFileItem] = []
 
 
@@ -422,6 +427,10 @@ class StorageOverviewResponse(BaseModel):
 
 class StoragePurgeFolderRequest(BaseModel):
     folder_id: str
+
+
+class StorageCleanupRequest(BaseModel):
+    folder_id: Optional[str] = None
 
 
 class StorageDeleteFileRequest(BaseModel):

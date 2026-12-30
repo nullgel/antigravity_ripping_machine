@@ -1447,14 +1447,16 @@ async def update_staged_track(req: TrackUpdateRequest):
     return {"status": "updated", "track_id": req.track_id}
 
 
-async def cleanup_superseded_staged_tracks(exported_track_ids: list[str]):
+async def cleanup_superseded_staged_tracks(exported_track_ids: list[str]) -> set[str]:
     """
     Finds older or duplicate staged tracks matching exported tracks and marks them 'superseded',
     cleaning up their staged files to prevent ghost duplicates or disk clutter.
+    Returns the set of job_ids that had tracks superseded.
     """
     api = _api()
+    superseded_job_ids: set[str] = set()
     if not exported_track_ids:
-        return
+        return superseded_job_ids
     async with api.job_store.get_connection() as db:
         for tid in exported_track_ids:
             async with db.execute("""
@@ -1475,7 +1477,7 @@ async def cleanup_superseded_staged_tracks(exported_track_ids: list[str]):
 
             if episode is not None and show:
                 dup_query = """
-                    SELECT t.id, t.transcode_path, t.raw_path, t.thumbnail_path
+                    SELECT t.id, t.job_id, t.transcode_path, t.raw_path, t.thumbnail_path
                     FROM tracks t
                     JOIN jobs j ON t.job_id = j.id
                     WHERE t.id != ? AND t.canonical_show = ? AND t.canonical_season = ? AND t.canonical_episode = ?
@@ -1485,7 +1487,7 @@ async def cleanup_superseded_staged_tracks(exported_track_ids: list[str]):
                 params = (tid, show, season, episode, disc_type_val)
             else:
                 dup_query = """
-                    SELECT t.id, t.transcode_path, t.raw_path, t.thumbnail_path
+                    SELECT t.id, t.job_id, t.transcode_path, t.raw_path, t.thumbnail_path
                     FROM tracks t
                     JOIN jobs j ON t.job_id = j.id
                     WHERE t.id != ? AND j.disc_label = ? AND COALESCE(j.disc_type, '') = ?
@@ -1499,6 +1501,8 @@ async def cleanup_superseded_staged_tracks(exported_track_ids: list[str]):
             for dup in dup_rows:
                 dup_dict = dict(dup)
                 dup_id = dup_dict["id"]
+                if dup_dict.get("job_id"):
+                    superseded_job_ids.add(str(dup_dict["job_id"]))
                 for p_key in ["transcode_path", "raw_path", "thumbnail_path"]:
                     p_val = dup_dict.get(p_key)
                     if p_val:
@@ -1511,6 +1515,7 @@ async def cleanup_superseded_staged_tracks(exported_track_ids: list[str]):
                 await db.execute("UPDATE tracks SET status = 'superseded' WHERE id = ?", (dup_id,))
                 await api.emit_log(f"Superseded duplicate staged track {dup_id} and reclaimed staging files.", "info")
         await db.commit()
+    return superseded_job_ids
 
 
 def _resolve_track_export_meta(track: dict, req: Optional[ApprovalRequest] = None) -> dict:
@@ -1672,7 +1677,9 @@ async def approve_staged_track(req: ApprovalRequest):
         export_path=str(exported),
         status="exported",
     )
-    await cleanup_superseded_staged_tracks([req.track_id])
+    superseded_jobs = await cleanup_superseded_staged_tracks([req.track_id])
+    from backend.api.routers.storage import cleanup_completed_job_staging_files
+    await cleanup_completed_job_staging_files({track.get("job_id"), *(superseded_jobs or set())})
     if (media_type or "tv").lower() != "movie" and show:
         await _ensure_pinned_tracker_shows(api.job_store, [(show, year)])
     if api.settings.plex_refresh_on_export:
@@ -1722,6 +1729,9 @@ async def discard_staged_track(req: DiscardTrackRequest):
 
         await db.execute("DELETE FROM tracks WHERE id = ?", (req.track_id,))
         await db.commit()
+
+    from backend.api.routers.storage import cleanup_completed_job_staging_files
+    await cleanup_completed_job_staging_files([track.get("job_id")])
 
     title = track.get("canonical_title") or track.get("raw_filename") or req.track_id
     await api.emit_log(f"Discarded staged track {req.track_id} ('{title}') from staging.", "warning")
@@ -1945,7 +1955,15 @@ async def approve_all_staged(req: Optional[BulkApproveRequest] = None):
             errors.append(f"Track {track_id}: {e}")
 
     if exported_track_ids:
-        await cleanup_superseded_staged_tracks(exported_track_ids)
+        superseded_jobs = await cleanup_superseded_staged_tracks(exported_track_ids)
+        exported_job_ids = {
+            item["track"].get("job_id")
+            for item in export_items
+            if item["track"]["id"] in exported_track_ids
+            and item["track"].get("job_id")
+        }
+        from backend.api.routers.storage import cleanup_completed_job_staging_files
+        await cleanup_completed_job_staging_files(exported_job_ids | (superseded_jobs or set()))
         exported_tv_shows = [
             (item["meta"]["show"], item["meta"]["year"])
             for item in export_items

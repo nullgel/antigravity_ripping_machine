@@ -2,19 +2,33 @@ import React, { useState, useEffect } from 'react';
 import {
   X, Folder, HardDrive, RefreshCw, Film, Image, Database,
   FileText, Search, Disc, Tv, Sparkles, FolderOpen, ArrowUpDown,
-  Trash2, Lock, AlertTriangle, CheckCircle2
+  Trash2, Lock, AlertTriangle, CheckCircle2, ShieldCheck
 } from 'lucide-react';
+
+function formatBytes(bytes) {
+  let size = bytes || 0;
+  for (const unit of ['B', 'KB', 'MB', 'GB', 'TB']) {
+    if (Math.abs(size) < 1024.0) {
+      return unit === 'B' ? `${Math.round(size)} B` : `${size.toFixed(1)} ${unit}`;
+    }
+    size /= 1024.0;
+  }
+  return `${size.toFixed(1)} PB`;
+}
 
 export default function StorageBrowserModal({ isOpen, onClose }) {
   const [folders, setFolders] = useState([]);
   const [selectedFolderId, setSelectedFolderId] = useState('raw');
   const [isLoading, setIsLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'cleanable' | 'active'
   const [sortField, setSortField] = useState('modified_at'); // 'modified_at', 'size_bytes', 'name'
   const [sortAsc, setSortAsc] = useState(false);
   const [isPurging, setIsPurging] = useState(false);
+  const [isCleaning, setIsCleaning] = useState(false);
   const [deletingFile, setDeletingFile] = useState(null);
   const [purgeConfirmOpen, setPurgeConfirmOpen] = useState(false);
+  const [cleanConfirmScope, setCleanConfirmScope] = useState(null); // null | 'folder' | 'all'
   const [actionMessage, setActionMessage] = useState(null);
 
   const fetchStorageData = async () => {
@@ -32,6 +46,40 @@ export default function StorageBrowserModal({ isOpen, onClose }) {
       console.error('Failed to fetch storage directories:', e);
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleCleanupCompleted = async (scope) => {
+    const folderId = scope === 'all' ? 'all' : selectedFolder?.id;
+    if (!folderId) return;
+    if (scope !== 'all' && !selectedFolder?.purgeable) return;
+    setIsCleaning(true);
+    setActionMessage(null);
+    try {
+      const res = await fetch('/api/storage/cleanup-completed', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folder_id: folderId })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        const label = scope === 'all' ? 'all staging folders' : selectedFolder.name;
+        setActionMessage({
+          type: 'success',
+          text: `Cleaned ${data.files_deleted} completed/orphaned ${data.files_deleted === 1 ? 'file' : 'files'} (${data.size_formatted} freed) from ${label}.`
+        });
+        setCleanConfirmScope(null);
+        await fetchStorageData();
+      } else {
+        setActionMessage({
+          type: 'error',
+          text: data.detail || 'Failed to clean completed files.'
+        });
+      }
+    } catch (err) {
+      setActionMessage({ type: 'error', text: `Cleanup error: ${err.message}` });
+    } finally {
+      setIsCleaning(false);
     }
   };
 
@@ -146,6 +194,10 @@ export default function StorageBrowserModal({ isOpen, onClose }) {
 
   const filteredFiles = (selectedFolder?.files || [])
     .filter(file => {
+      if (selectedFolder?.purgeable) {
+        if (statusFilter === 'cleanable' && !file.cleanable) return false;
+        if (statusFilter === 'active' && file.cleanable) return false;
+      }
       if (!searchQuery) return true;
       const q = searchQuery.toLowerCase();
       return file.name.toLowerCase().includes(q) || file.relative_path.toLowerCase().includes(q);
@@ -159,6 +211,39 @@ export default function StorageBrowserModal({ isOpen, onClose }) {
       return sortAsc ? valA - valB : valB - valA;
     });
 
+  const renderStatusPill = (file) => {
+    if (!selectedFolder?.purgeable || !file.cleanup_status) return null;
+    if (file.cleanup_status === 'completed') {
+      return (
+        <span className="px-1.5 py-0.5 text-[10px] font-sans font-semibold rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0 whitespace-nowrap">
+          Completed Disc
+        </span>
+      );
+    }
+    if (file.cleanup_status === 'orphan') {
+      return (
+        <span className="px-1.5 py-0.5 text-[10px] font-sans font-semibold rounded bg-teal-500/15 text-teal-300 border border-teal-500/30 shrink-0 whitespace-nowrap">
+          Orphaned
+        </span>
+      );
+    }
+    if (file.cleanup_status === 'recent') {
+      return (
+        <span className="px-1.5 py-0.5 text-[10px] font-sans font-semibold rounded bg-slate-800 text-slate-300 border border-slate-700 shrink-0 whitespace-nowrap">
+          Recent (&lt;5m)
+        </span>
+      );
+    }
+    if (file.cleanup_status === 'active') {
+      return (
+        <span className="px-1.5 py-0.5 text-[10px] font-sans font-semibold rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 shrink-0 whitespace-nowrap">
+          Active
+        </span>
+      );
+    }
+    return null;
+  };
+
   const toggleSort = (field) => {
     if (sortField === field) {
       setSortAsc(!sortAsc);
@@ -169,16 +254,10 @@ export default function StorageBrowserModal({ isOpen, onClose }) {
   };
 
   const grandTotalBytes = folders.reduce((acc, f) => acc + (f.total_size_bytes || 0), 0);
-  const grandTotalFormatted = (() => {
-    let size = grandTotalBytes;
-    for (const unit of ['B', 'KB', 'MB', 'GB', 'TB']) {
-      if (Math.abs(size) < 1024.0) {
-        return `${size.toFixed(1)} ${unit}`;
-      }
-      size /= 1024.0;
-    }
-    return `${size.toFixed(1)} PB`;
-  })();
+  const grandTotalFormatted = formatBytes(grandTotalBytes);
+  const totalCleanableFiles = folders.reduce((acc, f) => acc + (f.purgeable ? (f.cleanable_file_count || 0) : 0), 0);
+  const totalCleanableBytes = folders.reduce((acc, f) => acc + (f.purgeable ? (f.cleanable_size_bytes || 0) : 0), 0);
+  const totalCleanableFormatted = formatBytes(totalCleanableBytes);
 
   return (
     <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-3 md:p-6 animate-in fade-in duration-150">
@@ -206,6 +285,43 @@ export default function StorageBrowserModal({ isOpen, onClose }) {
           </div>
 
           <div className="flex items-center space-x-2">
+            {totalCleanableFiles > 0 && (
+              cleanConfirmScope === 'all' ? (
+                <div className="flex items-center space-x-1.5 bg-emerald-950/80 border border-emerald-500/50 px-2.5 py-1 rounded-lg text-xs animate-in fade-in">
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
+                  <span className="text-emerald-200 font-medium text-[11px] whitespace-nowrap">
+                    Clean {totalCleanableFiles} files ({totalCleanableFormatted})?
+                  </span>
+                  <button
+                    onClick={() => handleCleanupCompleted('all')}
+                    disabled={isCleaning || isPurging}
+                    className="px-2 py-0.5 text-[11px] font-bold rounded bg-emerald-600 hover:bg-emerald-500 text-white transition disabled:opacity-50"
+                  >
+                    {isCleaning ? 'Cleaning...' : 'Yes, Clean All'}
+                  </button>
+                  <button
+                    onClick={() => setCleanConfirmScope(null)}
+                    disabled={isCleaning}
+                    className="px-1.5 py-0.5 text-[11px] rounded bg-slate-800 hover:bg-slate-700 text-slate-300 transition"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  onClick={() => {
+                    setPurgeConfirmOpen(false);
+                    setCleanConfirmScope('all');
+                  }}
+                  disabled={isCleaning || isPurging || isLoading}
+                  className="flex items-center space-x-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/40 transition disabled:opacity-50"
+                  title="Safely delete completed-disc leftovers and orphans across all staging folders while keeping active rips, transcodes, and staged tracks"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>Clean All Completed ({totalCleanableFormatted})</span>
+                </button>
+              )
+            )}
             <button
               onClick={fetchStorageData}
               disabled={isLoading}
@@ -241,7 +357,9 @@ export default function StorageBrowserModal({ isOpen, onClose }) {
                   onClick={() => {
                     setSelectedFolderId(folder.id);
                     setSearchQuery('');
+                    setStatusFilter('all');
                     setPurgeConfirmOpen(false);
+                    setCleanConfirmScope(null);
                     setActionMessage(null);
                   }}
                   className={`w-full text-left p-2.5 rounded-xl transition flex items-start space-x-3 border ${
@@ -268,6 +386,11 @@ export default function StorageBrowserModal({ isOpen, onClose }) {
                       <span>{folder.file_count} {folder.file_count === 1 ? 'file' : 'files'}</span>
                       <span className="font-semibold text-slate-300">{folder.total_size_formatted}</span>
                     </div>
+                    {folder.purgeable && folder.cleanable_file_count > 0 && (
+                      <div className="text-[10px] font-mono text-emerald-400/90 mt-0.5">
+                        {folder.cleanable_size_formatted} safe to clean ({folder.cleanable_file_count})
+                      </div>
+                    )}
                   </div>
                 </button>
               );
@@ -309,7 +432,7 @@ export default function StorageBrowserModal({ isOpen, onClose }) {
                             <span className="text-rose-200 font-medium text-[11px]">Purge all files?</span>
                             <button
                               onClick={handlePurgeFolder}
-                              disabled={isPurging}
+                              disabled={isPurging || isCleaning}
                               className="px-2 py-0.5 text-[11px] font-bold rounded bg-rose-600 hover:bg-rose-500 text-white transition disabled:opacity-50"
                             >
                               {isPurging ? 'Purging...' : 'Yes, Purge'}
@@ -322,16 +445,56 @@ export default function StorageBrowserModal({ isOpen, onClose }) {
                               Cancel
                             </button>
                           </div>
+                        ) : cleanConfirmScope === 'folder' ? (
+                          <div className="flex items-center space-x-1.5 bg-emerald-950/80 border border-emerald-500/50 px-2.5 py-1 rounded-lg text-xs animate-in fade-in">
+                            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
+                            <span className="text-emerald-200 font-medium text-[11px]">
+                              Delete {selectedFolder.cleanable_file_count} completed/orphaned files ({selectedFolder.cleanable_size_formatted})? Active rips, transcodes, and staged tracks are kept.
+                            </span>
+                            <button
+                              onClick={() => handleCleanupCompleted('folder')}
+                              disabled={isCleaning || isPurging}
+                              className="px-2 py-0.5 text-[11px] font-bold rounded bg-emerald-600 hover:bg-emerald-500 text-white transition disabled:opacity-50 shrink-0"
+                            >
+                              {isCleaning ? 'Cleaning...' : 'Yes, Clean'}
+                            </button>
+                            <button
+                              onClick={() => setCleanConfirmScope(null)}
+                              disabled={isCleaning}
+                              className="px-1.5 py-0.5 text-[11px] rounded bg-slate-800 hover:bg-slate-700 text-slate-300 transition shrink-0"
+                            >
+                              Cancel
+                            </button>
+                          </div>
                         ) : (
-                          <button
-                            onClick={() => setPurgeConfirmOpen(true)}
-                            disabled={selectedFolder.file_count === 0 || isPurging}
-                            className="flex items-center space-x-1.5 px-2.5 py-1 text-xs font-semibold rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 hover:text-rose-300 border border-rose-500/30 transition disabled:opacity-40 disabled:cursor-not-allowed"
-                            title={`Purge all files in ${selectedFolder.name}`}
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            <span>Purge All Files</span>
-                          </button>
+                          <>
+                            <button
+                              onClick={() => {
+                                setPurgeConfirmOpen(false);
+                                setCleanConfirmScope('folder');
+                              }}
+                              disabled={(selectedFolder.cleanable_file_count || 0) === 0 || isCleaning || isPurging}
+                              className="flex items-center space-x-1.5 px-2.5 py-1 text-xs font-semibold rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 hover:text-emerald-200 border border-emerald-500/35 transition disabled:opacity-40 disabled:cursor-not-allowed"
+                              title="Safely delete completed-disc leftovers and orphaned files in this folder while keeping active rips, transcodes, and staged tracks"
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5" />
+                              <span>
+                                Clean Completed ({selectedFolder.cleanable_file_count || 0} • {selectedFolder.cleanable_size_formatted || '0 B'})
+                              </span>
+                            </button>
+                            <button
+                              onClick={() => {
+                                setCleanConfirmScope(null);
+                                setPurgeConfirmOpen(true);
+                              }}
+                              disabled={selectedFolder.file_count === 0 || isPurging || isCleaning}
+                              className="flex items-center space-x-1.5 px-2.5 py-1 text-xs font-semibold rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 hover:text-rose-300 border border-rose-500/30 transition disabled:opacity-40 disabled:cursor-not-allowed"
+                              title={`Purge all files in ${selectedFolder.name}`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Purge All Files</span>
+                            </button>
+                          </>
                         )
                       ) : (
                         <div className="flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-800 text-slate-400 text-xs">
@@ -362,23 +525,47 @@ export default function StorageBrowserModal({ isOpen, onClose }) {
                     </div>
                   )}
 
-                  {/* Search Bar */}
-                  <div className="relative">
-                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      value={searchQuery}
-                      onChange={e => setSearchQuery(e.target.value)}
-                      placeholder={`Search ${selectedFolder.name} files...`}
-                      className="w-full bg-slate-950/80 border border-slate-800 rounded-lg pl-9 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-brand-500 transition font-mono"
-                    />
-                    {searchQuery && (
-                      <button
-                        onClick={() => setSearchQuery('')}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
+                  {/* Search & Filter Bar */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative flex-1 min-w-[200px]">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={e => setSearchQuery(e.target.value)}
+                        placeholder={`Search ${selectedFolder.name} files...`}
+                        className="w-full bg-slate-950/80 border border-slate-800 rounded-lg pl-9 pr-3 py-1.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-brand-500 transition font-mono"
+                      />
+                      {searchQuery && (
+                        <button
+                          onClick={() => setSearchQuery('')}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    {selectedFolder.purgeable && (
+                      <div className="inline-flex items-center rounded-lg bg-slate-950/80 border border-slate-800 p-0.5 text-[11px] font-medium shrink-0">
+                        {[
+                          { id: 'all', label: 'All' },
+                          { id: 'cleanable', label: 'Safe to Clean' },
+                          { id: 'active', label: 'Active / Protected' },
+                        ].map(opt => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setStatusFilter(opt.id)}
+                            className={`px-2.5 py-1 rounded-md transition whitespace-nowrap ${
+                              statusFilter === opt.id
+                                ? 'bg-slate-800 text-white shadow-sm'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
                     )}
                   </div>
                 </div>
@@ -429,13 +616,14 @@ export default function StorageBrowserModal({ isOpen, onClose }) {
                             key={file.relative_path || idx}
                             className="hover:bg-slate-800/40 transition group"
                           >
-                            <td className="py-2 px-4 flex items-center space-x-2.5 text-slate-200">
+                            <td className="py-2 px-4 flex items-center space-x-2.5 text-slate-200 min-w-0">
                               <span className="flex-shrink-0">
                                 {getFileIcon(file.name)}
                               </span>
                               <span className="truncate group-hover:text-white" title={file.relative_path}>
                                 {file.relative_path}
                               </span>
+                              {renderStatusPill(file)}
                             </td>
                             <td className="py-2 px-4 text-right text-slate-300 font-semibold whitespace-nowrap">
                               {file.size_formatted}
