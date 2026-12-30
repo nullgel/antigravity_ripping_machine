@@ -58,7 +58,10 @@ export default function StagingDiscGroup({
   onToggleCollapse,
 }) {
   const [peekWhileEncoding, setPeekWhileEncoding] = useState(false);
-  const isHeldWhileEncoding = isDiscStillEncoding && !peekWhileEncoding;
+  const effectiveCollapsed = isDiscStillEncoding ? !peekWhileEncoding : isCollapsed;
+  const handleHeaderToggle = isDiscStillEncoding
+    ? () => setPeekWhileEncoding(v => !v)
+    : onToggleCollapse;
   const firstTrack = discTracks[0];
   const isMovieDisc = discTracks.some(t => (t.media_type || '').toLowerCase() === 'movie');
   const rawLabel = firstTrack.disc_label || 'Unlabeled Disc';
@@ -131,11 +134,11 @@ export default function StagingDiscGroup({
   return (
     <div className="bg-surface-950/70 border border-slate-800/80 rounded-xl overflow-hidden shadow-md">
       {/* Disc Group Header */}
-      <div className={`bg-slate-900/90 px-5 py-3 ${!isCollapsed ? 'border-b border-slate-800 space-y-2.5' : ''}`}>
+      <div className={`bg-slate-900/90 px-5 py-3 ${(!effectiveCollapsed || isDiscStillEncoding) ? 'border-b border-slate-800' : ''} ${!effectiveCollapsed ? 'space-y-2.5' : ''}`}>
         {/* Top Row: Disc Title/Metadata on Left, Approve Disc & Collapse Toggle on Far Right */}
         <div
-          onClick={onToggleCollapse}
-          className={`flex items-center justify-between gap-3 ${onToggleCollapse ? 'cursor-pointer select-none' : ''}`}
+          onClick={handleHeaderToggle}
+          className={`flex items-center justify-between gap-3 ${handleHeaderToggle ? 'cursor-pointer select-none' : ''}`}
         >
           <div className="flex items-center space-x-3 min-w-0">
             {is4K ? (
@@ -285,17 +288,21 @@ export default function StagingDiscGroup({
                 </span>
               </button>
             )}
-            {onToggleCollapse && (
+            {handleHeaderToggle && (
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onToggleCollapse();
+                  handleHeaderToggle();
                 }}
                 className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800/70 transition"
-                title={isCollapsed ? 'Expand disc tracks' : 'Collapse disc tracks'}
+                title={
+                  isDiscStillEncoding
+                    ? (peekWhileEncoding ? 'Hide track preview' : 'Preview finished tracks')
+                    : (isCollapsed ? 'Expand disc tracks' : 'Collapse disc tracks')
+                }
               >
-                {isCollapsed ? (
+                {effectiveCollapsed ? (
                   <ChevronDown className="w-4 h-4" />
                 ) : (
                   <ChevronUp className="w-4 h-4" />
@@ -306,7 +313,7 @@ export default function StagingDiscGroup({
         </div>
 
         {/* Bottom Row: Disc Actions Toolbar */}
-        {!isCollapsed && !isHeldWhileEncoding && (
+        {!effectiveCollapsed && (
         <div className="flex flex-wrap items-center gap-2">
           {movieForm.isOpen ? (
             <div className="flex items-center space-x-2 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 shadow-inner">
@@ -568,8 +575,8 @@ export default function StagingDiscGroup({
       </div>
 
       {/* Holding Banner While Disc Is Still Encoding / AI Matching */}
-      {!isCollapsed && isDiscStillEncoding && (
-        <div className="flex items-center justify-between gap-3 px-5 py-3 bg-amber-500/5 border-b border-slate-800/70">
+      {isDiscStillEncoding && (
+        <div className={`flex items-center justify-between gap-3 px-5 py-3 bg-amber-500/5 ${!effectiveCollapsed ? 'border-b border-slate-800/70' : ''}`}>
           <div className="flex items-center space-x-2.5 min-w-0 text-xs text-slate-300">
             {encodingTrackCount > 0 ? (
               <Clock className="w-4 h-4 text-amber-400 shrink-0" />
@@ -603,7 +610,7 @@ export default function StagingDiscGroup({
       )}
 
       {/* Track Cards Grid */}
-      {!isCollapsed && !isHeldWhileEncoding && (() => {
+      {!effectiveCollapsed && (() => {
         const { duplicateGroups, regularTracks } = partitionDiscTracksByDuplicates(discTracks, duplicateMap);
         const dupRecommendations = {};
         for (const group of duplicateGroups) {
