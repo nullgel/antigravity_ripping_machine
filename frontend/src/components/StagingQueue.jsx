@@ -75,7 +75,17 @@ export default function StagingQueue({
   const [showDuplicatesOnly, setShowDuplicatesOnly] = useState(false);
   const [collapsedDiscs, setCollapsedDiscs] = useState({});
   const [seriesProgress, setSeriesProgress] = useState([]);
+  const [highlightedTrackId, setHighlightedTrackId] = useState(null);
+  const highlightTimerRef = React.useRef(null);
+  const scrollTimerRef = React.useRef(null);
   const frozenTracksRef = React.useRef({});
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
+    };
+  }, []);
 
   const toggleDiscCollapse = (groupKey) => {
     setCollapsedDiscs(prev => ({
@@ -98,7 +108,7 @@ export default function StagingQueue({
   const tvSignature = useMemo(() => {
     return (tracks || [])
       .filter(t => (t?.media_type || 'tv').toLowerCase() !== 'movie')
-      .map(t => `${t.id}|${t.canonical_show || ''}|${t.canonical_season || ''}|${t.canonical_episode ?? ''}|${t.second_episode ?? ''}|${t.disc_label || ''}`)
+      .map(t => `${t.id}|${t.canonical_show || ''}|${t.canonical_season || ''}|${t.canonical_episode ?? ''}|${t.second_episode ?? ''}|${t.disc_label || ''}|${t.frames_checked ? 1 : 0}|${t.playback_anomalies_count || 0}`)
       .sort()
       .join(';');
   }, [tracks]);
@@ -648,6 +658,47 @@ export default function StagingQueue({
     }
   };
 
+  const handleJumpToStagedEpisode = ({ showTitle, season, episode, trackIds = [] }) => {
+    const idSet = new Set(trackIds || []);
+    let targetTrack = allUniqueTracks.find(t => idSet.has(t.id));
+    if (!targetTrack) {
+      const targetShowKey = normSeriesKey(showTitle);
+      targetTrack = allUniqueTracks.find(t =>
+        (t?.media_type || 'tv').toLowerCase() !== 'movie' &&
+        normSeriesKey(t.canonical_show) === targetShowKey &&
+        Number(t.canonical_season || 1) === Number(season) &&
+        (Number(t.canonical_episode) === Number(episode) || Number(t.second_episode) === Number(episode))
+      );
+    }
+    if (!targetTrack) return;
+
+    const targetTrackId = targetTrack.id;
+    const foundEntry = Object.entries(discs).find(([, list]) => list.some(t => t.id === targetTrackId));
+    const targetGroupKey = foundEntry ? foundEntry[0] : null;
+
+    if (showDuplicatesOnly && !duplicateMap[targetTrackId]) {
+      setShowDuplicatesOnly(false);
+    }
+    if (targetGroupKey) {
+      setCollapsedDiscs(prev => (prev[targetGroupKey] ? { ...prev, [targetGroupKey]: false } : prev));
+    }
+
+    if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
+    if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    setHighlightedTrackId(targetTrackId);
+
+    scrollTimerRef.current = setTimeout(() => {
+      const el = document.getElementById(`staging-track-${targetTrackId}`);
+      if (el && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 80);
+
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightedTrackId(prev => (prev === targetTrackId ? null : prev));
+    }, 2400);
+  };
+
   return (
     <section className="bg-surface-925/95 border border-slate-800/90 rounded-2xl p-5 shadow-xl space-y-4">
       {/* Global Queue Header */}
@@ -891,6 +942,7 @@ export default function StagingQueue({
                 })
             : undefined
         }
+        onSelectStagedEpisode={handleJumpToStagedEpisode}
         onRefreshSeriesProgress={() => fetchSeriesProgress()}
         onDismissSeries={handleDismissSeries}
       />
@@ -971,6 +1023,7 @@ export default function StagingQueue({
               onDiscard={onDiscard}
               isCollapsed={Boolean(collapsedDiscs[groupKey])}
               onToggleCollapse={() => toggleDiscCollapse(groupKey)}
+              highlightedTrackId={highlightedTrackId}
             />
           );
         })}

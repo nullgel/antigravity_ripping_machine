@@ -26,9 +26,14 @@ const STATUS_STYLE = {
     label: () => 'Missing',
   },
   duplicate: {
-    chip: 'bg-amber-950/25 border-amber-500/40 text-amber-100',
-    badge: 'text-amber-300 bg-amber-500/20 border-amber-500/40',
+    chip: 'bg-yellow-950/25 border-yellow-500/45 text-yellow-100',
+    badge: 'text-yellow-300 bg-yellow-500/20 border-yellow-500/45',
     label: (ep) => `${ep.staged_copies}×`,
+  },
+  dropped_frames: {
+    chip: 'bg-orange-950/30 border-orange-500/50 text-orange-100',
+    badge: 'text-orange-300 bg-orange-500/20 border-orange-500/45',
+    label: () => 'Check Frames',
   },
   staged: {
     chip: 'bg-emerald-950/20 border-emerald-500/30 text-emerald-100',
@@ -61,10 +66,16 @@ const SEASON_CATEGORY_PALETTE = {
     checkClass: 'text-emerald-400',
   },
   duplicate: {
-    fill: 'rgba(245, 158, 11, 0.18)',
-    border: 'rgba(245, 158, 11, 0.50)',
-    textClass: 'text-amber-200',
-    checkClass: 'text-amber-400',
+    fill: 'rgba(234, 179, 8, 0.18)',
+    border: 'rgba(234, 179, 8, 0.50)',
+    textClass: 'text-yellow-200',
+    checkClass: 'text-yellow-400',
+  },
+  dropped_frames: {
+    fill: 'rgba(249, 115, 22, 0.22)',
+    border: 'rgba(249, 115, 22, 0.60)',
+    textClass: 'text-orange-200',
+    checkClass: 'text-orange-400',
   },
   missing: {
     fill: 'rgba(115, 115, 115, 0.18)',
@@ -77,11 +88,13 @@ const SEASON_CATEGORY_PALETTE = {
 function getSeasonMarkerStyle(season) {
   const plexCount = season.library_episodes || 0;
   const dupCount = season.duplicate_episodes || 0;
-  const stagedNonDupCount = Math.max(0, (season.staged_episodes || 0) - dupCount);
+  const droppedCount = season.dropped_frame_episodes || 0;
+  const stagedNonDupCount = Math.max(0, (season.staged_episodes || 0) - dupCount - droppedCount);
   const missingCount = season.missing_episodes || 0;
 
   const hasPlex = plexCount > 0;
   const hasStaged = stagedNonDupCount > 0;
+  const hasDropped = droppedCount > 0;
   const hasDup = dupCount > 0;
   const hasMissing = missingCount > 0;
 
@@ -94,6 +107,10 @@ function getSeasonMarkerStyle(season) {
   if (hasStaged) {
     cats.push('staged');
     breakdown.push(`${stagedNonDupCount} Staged`);
+  }
+  if (hasDropped) {
+    cats.push('dropped_frames');
+    breakdown.push(`${droppedCount} Check Frames`);
   }
   if (hasDup) {
     cats.push('duplicate');
@@ -132,8 +149,10 @@ function getSeasonMarkerStyle(season) {
 
   const fillStops = cats.map(c => SEASON_CATEGORY_PALETTE[c].fill).join(', ');
   const borderStops = cats.map(c => SEASON_CATEGORY_PALETTE[c].border).join(', ');
-  const checkClass = hasDup
-    ? 'text-amber-400'
+  const checkClass = hasDropped
+    ? 'text-orange-400'
+    : hasDup
+    ? 'text-yellow-400'
     : (hasPlex && hasStaged)
     ? 'text-cyan-300'
     : SEASON_CATEGORY_PALETTE[cats[0]].checkClass;
@@ -157,6 +176,7 @@ export default function SeriesProgressCard({
   approvingSeasonKeys,
   isQueueBusy = false,
   onRequestApproveSeason,
+  onSelectStagedEpisode,
   onRefreshSeriesProgress,
   onDismissSeries,
 }) {
@@ -302,7 +322,12 @@ export default function SeriesProgressCard({
         } else if (expandedTarget === 'staged') {
           drawerTitle = `Staged Episodes Across Disc Seasons (${series.staged_episodes})`;
           drawerEpisodes = onDiscSeasons.flatMap(s =>
-            (s.episodes || []).filter(ep => (ep.staged_copies || 0) > 0 || ep.status === 'staged' || ep.status === 'staged_and_library' || ep.status === 'duplicate')
+            (s.episodes || []).filter(ep => (ep.staged_copies || 0) > 0 || ep.status === 'staged' || ep.status === 'staged_and_library' || ep.status === 'duplicate' || ep.status === 'dropped_frames')
+          );
+        } else if (expandedTarget === 'dropped_frames') {
+          drawerTitle = `Episodes Needing Frame Check (${series.dropped_frame_episodes})`;
+          drawerEpisodes = onDiscSeasons.flatMap(s =>
+            (s.episodes || []).filter(ep => ep.status === 'dropped_frames' || Boolean(ep.has_dropped_frames))
           );
         } else if (expandedTarget === 'duplicate') {
           drawerTitle = `Duplicate Episodes Across Disc Seasons (${series.duplicate_episodes})`;
@@ -382,11 +407,22 @@ export default function SeriesProgressCard({
                           {series.staged_episodes} Staged
                         </button>
                       )}
+                      {(series.dropped_frame_episodes || 0) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => toggleTarget(showTitle, 'dropped_frames')}
+                          className={`inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-orange-500/15 text-orange-300 border border-orange-500/45 cursor-pointer transition ${expandedTarget === 'dropped_frames' ? 'ring-1 ring-orange-400/70 brightness-110' : 'hover:brightness-110'}`}
+                          title="Inspect staged episodes flagged for potential dropped frames"
+                        >
+                          <AlertTriangle className="w-3 h-3 shrink-0" />
+                          <span>{series.dropped_frame_episodes} Check Frames</span>
+                        </button>
+                      )}
                       {series.duplicate_episodes > 0 && (
                         <button
                           type="button"
                           onClick={() => toggleTarget(showTitle, 'duplicate')}
-                          className={`pill-amber cursor-pointer transition ${expandedTarget === 'duplicate' ? 'ring-1 ring-amber-400/70 brightness-110' : 'hover:brightness-110'}`}
+                          className={`inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-yellow-500/15 text-yellow-300 border border-yellow-500/45 cursor-pointer transition ${expandedTarget === 'duplicate' ? 'ring-1 ring-yellow-400/70 brightness-110' : 'hover:brightness-110'}`}
                           title="Inspect duplicate episodes across tracked disc seasons"
                         >
                           <Copy className="w-3 h-3 shrink-0" />
@@ -540,8 +576,11 @@ export default function SeriesProgressCard({
                         -{season.missing_episodes}
                       </span>
                     )}
+                    {(season.dropped_frame_episodes || 0) > 0 && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-orange-400 shrink-0" title={`${season.dropped_frame_episodes} episode(s) need frame check in Season ${season.season}`} />
+                    )}
                     {season.duplicate_episodes > 0 && (
-                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" title={`${season.duplicate_episodes} duplicate episode(s) in Season ${season.season}`} />
+                      <span className="w-1.5 h-1.5 rounded-full bg-yellow-400 shrink-0" title={`${season.duplicate_episodes} duplicate episode(s) in Season ${season.season}`} />
                     )}
                   </button>
                 );
@@ -680,7 +719,8 @@ export default function SeriesProgressCard({
                   <div className="flex items-center space-x-3 text-[10px] text-slate-400">
                     <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-blue-400 inline-block" /><span>In Plex</span></span>
                     <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-emerald-400 inline-block" /><span>Staged</span></span>
-                    <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-amber-400 inline-block" /><span>Duplicate</span></span>
+                    <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-orange-400 inline-block" /><span>Check Frames</span></span>
+                    <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-yellow-400 inline-block" /><span>Duplicate</span></span>
                     <span className="flex items-center space-x-1"><span className="w-2 h-2 rounded-full bg-slate-400 inline-block" /><span>Missing</span></span>
                     <button
                       type="button"
@@ -710,11 +750,43 @@ export default function SeriesProgressCard({
                       const st = STATUS_STYLE[ep.status] || STATUS_STYLE.missing;
                       const epCode = `S${String(ep.season).padStart(2, '0')}E${String(ep.episode).padStart(2, '0')}`;
                       const discHint = ep.disc_labels?.length ? ` • Discs: ${ep.disc_labels.join(', ')}` : '';
+                      const anomHint = ep.anomaly_summary ? ` • ${ep.anomaly_summary}` : '';
+                      const isJumpable = Boolean(
+                        onSelectStagedEpisode &&
+                        ((ep.staged_track_ids && ep.staged_track_ids.length > 0) || (ep.staged_copies || 0) > 0)
+                      );
+                      const tooltip = `${epCode} - ${ep.title}${discHint}${anomHint}${isJumpable ? ' • Click to jump to track in Staging Queue' : ''}`;
+                      if (isJumpable) {
+                        return (
+                          <button
+                            key={epCode}
+                            type="button"
+                            onClick={() =>
+                              onSelectStagedEpisode({
+                                showTitle,
+                                season: ep.season,
+                                episode: ep.episode,
+                                trackIds: ep.staged_track_ids || [],
+                              })
+                            }
+                            className={`w-full text-left flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer hover:brightness-125 hover:ring-1 hover:ring-white/30 transition ${st.chip}`}
+                            title={tooltip}
+                          >
+                            <div className="flex items-center space-x-2 min-w-0">
+                              <span className="font-mono font-bold text-[11px] shrink-0 opacity-90">{epCode}</span>
+                              <span className="truncate text-[11px]">{ep.title}</span>
+                            </div>
+                            <span className={`px-1.5 py-0.5 rounded border text-[10px] font-mono font-semibold shrink-0 ${st.badge}`}>
+                              {st.label(ep)}
+                            </span>
+                          </button>
+                        );
+                      }
                       return (
                         <div
                           key={epCode}
                           className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs ${st.chip}`}
-                          title={`${epCode} - ${ep.title}${discHint}`}
+                          title={tooltip}
                         >
                           <div className="flex items-center space-x-2 min-w-0">
                             <span className="font-mono font-bold text-[11px] shrink-0 opacity-90">{epCode}</span>

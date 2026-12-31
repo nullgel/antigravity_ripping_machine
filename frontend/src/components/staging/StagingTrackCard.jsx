@@ -72,6 +72,7 @@ export default function StagingTrackCard({
   onKeepOnlyTrack,
   recommendation,
   onOpenPreviewModal,
+  isHighlighted = false,
 }) {
   const isMovieTrack = (track.media_type || '').toLowerCase() === 'movie';
   const matchesTrackReidentify = Boolean(
@@ -108,8 +109,11 @@ export default function StagingTrackCard({
 
   return (
     <div
-      className={`border transition rounded-xl p-4 flex flex-col justify-between ${
-        isTrackExporting
+      id={`staging-track-${track.id}`}
+      className={`scroll-mt-6 border transition-all duration-300 rounded-xl p-4 flex flex-col justify-between ${
+        isHighlighted
+          ? 'bg-sky-950/25 border-sky-400/90 ring-2 ring-sky-400/80 shadow-lg shadow-sky-500/20'
+          : isTrackExporting
           ? 'bg-slate-950/40 border-slate-800/50 opacity-50 grayscale pointer-events-none select-none'
           : duplicateInfo
           ? 'bg-amber-950/15 border-amber-500/50 hover:border-amber-400/70'

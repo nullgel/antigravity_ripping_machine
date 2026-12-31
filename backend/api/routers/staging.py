@@ -868,6 +868,9 @@ def _build_series_progress_summary(
     """Computes season-by-season staged/library/missing/duplicate episode breakdown."""
     staged_counts: Counter[tuple[int, int]] = Counter()
     disc_labels_by_ep: dict[tuple[int, int], set[str]] = {}
+    track_ids_by_ep: dict[tuple[int, int], list[str]] = {}
+    dropped_by_ep: set[tuple[int, int]] = set()
+    anomaly_summary_by_ep: dict[tuple[int, int], str] = {}
     distinct_discs = {
         t.get("job_id") or t.get("disc_label") or t.get("id")
         for t in group_tracks
@@ -879,11 +882,22 @@ def _build_series_progress_summary(
             e for e in (t.get("canonical_episode"), t.get("second_episode")) if e is not None
         ))
         label = (t.get("disc_label") or "").strip()
+        tid = t.get("id")
+        has_drops = bool(t.get("has_dropped_frames"))
+        anom_sum = t.get("anomaly_summary")
         for e_num in ep_nums:
             key = (s_num, e_num)
             staged_counts[key] += 1
             if label:
                 disc_labels_by_ep.setdefault(key, set()).add(label)
+            if tid:
+                ids_list = track_ids_by_ep.setdefault(key, [])
+                if tid not in ids_list:
+                    ids_list.append(str(tid))
+            if has_drops:
+                dropped_by_ep.add(key)
+                if anom_sum and key not in anomaly_summary_by_ep:
+                    anomaly_summary_by_ep[key] = str(anom_sum)
 
     by_season: dict[int, list[dict]] = {}
     for ep in show_info.get("episodes", []):
@@ -899,16 +913,22 @@ def _build_series_progress_summary(
     for s_num in sorted(by_season):
         s_eps = sorted(by_season[s_num], key=lambda item: item["episode"])
         ep_entries = []
-        s_covered = s_staged = s_lib = s_lib_only = s_missing = s_dup = 0
+        s_covered = s_staged = s_lib = s_lib_only = s_missing = s_dup = s_dropped = 0
 
         for ep in s_eps:
             e_num = ep["episode"]
             copies = staged_counts.get((s_num, e_num), 0)
             in_lib = (s_num, e_num) in library_eps
+            has_drops = copies >= 1 and (s_num, e_num) in dropped_by_ep
+
+            if has_drops:
+                s_dropped += 1
 
             if copies >= 2:
                 status = "duplicate"
                 s_dup += 1
+            elif copies == 1 and has_drops:
+                status = "dropped_frames"
             elif copies == 1 and in_lib:
                 status = "staged_and_library"
             elif copies == 1:
@@ -936,6 +956,9 @@ def _build_series_progress_summary(
                 "staged_copies": copies,
                 "in_library": in_lib,
                 "disc_labels": sorted(disc_labels_by_ep.get((s_num, e_num), set())),
+                "has_dropped_frames": has_drops,
+                "anomaly_summary": anomaly_summary_by_ep.get((s_num, e_num)) if has_drops else None,
+                "staged_track_ids": track_ids_by_ep.get((s_num, e_num), []),
             })
 
         if s_covered > 0:
@@ -950,6 +973,7 @@ def _build_series_progress_summary(
             "library_only_episodes": s_lib_only,
             "missing_episodes": s_missing,
             "duplicate_episodes": s_dup,
+            "dropped_frame_episodes": s_dropped,
             "episodes": ep_entries,
         })
 
@@ -971,6 +995,7 @@ def _build_series_progress_summary(
     library_only_eps = 0
     missing_eps = 0
     dup_eps = 0
+    dropped_eps = 0
     unreleased_seasons = 0
     unreleased_eps = 0
 
@@ -999,6 +1024,7 @@ def _build_series_progress_summary(
             library_only_eps += s_obj["library_only_episodes"]
             missing_eps += s_obj["missing_episodes"]
             dup_eps += s_obj["duplicate_episodes"]
+            dropped_eps += s_obj["dropped_frame_episodes"]
         else:
             unreleased_seasons += 1
             unreleased_eps += s_obj["total_episodes"]
@@ -1026,6 +1052,7 @@ def _build_series_progress_summary(
         "library_only_episodes": library_only_eps,
         "missing_episodes": missing_eps,
         "duplicate_episodes": dup_eps,
+        "dropped_frame_episodes": dropped_eps,
         "disc_release": {
             "status": dr_status,
             "source": (disc_release_record or {}).get("auto_source") or None,
@@ -1146,7 +1173,7 @@ async def get_staging_series_progress():
     api = _api()
     staged_tracks = await api.job_store.get_staged_tracks()
 
-    tv_groups: dict[str, list[dict]] = {}
+    qualifying_tv_tracks: list[tuple[str, dict]] = []
     for t in staged_tracks:
         if (t.get("media_type") or "tv").lower() == "movie":
             continue
@@ -1156,7 +1183,21 @@ async def get_staging_series_progress():
         key = _norm_series_key(show_name)
         if len(key) < 3 or key in _IGNORED_SERIES_KEYS:
             continue
-        tv_groups.setdefault(key, []).append(t)
+        qualifying_tv_tracks.append((key, dict(t)))
+
+    async def _attach_anomaly_flag(entry: tuple[str, dict]) -> tuple[str, dict]:
+        key, t_copy = entry
+        video_path = _resolve_track_video_path(api, t_copy)
+        _scanned, anomalies = await _get_track_playback_anomalies(api, t_copy, video_path, force_scan=False)
+        has_drops = bool(anomalies) and not bool(t_copy.get("frames_checked"))
+        t_copy["has_dropped_frames"] = has_drops
+        t_copy["anomaly_summary"] = _format_anomalies_summary(anomalies) if has_drops else None
+        return key, t_copy
+
+    enriched_tv = await asyncio.gather(*(_attach_anomaly_flag(item) for item in qualifying_tv_tracks))
+    tv_groups: dict[str, list[dict]] = {}
+    for key, t_copy in enriched_tv:
+        tv_groups.setdefault(key, []).append(t_copy)
 
     pinned_shows = await _load_pinned_tracker_shows(api.job_store)
 

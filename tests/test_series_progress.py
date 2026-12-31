@@ -364,3 +364,96 @@ async def test_series_progress_skips_unmatched_transcoding_placeholders(tmp_path
         by_season = {s["season"]: s for s in data[0]["seasons"]}
         assert by_season[11]["staged_episodes"] == 1
         assert by_season[12]["staged_episodes"] == 0
+
+
+@pytest.mark.asyncio
+async def test_series_progress_flags_dropped_frames_and_clears_when_checked(tmp_path: Path):
+    from fastapi.testclient import TestClient
+    from backend.api import main as api_main
+    from backend.api.routers import staging as staging_router
+    from backend.core.job_store import JobStore
+    from backend.intelligence.file_organizer import FileOrganizer
+
+    tx_dir = tmp_path / "transcoded"
+    tx_dir.mkdir(parents=True)
+    salv_file = tx_dir / "job_s18_salvaged_t04_h265.mkv"
+    salv_file.write_bytes(b"video-data")
+
+    store = JobStore(tmp_path / "dropped_frames_sp.db")
+    await store.init_db()
+    await store.create_job("job_s18", "SIMPSONS_SEASON_18_D4", "DVD", "/dev/sr4")
+    await store.update_job("job_s18", status="completed")
+    await store.add_track("trk_s18e22", "job_s18", 4, 1305, "salvaged_t04.mkv", "", is_salvaged=True)
+    await store.update_track(
+        "trk_s18e22",
+        status="staged",
+        transcode_path=str(salv_file),
+        canonical_show="The Simpsons",
+        canonical_season=18,
+        canonical_episode=22,
+        canonical_title="You Kent Always Say What You Want",
+        ai_matched=1,
+        frames_checked=0,
+    )
+
+    fake_simpsons = {
+        "title": "The Simpsons",
+        "year": 1989,
+        "episodes": [
+            {"season": 18, "episode": 21, "title": "24 Minutes", "runtime": 22},
+            {"season": 18, "episode": 22, "title": "You Kent Always Say What You Want", "runtime": 22},
+        ],
+    }
+
+    fake_detect = AsyncMock(return_value=[
+        {
+            "timestamp_sec": 1198.1,
+            "end_sec": 1208.5,
+            "seek_sec": 1194,
+            "timestamp_label": "19:58",
+            "duration_dropped_sec": 1.8,
+            "count": 5,
+            "source": "pts_gap",
+            "detail": "5 frame drops (~1.8s lost)",
+        }
+    ])
+    fake_plex_svc = AsyncMock()
+    fake_plex_svc.check_shows_ordering = AsyncMock(return_value={})
+    organizer = FileOrganizer(media_dir=tmp_path, plex_url="http://plex.local:32400", plex_token="tok")
+
+    staging_router._PLAYBACK_ANOMALY_CACHE.clear()
+    client = TestClient(api_main.app)
+
+    with (
+        patch.object(api_main, "job_store", store),
+        patch.object(api_main.settings, "staging_dir", tmp_path),
+        patch.object(api_main.settings, "media_dir", tmp_path),
+        patch.object(api_main, "file_organizer", organizer),
+        patch.object(api_main, "plex_ordering_service", fake_plex_svc),
+        patch.object(api_main.metadata_fetcher, "search_show", new=AsyncMock(return_value=fake_simpsons)),
+        patch.object(api_main.media_analyzer, "detect_playback_anomalies", fake_detect),
+    ):
+        res = client.get("/api/staging/series-progress")
+        assert res.status_code == 200
+        show = res.json()[0]
+        assert show["dropped_frame_episodes"] == 1
+        s18 = {s["season"]: s for s in show["seasons"]}[18]
+        assert s18["dropped_frame_episodes"] == 1
+        ep22 = {e["episode"]: e for e in s18["episodes"]}[22]
+        assert ep22["status"] == "dropped_frames"
+        assert ep22["has_dropped_frames"] is True
+        assert ep22["staged_track_ids"] == ["trk_s18e22"]
+        assert "19:58" in ep22["anomaly_summary"]
+
+        # Once frames_checked=1, status clears back to 'staged' and count returns to 0
+        await store.update_track("trk_s18e22", frames_checked=1)
+        res2 = client.get("/api/staging/series-progress")
+        assert res2.status_code == 200
+        show2 = res2.json()[0]
+        assert show2["dropped_frame_episodes"] == 0
+        s18_2 = {s["season"]: s for s in show2["seasons"]}[18]
+        assert s18_2["dropped_frame_episodes"] == 0
+        ep22_2 = {e["episode"]: e for e in s18_2["episodes"]}[22]
+        assert ep22_2["status"] == "staged"
+        assert ep22_2["has_dropped_frames"] is False
+        assert ep22_2["staged_track_ids"] == ["trk_s18e22"]

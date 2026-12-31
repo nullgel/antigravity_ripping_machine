@@ -56,6 +56,7 @@ export default function StagingDiscGroup({
   onOpenPreviewModal,
   isCollapsed = false,
   onToggleCollapse,
+  highlightedTrackId = null,
 }) {
   const [peekWhileEncoding, setPeekWhileEncoding] = useState(false);
   const effectiveCollapsed = isDiscStillEncoding ? !peekWhileEncoding : isCollapsed;
@@ -685,6 +686,7 @@ export default function StagingDiscGroup({
               onOpenSplitModal={onOpenSplitModal ? () => onOpenSplitModal(track, discTracks) : undefined}
               onOpenPreviewModal={onOpenPreviewModal ? (initialStartSec = 0) => onOpenPreviewModal(track, initialStartSec) : undefined}
               duplicateInfo={duplicateMap?.[track.id] || null}
+              isHighlighted={highlightedTrackId === track.id}
               recommendation={recsMap[track.id] || null}
               onKeepOnlyTrack={onKeepOnlyTrack}
             />
