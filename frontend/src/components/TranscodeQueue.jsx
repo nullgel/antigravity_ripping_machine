@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Cpu, Zap, Activity, Clock, Layers, Film, ChevronDown, ChevronUp, CheckCircle2, Play, PauseCircle, Sparkles, Columns2, Columns3, Columns4 } from 'lucide-react';
 import GpuCardIcon from './icons/GpuCardIcon';
 import TranscodeTrackModal from './TranscodeTrackModal';
@@ -20,6 +20,20 @@ function formatResolutionLabel(res) {
 
 function formatEtaTime(sec) {
   return formatEta(sec, { prefix: '', emptyLabel: 'Calculating...' });
+}
+
+function parseQueueTimestamp(ts) {
+  if (!ts || typeof ts !== 'string') return null;
+  let normalized = ts.trim();
+  if (!normalized) return null;
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(normalized)) {
+    normalized = normalized.replace(' ', 'T');
+  }
+  if (!/[zZ]$|[+-]\d{2}:\d{2}$/.test(normalized)) {
+    normalized = `${normalized}Z`;
+  }
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
 }
 
 function getJobEncoderInfo(job, settings) {
@@ -263,6 +277,7 @@ export default function TranscodeQueue({ activeJobs = {}, transcodeQueue = [], g
   const [layoutCols, setLayoutCols] = useState(2);
   const [selectedTrackRef, setSelectedTrackRef] = useState(null);
   const [confirmingByJob, setConfirmingByJob] = useState({});
+  const firstSeenOrderRef = useRef(new Map());
   const isGlobalCpu = (settings?.encoder_type || 'nvenc').toLowerCase() === 'cpu';
 
   const isAwaitingProfileJob = (j) => j && (j.stage === 'awaiting_profile' || j.status === 'awaiting_profile');
@@ -278,6 +293,58 @@ export default function TranscodeQueue({ activeJobs = {}, transcodeQueue = [], g
   const maxGpuConcurrent = Number(settings?.max_gpu_transcodes) || maxConcurrent;
   const now = Date.now();
 
+  // Prune fallback arrival timestamps for jobs no longer in the transcoding queue
+  const currentTranscodeIds = new Set(allTranscodeJobs.map(j => j.job_id || j.id).filter(Boolean));
+  for (const id of firstSeenOrderRef.current.keys()) {
+    if (!currentTranscodeIds.has(id)) {
+      firstSeenOrderRef.current.delete(id);
+    }
+  }
+
+  // Earliest queued track creation timestamp per job (matches backend FIFO queue order)
+  const earliestQueuedTrackMsByJob = new Map();
+  for (const t of transcodeQueue) {
+    if (!t?.job_id) continue;
+    const ms = parseQueueTimestamp(t.created_at);
+    if (ms === null) continue;
+    const existing = earliestQueuedTrackMsByJob.get(t.job_id);
+    if (existing === undefined || ms < existing) {
+      earliestQueuedTrackMsByJob.set(t.job_id, ms);
+    }
+  }
+
+  const getQueueOrderMs = (job) => {
+    const jobId = job.job_id || job.id;
+    let earliestTrackMs = null;
+    if (Array.isArray(job.tracks)) {
+      for (const t of job.tracks) {
+        const ms = parseQueueTimestamp(t?.created_at);
+        if (ms !== null && (earliestTrackMs === null || ms < earliestTrackMs)) {
+          earliestTrackMs = ms;
+        }
+      }
+    }
+    if (earliestTrackMs !== null) return earliestTrackMs;
+    const queuedMs = earliestQueuedTrackMsByJob.get(jobId);
+    if (queuedMs !== undefined) return queuedMs;
+    const jobMs = parseQueueTimestamp(job.created_at) ?? parseQueueTimestamp(job.started_at);
+    if (jobMs !== null) return jobMs;
+    let seenMs = firstSeenOrderRef.current.get(jobId);
+    if (seenMs === undefined) {
+      seenMs = now;
+      firstSeenOrderRef.current.set(jobId, seenMs);
+    }
+    return seenMs;
+  };
+
+  const compareQueueFifo = (a, b) => {
+    const timeDiff = getQueueOrderMs(a) - getQueueOrderMs(b);
+    if (timeDiff !== 0) return timeDiff;
+    const labelA = `${a.disc_label || ''}_${a.job_id || a.id || ''}`;
+    const labelB = `${b.disc_label || ''}_${b.job_id || b.id || ''}`;
+    return labelA.localeCompare(labelB);
+  };
+
   // Find candidate jobs for actively transcoding:
   // 1. If backend explicitly flagged is_active_encode === true, it is active.
   // 2. Otherwise, check recent progress ticks (< 15s) with fps > 0 and track_progress < 100.
@@ -291,12 +358,7 @@ export default function TranscodeQueue({ activeJobs = {}, transcodeQueue = [], g
       const hasFps = (j.fps || 0) > 0;
       return isRecent && isNotDone && hasFps;
     })
-    .sort((a, b) => {
-      // Deterministic sort: by disc_label / job_id (NEVER by last_progress_time to avoid jumping!)
-      const labelA = `${a.disc_label || ''}_${a.job_id || a.id || ''}`;
-      const labelB = `${b.disc_label || ''}_${b.job_id || b.id || ''}`;
-      return labelA.localeCompare(labelB);
-    });
+    .sort(compareQueueFifo);
 
   // Limit fallback candidates per engine pool (up to maxGpuConcurrent GPU jobs + maxCpuConcurrent CPU jobs)
   const explicitActive = activeCandidates.filter(j => j.is_active_encode === true);
@@ -332,18 +394,13 @@ export default function TranscodeQueue({ activeJobs = {}, transcodeQueue = [], g
   );
   const waitingCount = waitingJobs.length;
 
-  // STABLE SORT: Sort awaiting_profile first, then active jobs, then queued jobs.
-  // Within each group, sort deterministically by disc_label / job_id.
+  // STABLE FIFO SORT: Pin awaiting_profile first, then keep all other cards in
+  // original arrival order so starting to encode or finalizing never jumps cards.
   const sortedTranscodeJobs = [...allTranscodeJobs].sort((a, b) => {
     const aAwait = isAwaitingProfileJob(a) ? 1 : 0;
     const bAwait = isAwaitingProfileJob(b) ? 1 : 0;
     if (aAwait !== bAwait) return bAwait - aAwait;
-    const aActive = activeJobIds.has(a.job_id || a.id) ? 1 : 0;
-    const bActive = activeJobIds.has(b.job_id || b.id) ? 1 : 0;
-    if (aActive !== bActive) return bActive - aActive; // Active first
-    const labelA = `${a.disc_label || ''}_${a.job_id || a.id || ''}`;
-    const labelB = `${b.disc_label || ''}_${b.job_id || b.id || ''}`;
-    return labelA.localeCompare(labelB);
+    return compareQueueFifo(a, b);
   });
 
   const queuedTracks = transcodeQueue.filter(t => t.status === 'ripped');
