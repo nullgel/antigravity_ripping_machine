@@ -2,10 +2,121 @@ import asyncio
 import logging
 import os
 import shutil
+import statistics
 from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger("agrm.media_analyzer")
+
+
+def format_timestamp_mmss(seconds: float) -> str:
+    """Formats seconds as M:SS or H:MM:SS for UI playback markers."""
+    s = max(0, int(seconds))
+    h = s // 3600
+    m = (s % 3600) // 60
+    rem = s % 60
+    if h > 0:
+        return f"{h}:{m:02d}:{rem:02d}"
+    return f"{m}:{rem:02d}"
+
+
+def analyze_video_pts_gaps(
+    pts_values: list[float],
+    min_gap_sec: float = 0.12,
+    merge_window_sec: float = 15.0,
+    max_spots: int = 15,
+) -> list[dict]:
+    """Detects dropped-frame timestamp gaps in video packet PTS values and clusters nearby drops."""
+    if not pts_values or len(pts_values) < 10:
+        return []
+
+    pts = sorted(float(v) for v in pts_values)
+    diffs = [pts[i] - pts[i - 1] for i in range(1, len(pts))]
+    normal_diffs = [d for d in diffs if 0.01 < d < 0.10]
+    nominal_dt = statistics.median(normal_diffs) if normal_diffs else (1.0 / 24.0)
+    threshold = max(min_gap_sec, nominal_dt * 3.0)
+
+    raw_gaps: list[tuple[float, float]] = []
+    for i, dt in enumerate(diffs):
+        if dt > threshold:
+            raw_gaps.append((pts[i], max(0.0, dt - nominal_dt)))
+
+    if not raw_gaps:
+        return []
+
+    clusters: list[list[tuple[float, float]]] = []
+    for gap in raw_gaps:
+        if clusters and (gap[0] - clusters[-1][-1][0]) <= merge_window_sec:
+            clusters[-1].append(gap)
+        else:
+            clusters.append([gap])
+
+    spots = []
+    for cl in clusters:
+        first_ts = cl[0][0]
+        last_ts = cl[-1][0]
+        total_lost = sum(g[1] for g in cl)
+        cnt = len(cl)
+        spots.append({
+            "timestamp_sec": round(first_ts, 1),
+            "end_sec": round(last_ts, 1),
+            "seek_sec": max(0, int(first_ts) - 4),
+            "timestamp_label": format_timestamp_mmss(first_ts),
+            "duration_dropped_sec": round(total_lost, 2),
+            "count": cnt,
+            "source": "pts_gap",
+            "detail": f"{cnt} frame drop{'s' if cnt != 1 else ''} (~{total_lost:.1f}s lost)",
+        })
+
+    if len(spots) > max_spots:
+        spots = sorted(
+            sorted(spots, key=lambda s: float(s.get("duration_dropped_sec") or 0.0), reverse=True)[:max_spots],
+            key=lambda s: s["timestamp_sec"],
+        )
+    return spots
+
+
+def merge_playback_anomalies(
+    pts_spots: list[dict],
+    read_error_spots: list[dict],
+    merge_window_sec: float = 20.0,
+) -> list[dict]:
+    """Merges PTS-gap detections and HandBrake salvage read-error spots chronologically."""
+    merged: list[dict] = []
+    for s in (pts_spots or []):
+        ts = float(s.get("timestamp_sec") or 0.0)
+        entry = dict(s)
+        entry.setdefault("timestamp_label", format_timestamp_mmss(ts))
+        entry.setdefault("seek_sec", max(0, int(ts) - 4))
+        merged.append(entry)
+
+    for rs in (read_error_spots or []):
+        r_ts = float(rs.get("timestamp_sec") or 0.0)
+        r_end = float(rs.get("end_sec") or r_ts)
+        r_cnt = int(rs.get("count") or 1)
+        r_detail = str(rs.get("detail") or f"{r_cnt} disc read error{'s' if r_cnt != 1 else ''} during salvage")
+        matched = None
+        for m in merged:
+            if m.get("source") == "pts_gap":
+                m_ts = float(m.get("timestamp_sec") or 0.0)
+                m_end = float(m.get("end_sec") or m_ts)
+                if (m_ts - merge_window_sec) <= r_end and (m_end + merge_window_sec) >= r_ts:
+                    matched = m
+                    break
+        if matched is not None:
+            matched["source"] = "pts_gap+read_error"
+            matched["read_error_count"] = int(matched.get("read_error_count") or 0) + r_cnt
+            matched["detail"] = f"{matched.get('detail', '')}; {r_detail}".strip("; ")
+        else:
+            entry = dict(rs)
+            entry.setdefault("timestamp_label", format_timestamp_mmss(r_ts))
+            entry.setdefault("seek_sec", max(0, int(r_ts) - 4))
+            entry.setdefault("source", "read_error")
+            entry.setdefault("detail", r_detail)
+            merged.append(entry)
+
+    merged.sort(key=lambda s: float(s.get("timestamp_sec") or 0.0))
+    return merged
 
 
 _AUDIO_CODEC_LABELS = {
@@ -803,3 +914,41 @@ class MediaAnalyzer:
                 except Exception:
                     pass
         return None
+
+    async def detect_playback_anomalies(self, video_path: Path, timeout_sec: float = 15.0) -> list[dict]:
+        """Scans video packet PTS timestamps without decoding to detect dropped-frame gaps."""
+        cmd = [
+            self.ffprobe_bin,
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "packet=pts_time",
+            "-of", "csv=p=0",
+            str(video_path),
+        ]
+        proc: Optional[asyncio.subprocess.Process] = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+            if proc.returncode != 0:
+                return []
+            pts_values: list[float] = []
+            for line in stdout.decode("utf-8", errors="ignore").splitlines():
+                token = line.strip().split(",", 1)[0].strip()
+                if not token or token == "N/A":
+                    continue
+                try:
+                    pts_values.append(float(token))
+                except ValueError:
+                    continue
+            return analyze_video_pts_gaps(pts_values)
+        except Exception as err:
+            logger.debug("PTS anomaly scan skipped for %s: %s", video_path, err)
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            return []

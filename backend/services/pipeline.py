@@ -3180,6 +3180,11 @@ async def process_ripped_tracks(
             dur = track_durations[idx]["duration_seconds"]
             src_file = track_durations[idx].get("source_file") if idx < len(track_durations) else None
             is_salvaged_track = (raw_file.name in salvaged_set) or raw_file.name.startswith("salvaged_t")
+            salvage_issues = []
+            if is_salvaged_track:
+                sr = getattr(getattr(api, "transcoder", None), "salvage_ripper", None)
+                if sr is not None and hasattr(sr, "pop_salvage_issues"):
+                    salvage_issues = sr.pop_salvage_issues(raw_file) or []
 
             # Auto-skip redundant Play-All compilation tracks
             if actual_track_idx in play_all_indices:
@@ -3772,6 +3777,8 @@ async def process_ripped_tracks(
                 }
                 if ai_snapshot_staged is not None:
                     update_staged_kwargs["ai_match_snapshot"] = ai_snapshot_staged
+                if salvage_issues:
+                    update_staged_kwargs["salvage_issues_json"] = json.dumps(salvage_issues)
                 await api.job_store.update_track(track_id, **update_staged_kwargs)
 
             dest = api.file_organizer.build_destination_path(

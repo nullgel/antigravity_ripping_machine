@@ -14,6 +14,50 @@ from typing import Any, Callable, Optional
 logger = logging.getLogger("agrm.salvage_ripper")
 
 
+def cluster_read_error_spots(
+    error_pcts: list[float],
+    duration_sec: float,
+    merge_window_sec: float = 15.0,
+    max_spots: int = 15,
+) -> list[dict]:
+    """Maps HandBrake salvage read-error progress percentages to clustered timestamp spots."""
+    if not error_pcts or duration_sec <= 0:
+        return []
+
+    timestamps = sorted(
+        round((max(0.0, min(100.0, float(p))) / 100.0) * float(duration_sec), 1)
+        for p in error_pcts
+    )
+    clusters: list[list[float]] = []
+    for ts in timestamps:
+        if clusters and (ts - clusters[-1][-1]) <= merge_window_sec:
+            clusters[-1].append(ts)
+        else:
+            clusters.append([ts])
+
+    spots = []
+    for cl in clusters:
+        first_ts = cl[0]
+        last_ts = cl[-1]
+        cnt = len(cl)
+        spots.append({
+            "timestamp_sec": round(first_ts, 1),
+            "end_sec": round(last_ts, 1),
+            "seek_sec": max(0, int(first_ts) - 4),
+            "duration_dropped_sec": None,
+            "count": cnt,
+            "source": "read_error",
+            "detail": f"{cnt} disc read error{'s' if cnt != 1 else ''} during salvage",
+        })
+
+    if len(spots) > max_spots:
+        spots = sorted(
+            sorted(spots, key=lambda s: s["count"], reverse=True)[:max_spots],
+            key=lambda s: s["timestamp_sec"],
+        )
+    return spots
+
+
 class HandBrakeSalvageRipper:
     """Scans optical discs via HandBrakeCLI and salvages titles missing from MakeMKV extractions."""
 
@@ -27,6 +71,18 @@ class HandBrakeSalvageRipper:
 
     def __init__(self, transcoder: Any):
         self._transcoder = transcoder
+        self._last_encode_error_pcts: list[float] = []
+        self._salvage_issues_by_path: dict[str, list[dict]] = {}
+
+    def pop_salvage_issues(self, path_or_name: Any) -> list[dict]:
+        """Retrieves and clears recorded salvage read-error spots for a ripped file path or name."""
+        key_str = str(path_or_name)
+        name = Path(key_str).name
+        issues = self._salvage_issues_by_path.pop(key_str, None)
+        if issues is not None:
+            self._salvage_issues_by_path.pop(name, None)
+            return issues
+        return self._salvage_issues_by_path.pop(name, None) or []
 
     @staticmethod
     def _is_bluray_disc(disc_type: Optional[str]) -> bool:
@@ -393,6 +449,9 @@ class HandBrakeSalvageRipper:
         has_rce = False
         sector_read_errors = 0
         has_encoding_progress = False
+        last_pct = 0.0
+        error_pcts: list[float] = []
+        self._last_encode_error_pcts = error_pcts
         encode_wall_start = time.monotonic()
 
         def _check_css_or_open_stall() -> Optional[int]:
@@ -455,6 +514,7 @@ class HandBrakeSalvageRipper:
                     has_rce = True
                 if "DVDReadBlocks failed" in line or "vobu read error" in line:
                     sector_read_errors += 1
+                    error_pcts.append(last_pct)
                 m = pct_regex.search(line)
                 if m:
                     has_encoding_progress = True
@@ -464,6 +524,7 @@ class HandBrakeSalvageRipper:
                         if task_num < total_tasks:
                             continue
                         pct = float(m.group(3))
+                        last_pct = pct
                         fps = float(m.group(4))
                         h = int(m.group(5))
                         mins = int(m.group(6))
@@ -607,6 +668,7 @@ class HandBrakeSalvageRipper:
                     )
 
                 title_start_time = time.monotonic()
+                self._last_encode_error_pcts = []
                 returncode, has_rce, sector_read_errors = await self._run_title_encode(
                     exec_cmd,
                     out_file,
@@ -643,6 +705,7 @@ class HandBrakeSalvageRipper:
                         fallback_exec_cmd = ["taskset", "-c", slot["cpulist"]] + fallback_cmd
                     else:
                         fallback_exec_cmd = fallback_cmd
+                    self._last_encode_error_pcts = []
                     returncode, _, sector_read_errors = await self._run_title_encode(
                         fallback_exec_cmd,
                         out_file,
@@ -692,6 +755,13 @@ class HandBrakeSalvageRipper:
                     except Exception as err:
                         logger.debug("Duration check failed to run ffprobe: %s", err)
 
+                issues = cluster_read_error_spots(
+                    list(self._last_encode_error_pcts),
+                    float(expected_dur or 0),
+                )
+                if issues:
+                    self._salvage_issues_by_path[str(out_file)] = issues
+                    self._salvage_issues_by_path[out_file.name] = issues
                 ripped_files.append(out_file)
             elif ignore_title_errors:
                 out_file.unlink(missing_ok=True)
