@@ -407,26 +407,26 @@ export default function SeriesProgressCard({
                           {series.staged_episodes} Staged
                         </button>
                       )}
-                      {(series.dropped_frame_episodes || 0) > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => toggleTarget(showTitle, 'dropped_frames')}
-                          className={`inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-orange-500/15 text-orange-300 border border-orange-500/45 cursor-pointer transition ${expandedTarget === 'dropped_frames' ? 'ring-1 ring-orange-400/70 brightness-110' : 'hover:brightness-110'}`}
-                          title="Inspect staged episodes flagged for potential dropped frames"
-                        >
-                          <AlertTriangle className="w-3 h-3 shrink-0" />
-                          <span>{series.dropped_frame_episodes} Check Frames</span>
-                        </button>
-                      )}
                       {series.duplicate_episodes > 0 && (
                         <button
                           type="button"
                           onClick={() => toggleTarget(showTitle, 'duplicate')}
-                          className={`inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-yellow-500/15 text-yellow-300 border border-yellow-500/45 cursor-pointer transition ${expandedTarget === 'duplicate' ? 'ring-1 ring-yellow-400/70 brightness-110' : 'hover:brightness-110'}`}
+                          className={`pill-yellow cursor-pointer transition ${expandedTarget === 'duplicate' ? 'ring-1 ring-yellow-400/70 brightness-110' : 'hover:brightness-110'}`}
                           title="Inspect duplicate episodes across tracked disc seasons"
                         >
                           <Copy className="w-3 h-3 shrink-0" />
                           <span>{series.duplicate_episodes} {series.duplicate_episodes === 1 ? 'Duplicate' : 'Duplicates'}</span>
+                        </button>
+                      )}
+                      {(series.dropped_frame_episodes || 0) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => toggleTarget(showTitle, 'dropped_frames')}
+                          className={`pill-orange cursor-pointer transition ${expandedTarget === 'dropped_frames' ? 'ring-1 ring-orange-400/70 brightness-110' : 'hover:brightness-110'}`}
+                          title="Inspect staged episodes flagged for potential dropped frames"
+                        >
+                          <AlertTriangle className="w-3 h-3 shrink-0" />
+                          <span>{series.dropped_frame_episodes} Check Frames</span>
                         </button>
                       )}
                       {series.missing_episodes > 0 && (
@@ -576,11 +576,11 @@ export default function SeriesProgressCard({
                         -{season.missing_episodes}
                       </span>
                     )}
-                    {(season.dropped_frame_episodes || 0) > 0 && (
-                      <span className="w-1.5 h-1.5 rounded-full bg-orange-400 shrink-0" title={`${season.dropped_frame_episodes} episode(s) need frame check in Season ${season.season}`} />
-                    )}
                     {season.duplicate_episodes > 0 && (
                       <span className="w-1.5 h-1.5 rounded-full bg-yellow-400 shrink-0" title={`${season.duplicate_episodes} duplicate episode(s) in Season ${season.season}`} />
+                    )}
+                    {(season.dropped_frame_episodes || 0) > 0 && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-orange-400 shrink-0" title={`${season.dropped_frame_episodes} episode(s) need frame check in Season ${season.season}`} />
                     )}
                   </button>
                 );

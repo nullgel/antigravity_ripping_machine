@@ -82,13 +82,13 @@ export default function ApproveConfirmModal({ modal, onClose, onConfirm }) {
 
         <div className="p-5 space-y-4 overflow-y-auto">
           {duplicateDestCount > 0 && (
-            <div className="flex items-start space-x-3 p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200">
-              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+            <div className="flex items-start space-x-3 p-3.5 rounded-xl bg-yellow-500/10 border border-yellow-500/35 text-yellow-200">
+              <AlertTriangle className="w-5 h-5 text-yellow-400 shrink-0 mt-0.5" />
               <div className="text-xs space-y-1">
-                <p className="font-semibold text-amber-300">
+                <p className="font-semibold text-yellow-300">
                   {duplicateDestCount} tracks resolve to duplicate destination paths
                 </p>
-                <p className="text-amber-200/80">
+                <p className="text-yellow-200/80">
                   Exporting multiple tracks to the same destination path will overwrite the earlier file in Plex. Use &quot;Keep This&quot; or Discard the unwanted copy first.
                 </p>
               </div>
@@ -120,7 +120,7 @@ export default function ApproveConfirmModal({ modal, onClose, onConfirm }) {
                   <span className="truncate" title={item.dest}>{item.dest}</span>
                   <div className="flex items-center space-x-1.5 shrink-0">
                     {item.dest && destCounts[item.dest] > 1 && (
-                      <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px]">
+                      <span className="px-1.5 py-0.5 rounded bg-yellow-500/15 text-yellow-300 border border-yellow-500/40 text-[10px]">
                         Duplicate
                       </span>
                     )}

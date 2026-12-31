@@ -116,9 +116,9 @@ export default function StagingTrackCard({
           : isTrackExporting
           ? 'bg-slate-950/40 border-slate-800/50 opacity-50 grayscale pointer-events-none select-none'
           : duplicateInfo
-          ? 'bg-amber-950/15 border-amber-500/50 hover:border-amber-400/70'
+          ? 'bg-yellow-950/15 border-yellow-500/50 hover:border-yellow-400/70'
           : needsFrameCheck
-          ? 'bg-amber-950/10 border-amber-500/40 hover:border-amber-400/60'
+          ? 'bg-orange-950/15 border-orange-500/45 hover:border-orange-400/70'
           : 'bg-slate-950/60 border-slate-800/90 hover:border-slate-700'
       }`}
     >
@@ -170,7 +170,7 @@ export default function StagingTrackCard({
                       </span>
                     )}
                     <span
-                      className="pill-amber"
+                      className="pill-yellow"
                       title={`Duplicates ${duplicateInfo.collisionLabels.join(', ')} with ${duplicateInfo.peers.map(p => `Track #${(p.track_index || 0) + 1}`).join(', ')}`}
                     >
                       <Copy className="w-3 h-3 shrink-0" />
@@ -248,10 +248,10 @@ export default function StagingTrackCard({
                       type="button"
                       disabled={!fileSizeBytes || isQueueBusy || isTrackExporting || !onOpenPreviewModal}
                       onClick={() => onOpenPreviewModal && onOpenPreviewModal(track.first_anomaly_seek_sec ?? 0)}
-                      className="mt-1.5 inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 transition disabled:opacity-50 max-w-full"
+                      className="mt-1.5 inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-orange-500/15 hover:bg-orange-500/25 text-orange-300 border border-orange-500/45 transition disabled:opacity-50 max-w-full"
                       title={track.playback_anomalies_summary ? `Click to jump straight to bad spot: ${track.playback_anomalies_summary}` : 'Click to inspect potential dropped frames'}
                     >
-                      <AlertTriangle className="w-3 h-3 text-amber-400 shrink-0" />
+                      <AlertTriangle className="w-3 h-3 text-orange-400 shrink-0" />
                       <span className="truncate">
                         Check Frames • {track.playback_anomalies_summary || `${anomalyCount} spot${anomalyCount === 1 ? '' : 's'}`}
                       </span>
@@ -525,12 +525,12 @@ export default function StagingTrackCard({
         </div>
 
         {duplicateInfo && !isEditing && (
-          <div className="mt-2.5 flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px]">
-            <div className="min-w-0 text-amber-200/90 leading-snug space-y-0.5">
+          <div className="mt-2.5 flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-yellow-500/10 border border-yellow-500/35 text-[11px]">
+            <div className="min-w-0 text-yellow-200/90 leading-snug space-y-0.5">
               <div>
-                <span className="font-semibold text-amber-300">{duplicateInfo.collisionLabels.join(', ')}</span>
-                <span className="text-amber-200/80"> also on </span>
-                <span className="font-mono text-amber-100">
+                <span className="font-semibold text-yellow-300">{duplicateInfo.collisionLabels.join(', ')}</span>
+                <span className="text-yellow-200/80"> also on </span>
+                <span className="font-mono text-yellow-100">
                   {duplicateInfo.peers.map(p => {
                     const pDur = formatTrackDuration(p.duration_seconds);
                     const crossDisc = p.disc_label && p.disc_label !== track.disc_label ? ` (${p.disc_label})` : '';
@@ -539,7 +539,7 @@ export default function StagingTrackCard({
                 </span>
               </div>
               {recommendation && !recommendation.isRecommended && recommendation.reason && (
-                <div className="text-[11px] text-amber-300/90 font-medium">
+                <div className="text-[11px] text-yellow-300/90 font-medium">
                   {recommendation.reason}
                 </div>
               )}
@@ -549,7 +549,7 @@ export default function StagingTrackCard({
                 type="button"
                 disabled={isQueueBusy || isTrackExporting}
                 onClick={() => onKeepOnlyTrack(track, duplicateInfo.peers)}
-                className="shrink-0 px-2 py-1 text-[11px] font-semibold rounded bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 border border-amber-500/40 transition disabled:opacity-40 disabled:cursor-not-allowed"
+                className="shrink-0 px-2 py-1 text-[11px] font-semibold rounded bg-yellow-500/20 hover:bg-yellow-500/35 text-yellow-200 border border-yellow-500/40 transition disabled:opacity-40 disabled:cursor-not-allowed"
                 title="Keep this track and discard its duplicate copy from staging"
               >
                 Keep This

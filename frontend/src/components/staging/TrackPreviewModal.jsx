@@ -314,10 +314,10 @@ export default function TrackPreviewModal({ track, initialStartSec = 0, onFrames
 
           {/* Potential Bad Spots (Dropped Frames / Salvage Read Errors) */}
           {anomalies.length > 0 && (
-            <div className={`${framesChecked ? 'bg-emerald-500/10 border-emerald-500/35' : 'bg-amber-500/10 border-amber-500/35'} border rounded-xl px-3.5 py-2.5 space-y-2`}>
+            <div className={`${framesChecked ? 'bg-emerald-500/10 border-emerald-500/35' : 'bg-orange-500/10 border-orange-500/40'} border rounded-xl px-3.5 py-2.5 space-y-2`}>
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <div className="flex items-center space-x-2 flex-wrap gap-y-1">
-                  <span className={`text-xs font-semibold flex items-center space-x-1.5 ${framesChecked ? 'text-emerald-300' : 'text-amber-300'}`}>
+                  <span className={`text-xs font-semibold flex items-center space-x-1.5 ${framesChecked ? 'text-emerald-300' : 'text-orange-300'}`}>
                     {framesChecked ? (
                       <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                     ) : (
@@ -325,7 +325,7 @@ export default function TrackPreviewModal({ track, initialStartSec = 0, onFrames
                     )}
                     <span>Potential Bad Spots ({anomalies.length})</span>
                   </span>
-                  <span className={`text-[11px] ${framesChecked ? 'text-emerald-200/75' : 'text-amber-200/75'}`}>
+                  <span className={`text-[11px] ${framesChecked ? 'text-emerald-200/75' : 'text-orange-200/75'}`}>
                     Click a spot to jump 4s before it and check playback
                   </span>
                 </div>
@@ -336,7 +336,7 @@ export default function TrackPreviewModal({ track, initialStartSec = 0, onFrames
                   className={`inline-flex items-center space-x-1.5 px-2.5 py-1 text-[11px] font-semibold rounded-md border transition disabled:opacity-60 ${
                     framesChecked
                       ? 'bg-emerald-600/25 border-emerald-500/50 text-emerald-100 hover:bg-emerald-600/35'
-                      : 'bg-slate-900/90 border-amber-500/45 text-amber-200 hover:bg-amber-500/20 hover:border-amber-400'
+                      : 'bg-slate-900/90 border-orange-500/45 text-orange-200 hover:bg-orange-500/20 hover:border-orange-400'
                   }`}
                 >
                   {isUpdatingChecked ? (
@@ -362,13 +362,13 @@ export default function TrackPreviewModal({ track, initialStartSec = 0, onFrames
                       title={spot.detail || summary}
                       className={`inline-flex items-center space-x-1.5 px-2.5 py-1 text-[11px] font-mono rounded-md border transition ${
                         isActive
-                          ? 'bg-amber-500/30 border-amber-400 text-amber-100 font-semibold'
-                          : 'bg-slate-950/70 border-amber-500/40 text-amber-200 hover:bg-amber-500/20 hover:border-amber-400'
+                          ? 'bg-orange-500/30 border-orange-400 text-orange-100 font-semibold'
+                          : 'bg-slate-950/70 border-orange-500/40 text-orange-200 hover:bg-orange-500/20 hover:border-orange-400'
                       }`}
                     >
-                      <AlertTriangle className="w-3 h-3 shrink-0 text-amber-400" />
+                      <AlertTriangle className="w-3 h-3 shrink-0 text-orange-400" />
                       <span>{spot.timestamp_label}</span>
-                      <span className="text-amber-200/80">• {summary}</span>
+                      <span className="text-orange-200/80">• {summary}</span>
                     </button>
                   );
                 })}

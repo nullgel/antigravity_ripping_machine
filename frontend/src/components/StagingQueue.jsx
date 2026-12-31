@@ -722,8 +722,8 @@ export default function StagingQueue({
                   type="button"
                   onClick={() => setShowDuplicatesOnly(prev => !prev)}
                   className={showDuplicatesOnly
-                    ? 'pill-amber bg-amber-500/30 border-amber-400/70 text-amber-200 cursor-pointer'
-                    : 'pill-amber hover:bg-amber-500/25 cursor-pointer'
+                    ? 'pill-yellow bg-yellow-500/30 border-yellow-400/70 text-yellow-200 cursor-pointer'
+                    : 'pill-yellow hover:bg-yellow-500/25 cursor-pointer'
                   }
                   title="Toggle filtering to show only duplicate episode/movie matches"
                 >

@@ -222,14 +222,14 @@ export default function StagingDiscGroup({
                   )
                 )}
                 {discDupCount > 0 && (
-                  <span className="pill-amber" title={`${discDupCount} tracks on this disc match a duplicate episode`}>
+                  <span className="pill-yellow" title={`${discDupCount} tracks on this disc match a duplicate episode`}>
                     <Copy className="w-3 h-3 shrink-0" />
                     <span>{discDupCount} {discDupCount === 1 ? 'Duplicate' : 'Duplicates'}</span>
                   </span>
                 )}
                 {discNeedsCheckCount > 0 && (
                   <span
-                    className="pill-amber"
+                    className="pill-orange"
                     title={`${discNeedsCheckCount} ${discNeedsCheckCount === 1 ? 'track has' : 'tracks have'} potential dropped frames — open Play to inspect`}
                   >
                     <AlertTriangle className="w-3 h-3 shrink-0" />
@@ -700,12 +700,12 @@ export default function StagingDiscGroup({
               return (
                 <div
                   key={group.id}
-                  className="rounded-xl border border-amber-500/40 bg-amber-950/15 overflow-hidden shadow-sm"
+                  className="rounded-xl border border-yellow-500/40 bg-yellow-950/15 overflow-hidden shadow-sm"
                 >
-                  <div className="flex items-center justify-between flex-wrap gap-2 px-3.5 py-2 bg-amber-500/10 border-b border-amber-500/25">
+                  <div className="flex items-center justify-between flex-wrap gap-2 px-3.5 py-2 bg-yellow-500/10 border-b border-yellow-500/25">
                     <div className="flex items-center space-x-2 min-w-0 flex-wrap gap-y-1">
-                      <Copy className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                      <span className="text-xs font-mono font-bold text-amber-200">
+                      <Copy className="w-3.5 h-3.5 text-yellow-400 shrink-0" />
+                      <span className="text-xs font-mono font-bold text-yellow-200">
                         {group.collisionLabels.join(', ')}
                       </span>
                       {titlePreview && (
@@ -713,7 +713,7 @@ export default function StagingDiscGroup({
                           — "{titlePreview}"
                         </span>
                       )}
-                      <span className="pill-amber">
+                      <span className="pill-yellow">
                         {group.tracks.length} {group.tracks.length === 1 ? 'Copy' : 'Copies'}
                       </span>
                       {group.hasCrossDiscPeers && (
@@ -722,7 +722,7 @@ export default function StagingDiscGroup({
                         </span>
                       )}
                     </div>
-                    <span className="text-[11px] text-amber-200/75">
+                    <span className="text-[11px] text-yellow-200/75">
                       Compare copies & click Keep This
                     </span>
                   </div>
