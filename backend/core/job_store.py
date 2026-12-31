@@ -24,7 +24,7 @@ _TRACK_COLUMNS = frozenset({
     "transcode_path", "export_path", "status", "canonical_show", "canonical_season",
     "canonical_episode", "canonical_title", "second_episode", "second_title",
     "media_type", "year", "confidence", "reasoning", "thumbnail_path", "is_salvaged",
-    "salvage_issues_json", "ai_matched", "ai_match_snapshot", "source_file", "created_at",
+    "salvage_issues_json", "frames_checked", "ai_matched", "ai_match_snapshot", "source_file", "created_at",
 })
 
 
@@ -46,6 +46,7 @@ _LEGACY_COLUMNS = (
     ("jobs", "serial_number", "TEXT"),
     ("tracks", "is_salvaged", "INTEGER DEFAULT 0"),
     ("tracks", "salvage_issues_json", "TEXT"),
+    ("tracks", "frames_checked", "INTEGER DEFAULT 0"),
     ("tracks", "ai_matched", "INTEGER DEFAULT 0"),
     ("tracks", "ai_match_snapshot", "TEXT"),
     ("tracks", "source_file", "TEXT"),
@@ -150,6 +151,7 @@ class JobStore:
                         thumbnail_path TEXT,
                         is_salvaged INTEGER DEFAULT 0,
                         salvage_issues_json TEXT,
+                        frames_checked INTEGER DEFAULT 0,
                         ai_matched INTEGER DEFAULT 0,
                         ai_match_snapshot TEXT,
                         source_file TEXT,

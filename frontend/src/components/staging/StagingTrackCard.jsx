@@ -102,6 +102,9 @@ export default function StagingTrackCard({
 
   const isMulti = !!track.second_episode || track.reasoning?.includes('Double-length') || track.canonical_title?.includes('Farpoint');
   const trackDurStr = formatTrackDuration(track.duration_seconds);
+  const anomalyCount = Number(track.playback_anomalies_count || 0);
+  const needsFrameCheck = anomalyCount > 0 && !track.frames_checked;
+  const isSalvagedTrack = Boolean(track.is_salvaged) || (track.reasoning || '').includes('[HandBrake Read-Error Salvage]');
 
   return (
     <div
@@ -110,6 +113,8 @@ export default function StagingTrackCard({
           ? 'bg-slate-950/40 border-slate-800/50 opacity-50 grayscale pointer-events-none select-none'
           : duplicateInfo
           ? 'bg-amber-950/15 border-amber-500/50 hover:border-amber-400/70'
+          : needsFrameCheck
+          ? 'bg-amber-950/10 border-amber-500/40 hover:border-amber-400/60'
           : 'bg-slate-950/60 border-slate-800/90 hover:border-slate-700'
       }`}
     >
@@ -233,15 +238,44 @@ export default function StagingTrackCard({
                     </div>
                   );
                 })()}
-                {(Boolean(track.is_salvaged) || (track.reasoning || '').includes('[HandBrake Read-Error Salvage]')) && (
+                {anomalyCount > 0 ? (
+                  needsFrameCheck ? (
+                    <button
+                      type="button"
+                      disabled={!fileSizeBytes || isQueueBusy || isTrackExporting || !onOpenPreviewModal}
+                      onClick={() => onOpenPreviewModal && onOpenPreviewModal(track.first_anomaly_seek_sec ?? 0)}
+                      className="mt-1.5 inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 transition disabled:opacity-50 max-w-full"
+                      title={track.playback_anomalies_summary ? `Click to jump straight to bad spot: ${track.playback_anomalies_summary}` : 'Click to inspect potential dropped frames'}
+                    >
+                      <AlertTriangle className="w-3 h-3 text-amber-400 shrink-0" />
+                      <span className="truncate">
+                        Check Frames • {track.playback_anomalies_summary || `${anomalyCount} spot${anomalyCount === 1 ? '' : 's'}`}
+                      </span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={!fileSizeBytes || isQueueBusy || isTrackExporting || !onOpenPreviewModal}
+                      onClick={() => onOpenPreviewModal && onOpenPreviewModal(track.first_anomaly_seek_sec ?? 0)}
+                      className="mt-1.5 inline-flex items-center space-x-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/35 transition disabled:opacity-50"
+                      title={track.playback_anomalies_summary ? `Frames marked checked (${track.playback_anomalies_summary}) — click to re-open` : 'Frames marked checked — click to re-open'}
+                    >
+                      <Check className="w-3 h-3 text-emerald-400 shrink-0" />
+                      <span>Frames Checked</span>
+                    </button>
+                  )
+                ) : isSalvagedTrack ? (
                   <div
                     className="mt-1 text-[11px] font-mono text-slate-400 flex items-center space-x-1.5 cursor-help"
                     title="Salvaged directly from disc via HandBrake after MakeMKV read errors — spot-check playback around damaged sectors"
                   >
                     <AlertTriangle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <span>Handbrake fallback</span>
+                    {track.anomalies_scanned && (
+                      <span className="text-emerald-400 font-semibold">• 0 drops</span>
+                    )}
                   </div>
-                )}
+                ) : null}
                 {(trackDurStr || track.chapter_count !== null && track.chapter_count !== undefined || track.audio_summary || track.subtitle_count !== null && track.subtitle_count !== undefined || track.video_resolution || track.source_file) && (
                   <div className="mt-1.5 flex items-center flex-wrap gap-1.5">
                     {!duplicateInfo && trackDurStr && (
@@ -587,7 +621,7 @@ export default function StagingTrackCard({
             <button
               type="button"
               disabled={!fileSizeBytes || isQueueBusy || isTrackExporting}
-              onClick={onOpenPreviewModal}
+              onClick={() => onOpenPreviewModal(0)}
               className="p-1.5 text-slate-400 hover:text-sky-400 rounded hover:bg-slate-800 transition disabled:opacity-40 disabled:cursor-not-allowed"
               title={!fileSizeBytes ? "Source file is missing from staging disk" : "Preview video/audio snippet & inspect chapters/streams"}
             >

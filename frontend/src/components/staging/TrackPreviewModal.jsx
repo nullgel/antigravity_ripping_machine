@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Play, Loader2, AlertCircle, AlertTriangle, CheckCircle2, Search, Film, Volume2, Subtitles, ListVideo, Clock } from 'lucide-react';
+import { X, Play, Loader2, AlertCircle, AlertTriangle, Check, CheckCircle2, Search, Film, Volume2, Subtitles, ListVideo, Clock } from 'lucide-react';
 import { formatFileSize } from '../../utils/formatters';
 import { formatTrackDuration } from '../../utils/stagingHelpers';
 
@@ -15,22 +15,25 @@ function formatJumpLabel(sec) {
   return `${m}:${String(rem).padStart(2, '0')}`;
 }
 
-export default function TrackPreviewModal({ track, onClose }) {
+export default function TrackPreviewModal({ track, initialStartSec = 0, onFramesCheckedChange, onClose }) {
   const [mediaInfo, setMediaInfo] = useState(null);
   const [isInfoLoading, setIsInfoLoading] = useState(true);
   const [infoError, setInfoError] = useState(null);
-  const [startSec, setStartSec] = useState(0);
+  const [startSec, setStartSec] = useState(Math.max(0, Math.floor(initialStartSec || 0)));
   const [audioIndex, setAudioIndex] = useState(0);
   const [isVideoBuffering, setIsVideoBuffering] = useState(true);
   const [videoError, setVideoError] = useState(null);
   const [isScanningAnomalies, setIsScanningAnomalies] = useState(false);
+  const [framesChecked, setFramesChecked] = useState(Boolean(track.frames_checked));
+  const [isUpdatingChecked, setIsUpdatingChecked] = useState(false);
 
   useEffect(() => {
-    setStartSec(0);
+    setStartSec(Math.max(0, Math.floor(initialStartSec || 0)));
     setAudioIndex(0);
     setMediaInfo(null);
     setInfoError(null);
     setVideoError(null);
+    setFramesChecked(Boolean(track.frames_checked));
     setIsInfoLoading(true);
     setIsVideoBuffering(true);
 
@@ -47,6 +50,9 @@ export default function TrackPreviewModal({ track, onClose }) {
       .then(data => {
         if (!active) return;
         setMediaInfo(data);
+        if (typeof data.frames_checked === 'boolean') {
+          setFramesChecked(data.frames_checked);
+        }
         setIsInfoLoading(false);
       })
       .catch(err => {
@@ -59,7 +65,7 @@ export default function TrackPreviewModal({ track, onClose }) {
       active = false;
       controller.abort();
     };
-  }, [track.id]);
+  }, [track.id, initialStartSec]);
 
   useEffect(() => {
     const onKeyDown = (e) => {
@@ -113,11 +119,36 @@ export default function TrackPreviewModal({ track, onClose }) {
       if (res.ok) {
         const data = await res.json();
         setMediaInfo(data);
+        if (typeof data.frames_checked === 'boolean') {
+          setFramesChecked(data.frames_checked);
+        }
       }
     } catch {
       // Leave existing mediaInfo intact if scan request fails
     } finally {
       setIsScanningAnomalies(false);
+    }
+  };
+
+  const handleToggleFramesChecked = async () => {
+    if (isUpdatingChecked) return;
+    const nextChecked = !framesChecked;
+    setIsUpdatingChecked(true);
+    try {
+      const res = await fetch(`/api/staging/${track.id}/frames-checked`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ checked: nextChecked }),
+      });
+      if (res.ok) {
+        setFramesChecked(nextChecked);
+        setMediaInfo(prev => prev ? { ...prev, frames_checked: nextChecked } : prev);
+        onFramesCheckedChange?.(track.id, nextChecked);
+      }
+    } catch {
+      // Keep previous checked state on error
+    } finally {
+      setIsUpdatingChecked(false);
     }
   };
 
@@ -283,15 +314,38 @@ export default function TrackPreviewModal({ track, onClose }) {
 
           {/* Potential Bad Spots (Dropped Frames / Salvage Read Errors) */}
           {anomalies.length > 0 && (
-            <div className="bg-amber-500/10 border border-amber-500/35 rounded-xl px-3.5 py-2.5 space-y-2">
+            <div className={`${framesChecked ? 'bg-emerald-500/10 border-emerald-500/35' : 'bg-amber-500/10 border-amber-500/35'} border rounded-xl px-3.5 py-2.5 space-y-2`}>
               <div className="flex items-center justify-between flex-wrap gap-2">
-                <span className="text-xs font-semibold text-amber-300 flex items-center space-x-1.5">
-                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                  <span>Potential Bad Spots ({anomalies.length})</span>
-                </span>
-                <span className="text-[11px] text-amber-200/75">
-                  Click a spot to jump 4s before it and check playback
-                </span>
+                <div className="flex items-center space-x-2 flex-wrap gap-y-1">
+                  <span className={`text-xs font-semibold flex items-center space-x-1.5 ${framesChecked ? 'text-emerald-300' : 'text-amber-300'}`}>
+                    {framesChecked ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>Potential Bad Spots ({anomalies.length})</span>
+                  </span>
+                  <span className={`text-[11px] ${framesChecked ? 'text-emerald-200/75' : 'text-amber-200/75'}`}>
+                    Click a spot to jump 4s before it and check playback
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleToggleFramesChecked}
+                  disabled={isUpdatingChecked}
+                  className={`inline-flex items-center space-x-1.5 px-2.5 py-1 text-[11px] font-semibold rounded-md border transition disabled:opacity-60 ${
+                    framesChecked
+                      ? 'bg-emerald-600/25 border-emerald-500/50 text-emerald-100 hover:bg-emerald-600/35'
+                      : 'bg-slate-900/90 border-amber-500/45 text-amber-200 hover:bg-amber-500/20 hover:border-amber-400'
+                  }`}
+                >
+                  {isUpdatingChecked ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Check className="w-3 h-3 shrink-0" />
+                  )}
+                  <span>{framesChecked ? 'Frames Checked' : 'Mark Checked'}</span>
+                </button>
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {anomalies.map((spot, idx) => {

@@ -153,6 +153,11 @@ class TrackResponse(BaseModel):
     encoder_type: Optional[str] = None
     file_size_bytes: Optional[int] = None
     is_salvaged: bool = False
+    frames_checked: bool = False
+    anomalies_scanned: bool = False
+    playback_anomalies_count: int = 0
+    playback_anomalies_summary: Optional[str] = None
+    first_anomaly_seek_sec: Optional[int] = None
     ai_matched: bool = False
     chapter_count: Optional[int] = None
     audio_summary: Optional[str] = None
@@ -177,10 +182,14 @@ class TrackResponse(BaseModel):
                 data["ai_snapshot_summary"] = format_ai_snapshot_summary(snap)
         return data
 
-    @field_validator("is_salvaged", "ai_matched", mode="before")
+    @field_validator("is_salvaged", "ai_matched", "frames_checked", mode="before")
     @classmethod
     def _coerce_bool_flags(cls, v):
         return bool(v)
+
+
+class TrackFramesCheckedRequest(BaseModel):
+    checked: bool = True
 
 
 class JobResponse(BaseModel):

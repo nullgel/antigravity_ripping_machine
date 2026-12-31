@@ -199,3 +199,86 @@ async def test_media_info_auto_scans_salvaged_and_on_demand_for_normal(tmp_path:
         assert body_scan["anomalies_scanned"] is True
         assert len(body_scan["playback_anomalies"]) == 1
         assert fake_detect.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_staging_queue_enriches_anomalies_and_frames_checked_endpoint(tmp_path: Path, monkeypatch):
+    from backend.api.routers import staging as staging_router
+
+    staging = tmp_path / "staging"
+    tx_dir = staging / "transcoded"
+    tx_dir.mkdir(parents=True)
+    salvaged_mkv = tx_dir / "jf1_salvaged_t04_h265.mkv"
+    salvaged_mkv.write_bytes(b"salvaged-bytes-fc")
+    clean_mkv = tx_dir / "jf2_title_t00_h265.mkv"
+    clean_mkv.write_bytes(b"clean-bytes-fc")
+
+    store = JobStore(tmp_path / "agrm_fc.db")
+    await store.init_db()
+    await store.create_job("jf1", "SIMPSONS_SEASON_18_D4", "DVD", "/dev/sr4")
+    await store.add_track("jf1_t05", "jf1", 4, 1305, "salvaged_t04.mkv", "", is_salvaged=True)
+    await store.update_track("jf1_t05", transcode_path=str(salvaged_mkv), status="staged")
+
+    await store.create_job("jf2", "NORMAL_DISC", "DVD", "/dev/sr0")
+    await store.add_track("jf2_t01", "jf2", 0, 1300, "title_t00.mkv", "", is_salvaged=False)
+    await store.update_track("jf2_t01", transcode_path=str(clean_mkv), status="staged")
+
+    staging_router._PLAYBACK_ANOMALY_CACHE.clear()
+    fake_detect = AsyncMock(return_value=[
+        {
+            "timestamp_sec": 1198.1,
+            "end_sec": 1208.5,
+            "seek_sec": 1194,
+            "timestamp_label": "19:58",
+            "duration_dropped_sec": 1.8,
+            "count": 5,
+            "source": "pts_gap",
+            "detail": "5 frame drops (~1.8s lost)",
+        }
+    ])
+    fake_broadcast = AsyncMock()
+
+    monkeypatch.setattr(api_main.settings, "staging_dir", staging)
+    monkeypatch.setattr(api_main, "job_store", store)
+
+    client = TestClient(api_main.app)
+    with (
+        patch.object(api_main.media_analyzer, "detect_playback_anomalies", fake_detect),
+        patch.object(api_main, "broadcast_ws", fake_broadcast),
+        patch("backend.core.chapter_splitter.extract_chapters", new=AsyncMock(return_value=[])),
+        patch("backend.api.routers.staging._get_cached_stream_meta", new=AsyncMock(return_value={})),
+    ):
+        # 1. GET /api/staging auto-scans salvaged track and skips normal track
+        items = {t["id"]: t for t in client.get("/api/staging").json()}
+        assert items["jf1_t05"]["anomalies_scanned"] is True
+        assert items["jf1_t05"]["playback_anomalies_count"] == 1
+        assert items["jf1_t05"]["first_anomaly_seek_sec"] == 1194
+        assert "19:58" in items["jf1_t05"]["playback_anomalies_summary"]
+        assert items["jf1_t05"]["frames_checked"] is False
+
+        assert items["jf2_t01"]["anomalies_scanned"] is False
+        assert items["jf2_t01"]["playback_anomalies_count"] == 0
+        assert fake_detect.await_count == 1
+
+        # 2. Mark frames checked -> persists and broadcasts staging_update
+        res_check = client.post("/api/staging/jf1_t05/frames-checked", json={"checked": True})
+        assert res_check.status_code == 200
+        assert res_check.json()["frames_checked"] is True
+        assert fake_broadcast.await_count == 1
+        assert fake_broadcast.await_args.args[0] == "staging_update"
+
+        # 3. Persists in both /api/staging (using cache -> no extra ffprobe call) and /media-info
+        items_after = {t["id"]: t for t in client.get("/api/staging").json()}
+        assert items_after["jf1_t05"]["frames_checked"] is True
+        mi = client.get("/api/staging/jf1_t05/media-info").json()
+        assert mi["frames_checked"] is True
+        assert fake_detect.await_count == 1
+
+        # 4. Toggle back to unchecked
+        res_uncheck = client.post("/api/staging/jf1_t05/frames-checked", json={"checked": False})
+        assert res_uncheck.status_code == 200
+        assert res_uncheck.json()["frames_checked"] is False
+        assert (await store.get_track("jf1_t05"))["frames_checked"] == 0
+
+        # 5. Missing track returns 404
+        assert client.post("/api/staging/does_not_exist/frames-checked", json={"checked": True}).status_code == 404

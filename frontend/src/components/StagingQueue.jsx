@@ -63,6 +63,7 @@ export default function StagingQueue({
   const [isGlobalApproving, setIsGlobalApproving] = useState(false);
   const [splittingDisc, setSplittingDisc] = useState(null);
   const [previewTrack, setPreviewTrack] = useState(null);
+  const [previewInitialStartSec, setPreviewInitialStartSec] = useState(0);
   const [confirmApproveModal, setConfirmApproveModal] = useState(null);
   const [plexOrderingModal, setPlexOrderingModal] = useState(null);
   const [overwriteModalQueue, setOverwriteModalQueue] = useState([]);
@@ -960,7 +961,10 @@ export default function StagingQueue({
               onBulkAssign={onBulkAssign}
               onBulkAssignDisc={handleBulkAssignDisc}
               onOpenSplitModal={(track, dTracks) => setSplittingDisc({ track, discTracks: dTracks })}
-              onOpenPreviewModal={(track) => setPreviewTrack(track)}
+              onOpenPreviewModal={(track, initialStartSec = 0) => {
+                setPreviewTrack(track);
+                setPreviewInitialStartSec(Number.isFinite(initialStartSec) ? Math.max(0, Math.floor(initialStartSec)) : 0);
+              }}
               seasonLock={discSeasonLocks[groupKey] || null}
               onSeasonLockChange={(k, val) => setDiscSeasonLocks(prev => ({ ...prev, [k]: val }))}
               onRequestApprove={setConfirmApproveModal}
@@ -989,7 +993,14 @@ export default function StagingQueue({
       {previewTrack && (
         <TrackPreviewModal
           track={previewTrack}
-          onClose={() => setPreviewTrack(null)}
+          initialStartSec={previewInitialStartSec}
+          onFramesCheckedChange={(trackId, checked) => {
+            setPreviewTrack(prev => prev && prev.id === trackId ? { ...prev, frames_checked: checked } : prev);
+          }}
+          onClose={() => {
+            setPreviewTrack(null);
+            setPreviewInitialStartSec(0);
+          }}
         />
       )}
 

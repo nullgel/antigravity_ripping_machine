@@ -30,6 +30,7 @@ from backend.api.schemas import (
     SplitTrackRequest,
     SplitTrackResponse,
     TrackChaptersResponse,
+    TrackFramesCheckedRequest,
     TrackResponse,
     TrackUpdateRequest,
 )
@@ -312,6 +313,74 @@ async def confirm_transcode_profile(req: ConfirmTranscodeProfileRequest):
     }
 
 
+_PLAYBACK_ANOMALY_CACHE: dict[tuple[str, int, int], list[dict]] = {}
+_PLAYBACK_ANOMALY_CACHE_MAX = 256
+
+
+def _format_anomalies_summary(anomalies: list[dict]) -> Optional[str]:
+    if not anomalies:
+        return None
+    first = anomalies[0]
+    label = first.get("timestamp_label") or "0:00"
+    detail = first.get("detail") or ""
+    text = f"{label} ({detail})" if detail else label
+    if len(anomalies) > 1:
+        text += f" +{len(anomalies) - 1} more"
+    return text
+
+
+async def _get_track_playback_anomalies(
+    api,
+    track: dict,
+    video_path: Optional[Path],
+    force_scan: bool = False,
+) -> tuple[bool, list[dict]]:
+    """Returns (anomalies_scanned, merged_anomalies) using cache for staging list speed."""
+    from backend.intelligence.media_analyzer import MediaAnalyzer, merge_playback_anomalies
+
+    raw_issues = track.get("salvage_issues_json")
+    read_error_spots: list[dict] = []
+    if raw_issues:
+        try:
+            parsed = json.loads(raw_issues) if isinstance(raw_issues, str) else raw_issues
+            if isinstance(parsed, list):
+                read_error_spots = [x for x in parsed if isinstance(x, dict)]
+        except Exception:
+            read_error_spots = []
+
+    stat_key = None
+    path_exists = False
+    if video_path is not None:
+        try:
+            st = video_path.stat()
+            path_exists = True
+            stat_key = (str(video_path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            path_exists = False
+
+    is_salvaged = bool(track.get("is_salvaged"))
+    has_cached = stat_key is not None and stat_key in _PLAYBACK_ANOMALY_CACHE
+    should_scan = bool(path_exists and (is_salvaged or force_scan or has_cached))
+
+    pts_spots: list[dict] = []
+    if should_scan and video_path is not None:
+        if has_cached and stat_key is not None:
+            pts_spots = _PLAYBACK_ANOMALY_CACHE[stat_key]
+        else:
+            analyzer = getattr(api, "media_analyzer", None)
+            detect_fn = getattr(analyzer, "detect_playback_anomalies", None)
+            if detect_fn is None:
+                detect_fn = MediaAnalyzer().detect_playback_anomalies
+            pts_spots = await detect_fn(video_path)
+            if stat_key is not None:
+                if len(_PLAYBACK_ANOMALY_CACHE) >= _PLAYBACK_ANOMALY_CACHE_MAX:
+                    _PLAYBACK_ANOMALY_CACHE.pop(next(iter(_PLAYBACK_ANOMALY_CACHE)), None)
+                _PLAYBACK_ANOMALY_CACHE[stat_key] = pts_spots
+
+    merged = merge_playback_anomalies(pts_spots, read_error_spots)
+    return should_scan, merged
+
+
 @router.get("/api/staging", response_model=list[TrackResponse])
 async def get_staging_queue():
     api = _api()
@@ -339,13 +408,29 @@ async def get_staging_queue():
         ):
             if field in meta and meta[field] is not None:
                 t_copy[field] = meta[field]
+        scanned, anomalies = await _get_track_playback_anomalies(api, t_copy, video_path, force_scan=False)
+        t_copy["anomalies_scanned"] = scanned
+        t_copy["playback_anomalies_count"] = len(anomalies)
+        t_copy["first_anomaly_seek_sec"] = anomalies[0].get("seek_sec") if anomalies else None
+        t_copy["playback_anomalies_summary"] = _format_anomalies_summary(anomalies)
         return TrackResponse(**t_copy)
 
     return list(await asyncio.gather(*(_enrich_track(t) for t in tracks)))
 
 
-_PLAYBACK_ANOMALY_CACHE: dict[tuple[str, int, int], list[dict]] = {}
-_PLAYBACK_ANOMALY_CACHE_MAX = 256
+@router.post("/api/staging/{track_id}/frames-checked")
+async def set_track_frames_checked(track_id: str, req: TrackFramesCheckedRequest):
+    """Marks or clears a track's manual frame-check verification status."""
+    api = _api()
+    track = await api.job_store.get_track(track_id)
+    if not track:
+        raise HTTPException(status_code=404, detail="Track not found")
+
+    checked = bool(req.checked)
+    await api.job_store.update_track(track_id, frames_checked=1 if checked else 0)
+    enriched = await get_staging_queue()
+    await api.broadcast_ws("staging_update", [t.model_dump() for t in enriched])
+    return {"status": "ok", "track_id": track_id, "frames_checked": checked}
 
 
 @router.get("/api/staging/{track_id}/media-info")
@@ -361,47 +446,19 @@ async def get_track_media_info(track_id: str, scan_anomalies: bool = False):
         raise HTTPException(status_code=404, detail=f"Source media file not found on disk for track {track_id}")
 
     from backend.core.chapter_splitter import extract_chapters
-    from backend.intelligence.media_analyzer import MediaAnalyzer, merge_playback_anomalies
 
     meta = await _get_cached_stream_meta(api, video_path)
     chapters = await extract_chapters(video_path)
     file_size_bytes = None
-    stat_key = None
     try:
-        st = video_path.stat()
-        file_size_bytes = st.st_size
-        stat_key = (str(video_path), st.st_mtime_ns, st.st_size)
+        file_size_bytes = video_path.stat().st_size
     except OSError:
         pass
 
-    raw_issues = track.get("salvage_issues_json")
-    read_error_spots: list[dict] = []
-    if raw_issues:
-        try:
-            parsed = json.loads(raw_issues) if isinstance(raw_issues, str) else raw_issues
-            if isinstance(parsed, list):
-                read_error_spots = [x for x in parsed if isinstance(x, dict)]
-        except Exception:
-            read_error_spots = []
-
     is_salvaged = bool(track.get("is_salvaged"))
-    should_scan = is_salvaged or scan_anomalies
-    pts_spots: list[dict] = []
-    if should_scan:
-        if stat_key is not None and stat_key in _PLAYBACK_ANOMALY_CACHE:
-            pts_spots = _PLAYBACK_ANOMALY_CACHE[stat_key]
-        else:
-            analyzer = getattr(api, "media_analyzer", None)
-            detect_fn = getattr(analyzer, "detect_playback_anomalies", None)
-            if detect_fn is None:
-                detect_fn = MediaAnalyzer().detect_playback_anomalies
-            pts_spots = await detect_fn(video_path)
-            if stat_key is not None:
-                if len(_PLAYBACK_ANOMALY_CACHE) >= _PLAYBACK_ANOMALY_CACHE_MAX:
-                    _PLAYBACK_ANOMALY_CACHE.pop(next(iter(_PLAYBACK_ANOMALY_CACHE)), None)
-                _PLAYBACK_ANOMALY_CACHE[stat_key] = pts_spots
-
-    merged_anomalies = merge_playback_anomalies(pts_spots, read_error_spots)
+    should_scan, merged_anomalies = await _get_track_playback_anomalies(
+        api, track, video_path, force_scan=scan_anomalies
+    )
 
     return {
         "track_id": track_id,
@@ -422,6 +479,7 @@ async def get_track_media_info(track_id: str, scan_anomalies: bool = False):
         "audio_channels": meta.get("audio_channels"),
         "subtitle_count": meta.get("subtitle_count") or 0,
         "is_salvaged": is_salvaged,
+        "frames_checked": bool(track.get("frames_checked")),
         "anomalies_scanned": should_scan,
         "playback_anomalies": merged_anomalies,
     }

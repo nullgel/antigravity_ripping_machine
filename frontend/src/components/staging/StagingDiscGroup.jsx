@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Sparkles, Check, Clock, Eye, EyeOff, ListOrdered, Clapperboard, Tv, X, Copy, RotateCcw, ChevronDown, ChevronUp, Zap, Cpu, Film } from 'lucide-react';
+import { Sparkles, Check, Clock, Eye, EyeOff, ListOrdered, Clapperboard, Tv, X, Copy, RotateCcw, ChevronDown, ChevronUp, Zap, Cpu, Film, AlertTriangle } from 'lucide-react';
 import OpticalDiscIcon from '../icons/OpticalDiscIcon';
 import FilmCutIcon from '../icons/FilmCutIcon';
 import { DvdLogoIcon, BluRayLogoIcon, UltraHdLogoIcon } from '../icons/MediaFormatLogos';
@@ -69,6 +69,7 @@ export default function StagingDiscGroup({
   const season = firstTrack.canonical_season || 1;
   const year = firstTrack.year;
   const discDupCount = discTracks.filter(t => Boolean(duplicateMap?.[t.id])).length;
+  const discNeedsCheckCount = discTracks.filter(t => (t.playback_anomalies_count || 0) > 0 && !t.frames_checked).length;
   const discRevertableCount = discTracks.filter(t => Boolean(t.can_revert_ai_match)).length;
 
   const fmt = getDiscMediaFormat(firstTrack);
@@ -223,6 +224,15 @@ export default function StagingDiscGroup({
                   <span className="pill-amber" title={`${discDupCount} tracks on this disc match a duplicate episode`}>
                     <Copy className="w-3 h-3 shrink-0" />
                     <span>{discDupCount} {discDupCount === 1 ? 'Duplicate' : 'Duplicates'}</span>
+                  </span>
+                )}
+                {discNeedsCheckCount > 0 && (
+                  <span
+                    className="pill-amber"
+                    title={`${discNeedsCheckCount} ${discNeedsCheckCount === 1 ? 'track has' : 'tracks have'} potential dropped frames — open Play to inspect`}
+                  >
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    <span>{discNeedsCheckCount} Check Frames</span>
                   </span>
                 )}
               </div>
@@ -673,7 +683,7 @@ export default function StagingDiscGroup({
               onDiscard={onDiscard}
               onRequestApprove={onRequestApprove}
               onOpenSplitModal={onOpenSplitModal ? () => onOpenSplitModal(track, discTracks) : undefined}
-              onOpenPreviewModal={onOpenPreviewModal ? () => onOpenPreviewModal(track) : undefined}
+              onOpenPreviewModal={onOpenPreviewModal ? (initialStartSec = 0) => onOpenPreviewModal(track, initialStartSec) : undefined}
               duplicateInfo={duplicateMap?.[track.id] || null}
               recommendation={recsMap[track.id] || null}
               onKeepOnlyTrack={onKeepOnlyTrack}
