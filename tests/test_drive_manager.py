@@ -1431,6 +1431,273 @@ def test_pipeline_selective_makemkv_progress_callback_with_speed_args(tmp_path):
     asyncio.run(verify_progress_callback())
 
 
+def _build_udf_sector(tag_id: int, body: bytes = b"") -> bytes:
+    """Builds a 2048-byte UDF descriptor sector with a valid ECMA-167 tag checksum."""
+    import struct
+
+    buf = bytearray(2048)
+    struct.pack_into("<H", buf, 0, tag_id)
+    if body:
+        buf[16:16 + len(body)] = body
+    buf[4] = (sum(buf[0:4]) + sum(buf[5:16])) & 0xFF
+    return bytes(buf)
+
+
+def _encode_udf_dstring(text: str, field_len: int, comp_id: int = 8) -> bytes:
+    """Encodes an OSTA Compressed Unicode dstring of fixed field_len."""
+    buf = bytearray(field_len)
+    if comp_id == 8:
+        payload = bytes([8]) + text.encode("latin-1")
+    else:
+        payload = bytes([16]) + text.encode("utf-16-be")
+    buf[:len(payload)] = payload
+    buf[-1] = len(payload)
+    return bytes(buf)
+
+
+def _build_optical_image(
+    *,
+    iso_label: str | None = None,
+    udf_lvd_label: str | None = None,
+    udf_comp_id: int = 8,
+    udf_revision: int = 0x0102,
+    mvds_loc: int = 32,
+) -> bytes:
+    import struct
+
+    total_sectors = max(300, (mvds_loc + 4) if mvds_loc < 65536 else 300)
+    img = bytearray(total_sectors * 2048)
+
+    if iso_label is not None:
+        pvd = bytearray(2048)
+        pvd[0] = 1
+        pvd[1:6] = b"CD001"
+        pvd[6] = 1
+        encoded = iso_label.encode("latin-1")[:32].ljust(32, b" ")
+        pvd[40:72] = encoded
+        img[16 * 2048:17 * 2048] = pvd
+
+        term = bytearray(2048)
+        term[0] = 255
+        term[1:6] = b"CD001"
+        img[17 * 2048:18 * 2048] = term
+
+    if udf_lvd_label is not None:
+        avdp_body = struct.pack("<II", 4 * 2048, mvds_loc)
+        img[256 * 2048:257 * 2048] = _build_udf_sector(2, avdp_body)
+
+        if 1 <= mvds_loc < 65536:
+            lvd_body = bytearray(2032)
+            # Logical Volume Identifier sits at sector offset 84..211 (body offset 68..195)
+            lvd_body[68:196] = _encode_udf_dstring(udf_lvd_label, 128, comp_id=udf_comp_id)
+            # Domain Identifier sits at sector offset 216..247 (body offset 200..231)
+            lvd_body[200] = 0
+            lvd_body[201:220] = b"*OSTA UDF Compliant"
+            struct.pack_into("<H", lvd_body, 224, udf_revision)
+            img[mvds_loc * 2048:(mvds_loc + 1) * 2048] = _build_udf_sector(6, bytes(lvd_body))
+            img[(mvds_loc + 1) * 2048:(mvds_loc + 2) * 2048] = _build_udf_sector(8)
+
+    return bytes(img)
+
+
+def test_get_hardware_status_reads_iso9660_pvd_directly_without_blkid():
+    import io
+
+    dm = DriveManager(default_device="/dev/sr0")
+    dm._drives["/dev/sr0"] = MagicMock(model="MATSHITA DVD-ROM SW410")
+    image = _build_optical_image(iso_label="SIMPSONS_S19_D1")
+
+    with patch("os.path.exists", return_value=True), \
+         patch("os.open", return_value=99), \
+         patch("os.close"), \
+         patch("fcntl.ioctl", return_value=4), \
+         patch("builtins.open", side_effect=lambda *a, **kw: io.BytesIO(image)), \
+         patch("subprocess.run") as mock_sub:
+        state, label, dtype = dm.get_hardware_status("/dev/sr0")
+
+    assert (state, label, dtype) == (DriveState.DISC_DETECTED, "SIMPSONS_S19_D1", "DVD")
+    assert mock_sub.call_count == 0
+
+
+def test_get_hardware_status_reads_udf_lvd_and_bd_revision_without_blkid():
+    import io
+
+    dm = DriveManager(default_device="/dev/sr0")
+    dm._drives["/dev/sr0"] = MagicMock(model="HL-DT-ST DVD+-RW GH50N")
+    dvd_image = _build_optical_image(
+        iso_label="DISC",
+        udf_lvd_label="the simpsons s19 d3",
+        udf_comp_id=8,
+        udf_revision=0x0102,
+    )
+    with patch("os.path.exists", return_value=True), \
+         patch("os.open", return_value=99), \
+         patch("os.close"), \
+         patch("fcntl.ioctl", return_value=4), \
+         patch("builtins.open", side_effect=lambda *a, **kw: io.BytesIO(dvd_image)), \
+         patch("subprocess.run") as mock_sub:
+        state, label, dtype = dm.get_hardware_status("/dev/sr0")
+    assert (state, label, dtype) == (DriveState.DISC_DETECTED, "the simpsons s19 d3", "DVD")
+    assert mock_sub.call_count == 0
+
+    dm._drives["/dev/sr6"] = MagicMock(model="HL-DT-ST BD-RE WH16NS60")
+    bd_image = _build_optical_image(
+        iso_label="GENERIC",
+        udf_lvd_label="Blade Runner 2049",
+        udf_comp_id=16,
+        udf_revision=0x0250,
+    )
+    with patch("os.path.exists", return_value=True), \
+         patch("os.open", return_value=99), \
+         patch("os.close"), \
+         patch("fcntl.ioctl", return_value=4), \
+         patch("builtins.open", side_effect=lambda *a, **kw: io.BytesIO(bd_image)), \
+         patch("subprocess.run") as mock_sub:
+        state, label, dtype = dm.get_hardware_status("/dev/sr6")
+    assert (state, label, dtype) == (DriveState.DISC_DETECTED, "Blade Runner 2049", "BD")
+    assert mock_sub.call_count == 0
+
+    # Out-of-range MVDS location (>= 65536) must be ignored (never seek toward end-of-disc)
+    far_image = _build_optical_image(
+        iso_label="SAFE_ISO_LABEL",
+        udf_lvd_label="SHOULD_NOT_BE_READ",
+        udf_comp_id=8,
+        udf_revision=0x0102,
+        mvds_loc=200000,
+    )
+    with patch("os.path.exists", return_value=True), \
+         patch("os.open", return_value=99), \
+         patch("os.close"), \
+         patch("fcntl.ioctl", return_value=4), \
+         patch("builtins.open", side_effect=lambda *a, **kw: io.BytesIO(far_image)), \
+         patch("subprocess.run") as mock_sub:
+        state, label, dtype = dm.get_hardware_status("/dev/sr0")
+    assert (state, label, dtype) == (DriveState.DISC_DETECTED, "SAFE_ISO_LABEL", "DVD")
+    assert mock_sub.call_count == 0
+
+
+def test_get_hardware_status_dvd_drive_never_runs_blkid_probe():
+    dm = DriveManager(default_device="/dev/sr0")
+    dm._drives["/dev/sr0"] = MagicMock(model="MATSHITA DVD-ROM SW410")
+
+    mock_label = MagicMock(stdout="SIMPSONS_S19_D1\n")
+    with patch("os.path.exists", return_value=True), \
+         patch("os.open", return_value=99), \
+         patch("os.close"), \
+         patch("fcntl.ioctl", return_value=4), \
+         patch("builtins.open", side_effect=OSError("device read error")), \
+         patch("subprocess.run", return_value=mock_label) as mock_sub:
+        state, label, dtype = dm.get_hardware_status("/dev/sr0")
+
+    assert (state, label, dtype) == (DriveState.DISC_DETECTED, "SIMPSONS_S19_D1", "DVD")
+    assert mock_sub.call_count == 1
+    cmd = mock_sub.call_args[0][0]
+    assert "-p" not in cmd
+    assert cmd[0] == "blkid"
+
+
+def test_poll_loop_deduplicates_inflight_hardware_polls_and_harvests_completion():
+    import asyncio
+    import threading
+    from backend.api.schemas import DriveInfo
+
+    async def run_test():
+        dm = DriveManager(poll_interval=0.01)
+        dm._drives = {
+            "/dev/sr0": DriveInfo(device_path="/dev/sr0", state=DriveState.TRAY_OPEN.value),
+            "/dev/sr1": DriveInfo(device_path="/dev/sr1", state=DriveState.EMPTY.value),
+        }
+
+        sr0_release = threading.Event()
+        sr0_calls = 0
+        sr1_calls = 0
+        iteration = 0
+        real_wait_for = asyncio.wait_for
+        real_sleep = asyncio.sleep
+
+        def fake_hw_status(dev, cached_label=None, cached_type=None):
+            nonlocal sr0_calls, sr1_calls
+            if dev == "/dev/sr0":
+                sr0_calls += 1
+                sr0_release.wait(timeout=2.0)
+                return DriveState.DISC_DETECTED, "LATE_DISC", "DVD"
+            sr1_calls += 1
+            return DriveState.DISC_DETECTED, "FAST_DISC", "DVD"
+
+        async def fast_wait_for(aw, timeout=None):
+            # Shrink the 12s hardware poll timeout so the test runs in milliseconds
+            return await real_wait_for(aw, timeout=0.05 if timeout == 12.0 else timeout)
+
+        async def fake_sleep(_sec):
+            nonlocal iteration
+            iteration += 1
+            if iteration == 2:
+                # While sr0 is still blocked, verify no duplicate poll was launched
+                assert sr0_calls == 1
+                sr0_release.set()
+                await real_sleep(0.05)
+            elif iteration >= 3:
+                dm._running = False
+
+        with patch("backend.core.drive_manager.glob.glob", return_value=["/dev/sr0", "/dev/sr1"]), \
+             patch("backend.core.drive_manager.os.path.exists", return_value=True), \
+             patch.object(dm, "get_hardware_status", side_effect=fake_hw_status), \
+             patch("backend.core.drive_manager.asyncio.wait_for", side_effect=fast_wait_for), \
+             patch("backend.core.drive_manager.asyncio.sleep", side_effect=fake_sleep):
+            await dm.poll_loop()
+
+        # sr0 was only polled ONCE and its late result was harvested cleanly on iteration 3
+        assert sr0_calls == 1
+        assert dm._drives["/dev/sr0"].state == DriveState.DISC_DETECTED.value
+        assert dm._drives["/dev/sr0"].disc_label == "LATE_DISC"
+        assert dm._drives["/dev/sr1"].state == DriveState.DISC_DETECTED.value
+        assert dm._drives["/dev/sr1"].disc_label == "FAST_DISC"
+        assert sr1_calls >= 1
+
+        # Verify generation bump discards a late stale result from before eject
+        dm2 = DriveManager(poll_interval=0.01)
+        dm2._drives = {
+            "/dev/sr0": DriveInfo(device_path="/dev/sr0", state=DriveState.TRAY_OPEN.value),
+        }
+        stale_release = threading.Event()
+        stale_calls = 0
+
+        def fake_stale_status(dev, cached_label=None, cached_type=None):
+            nonlocal stale_calls
+            stale_calls += 1
+            if stale_calls == 1:
+                stale_release.wait(timeout=2.0)
+                return DriveState.DISC_DETECTED, "STALE_PRE_EJECT", "DVD"
+            return DriveState.TRAY_OPEN, None, None
+
+        iter2 = 0
+
+        async def fake_sleep2(_sec):
+            nonlocal iter2
+            iter2 += 1
+            if iter2 == 1:
+                with patch("backend.core.drive_manager.subprocess.run", return_value=MagicMock(returncode=0)):
+                    dm2.unlock_and_eject("/dev/sr0")
+                dm2._eject_cooldown.pop("/dev/sr0", None)
+                stale_release.set()
+                await real_sleep(0.05)
+            elif iter2 >= 2:
+                dm2._running = False
+
+        with patch("backend.core.drive_manager.glob.glob", return_value=["/dev/sr0"]), \
+             patch("backend.core.drive_manager.os.path.exists", return_value=True), \
+             patch.object(dm2, "get_hardware_status", side_effect=fake_stale_status), \
+             patch("backend.core.drive_manager.asyncio.wait_for", side_effect=fast_wait_for), \
+             patch("backend.core.drive_manager.asyncio.sleep", side_effect=fake_sleep2):
+            await dm2.poll_loop()
+
+        assert dm2._drives["/dev/sr0"].state == DriveState.TRAY_OPEN.value
+        assert dm2._drives["/dev/sr0"].disc_label is None
+        assert stale_calls == 2
+
+    asyncio.run(run_test())
+
+
 
 
 

@@ -100,6 +100,9 @@ class DriveManager:
         self._drive_last_ripped_fingerprint: dict[str, str] = {}
         self._retry_selections: dict[str, dict] = {}
         self._drive_serials: dict[str, str] = {}
+        self._inflight_hardware_polls: dict[str, tuple[asyncio.Future, int]] = {}
+        self._poll_generations: dict[str, int] = {}
+        self._poll_timeout_last_log: dict[str, float] = {}
         self._fingerprints_file = Path(os.getenv("AGRM_CONFIG_DIR", "/config")) / "completed_disc_fingerprints.json"
 
         # Initial drive scan
@@ -584,10 +587,23 @@ class DriveManager:
             self._sync_drive_profile(drive)
         return drive
 
+    def _bump_poll_generation(self, device_path: str) -> None:
+        generations = getattr(self, "_poll_generations", None)
+        if generations is None:
+            generations = {}
+            self._poll_generations = generations
+        generations[device_path] = generations.get(device_path, 0) + 1
+        inflight = getattr(self, "_inflight_hardware_polls", None)
+        if inflight is not None:
+            existing = inflight.get(device_path)
+            if existing is not None and existing[0].done():
+                inflight.pop(device_path, None)
+
     def set_drive_busy(self, device_path: str, busy: bool, job_id: Optional[str] = None) -> None:
         drive = self._drives.get(device_path)
         if drive:
             if busy:
+                self._bump_poll_generation(device_path)
                 self._busy_timestamps[device_path] = time.time()
                 drive.state = DriveState.BUSY.value
                 drive.is_locked = True
@@ -1012,6 +1028,129 @@ class DriveManager:
                 shutil.rmtree(tmpdir, ignore_errors=True)
         return None
 
+    @staticmethod
+    def _decode_udf_dstring(raw: bytes) -> Optional[str]:
+        """Decodes an OSTA Compressed Unicode dstring (last byte holds byte length incl. comp ID)."""
+        if not raw or len(raw) < 2:
+            return None
+        length = raw[-1]
+        if length <= 1 or length >= len(raw):
+            return None
+        comp_id = raw[0]
+        payload = raw[1:length]
+        if comp_id == 8:
+            text = payload.decode("latin-1", errors="ignore")
+        elif comp_id == 16:
+            if len(payload) % 2:
+                payload = payload[:-1]
+            text = payload.decode("utf-16-be", errors="ignore")
+        else:
+            return None
+        text = text.replace("\x00", "").strip()
+        return text or None
+
+    @staticmethod
+    def _udf_tag_valid(sector: bytes, expected_tag_id: int) -> bool:
+        """Validates an ECMA-167 / UDF descriptor tag ID and header checksum."""
+        if len(sector) < 16:
+            return False
+        tag_id = struct.unpack_from("<H", sector, 0)[0]
+        if tag_id != expected_tag_id:
+            return False
+        checksum = (sum(sector[0:4]) + sum(sector[5:16])) & 0xFF
+        return sector[4] == checksum
+
+    def _read_optical_volume_info(self, device_path: str) -> tuple[Optional[str], bool, bool]:
+        """
+        Reads volume label and Blu-ray UDF header markers directly from the front of the
+        optical disc (ISO9660 PVD near sector 16 and UDF AVDP/MVDS starting at sector 256)
+        without seeking to end-of-disc backup anchors.
+
+        Returns (label, is_bd_header, header_read_ok).
+        """
+        sector_size = 2048
+        iso_label: Optional[str] = None
+        udf_lvd_label: Optional[str] = None
+        udf_pvd_label: Optional[str] = None
+        is_bd_header = False
+        vrs_and_iso = b""
+
+        try:
+            with open(device_path, "rb") as bf:
+                bf.seek(16 * sector_size)
+                vrs_and_iso = bf.read(16 * sector_size)
+                if not vrs_and_iso:
+                    return None, False, False
+
+                is_bd_header = b"NSR03" in vrs_and_iso
+
+                # Parse ISO 9660 volume descriptors (sector 16+)
+                for offset in range(0, len(vrs_and_iso) - sector_size + 1, sector_size):
+                    chunk = vrs_and_iso[offset:offset + sector_size]
+                    if len(chunk) < sector_size:
+                        break
+                    if chunk[1:6] == b"CD001":
+                        vd_type = chunk[0]
+                        if vd_type == 1 and not iso_label:
+                            val = chunk[40:72].decode("latin-1", errors="ignore").replace("\x00", "").strip()
+                            if val:
+                                iso_label = val
+                        elif vd_type == 255:
+                            break
+
+                # Parse UDF Anchor Volume Descriptor Pointer (sector 256) -> Main VDS (front of disc only)
+                try:
+                    bf.seek(256 * sector_size)
+                    avdp = bf.read(sector_size)
+                    if len(avdp) == sector_size and self._udf_tag_valid(avdp, 2):
+                        mvds_len, mvds_loc = struct.unpack_from("<II", avdp, 16)
+                        if mvds_len >= sector_size and 1 <= mvds_loc < 65536:
+                            read_len = min(mvds_len, 32 * sector_size)
+                            bf.seek(mvds_loc * sector_size)
+                            mvds = bf.read(read_len)
+                            for offset in range(0, len(mvds) - sector_size + 1, sector_size):
+                                chunk = mvds[offset:offset + sector_size]
+                                if len(chunk) < 248:
+                                    break
+                                if self._udf_tag_valid(chunk, 8):
+                                    break
+                                if self._udf_tag_valid(chunk, 6):
+                                    decoded = self._decode_udf_dstring(chunk[84:212])
+                                    if decoded and not udf_lvd_label:
+                                        udf_lvd_label = decoded
+                                    if chunk[217:240].startswith(b"*OSTA UDF Compliant"):
+                                        udf_rev = struct.unpack_from("<H", chunk, 240)[0]
+                                        if udf_rev >= 0x0250:
+                                            is_bd_header = True
+                                elif self._udf_tag_valid(chunk, 1) and not udf_pvd_label:
+                                    decoded = self._decode_udf_dstring(chunk[24:56])
+                                    if decoded:
+                                        udf_pvd_label = decoded
+                except Exception as ue:
+                    logger.debug("[%s] UDF front-of-disc parse skipped: %s", device_path, ue)
+        except Exception as e:
+            logger.debug("[%s] Direct optical header read skipped: %s", device_path, e)
+            return None, False, False
+
+        udf_label = udf_lvd_label or udf_pvd_label
+        if udf_label and (
+            not self.is_placeholder_disc_label(udf_label)
+            or not iso_label
+            or self.is_placeholder_disc_label(iso_label)
+        ):
+            label = udf_label
+        else:
+            label = iso_label or udf_label
+
+        header_read_ok = bool(
+            label
+            or is_bd_header
+            or b"CD001" in vrs_and_iso
+            or b"BEA01" in vrs_and_iso
+            or b"NSR02" in vrs_and_iso
+        )
+        return label, is_bd_header, header_read_ok
+
     def get_drive_ioctl_status(self, device_path: Optional[str] = None) -> Optional[int]:
         """Queries pure kernel CDROM_DRIVE_STATUS ioctl without triggering blkid or media reads."""
         dev = device_path or self.device_path
@@ -1057,53 +1196,46 @@ class DriveManager:
                         # Disc is still loaded and already identified. Return immediately without spinning disc.
                         return DriveState.DISC_DETECTED, cached_label, cached_type or "DVD"
 
-                    # Newly inserted disc: read volume label using blkid
-                    label = None
-                    try:
-                        res = subprocess.run(
-                            ["blkid", "-c", "/dev/null", "-o", "value", "-s", "LABEL", dev],
-                            capture_output=True,
-                            text=True,
-                            timeout=8.0
-                        )
-                        val = res.stdout.strip()
-                        if val:
-                            label = val
-                    except Exception as be:
-                        logger.debug("[%s] blkid read error: %s", dev, be)
-
-                    if not label:
-                        label = "DISC"
-
-                    # Determine disc type (check if media is Blu-ray or drive model indicates BD)
-                    disc_type = "DVD"
                     drive = self._drives.get(dev)
                     model_up = (drive.model or "").upper() if drive else ""
                     is_bd_drive = any(kw in model_up for kw in ("BD", "BDR", "BLU-RAY", "BH16", "WH16", "PIONEER"))
 
-                    # 1. Check blkid probes for UDF version 2.50+ or BD application identifier
-                    try:
-                        res = subprocess.run(
-                            ["blkid", "-p", "-o", "export", dev],
-                            capture_output=True,
-                            text=True,
-                            timeout=4.0
-                        )
-                        b_out = res.stdout
-                        if any(bd_marker in b_out for bd_marker in ('VERSION="2.50"', 'VERSION="2.60"', 'APPLICATION_ID="Scenarist BD', 'APPLICATION_ID="Blu-ray')):
-                            disc_type = "BD"
-                    except Exception:
-                        pass
+                    # Newly inserted disc: read ISO9660/UDF headers from the front of the disc first
+                    # so we avoid seeking to end-of-disc backup anchors via blkid.
+                    label, is_bd_header, header_read_ok = self._read_optical_volume_info(dev)
 
-                    # 2. Check Volume Recognition Sequence (VRS) starting at sector 16 (0x8000)
-                    # Blu-ray standards mandate UDF 2.50+ which uses NSR03 descriptor
-                    if disc_type == "DVD" and is_bd_drive:
+                    if not label:
                         try:
-                            with open(dev, "rb") as bf:
-                                bf.seek(16 * 2048)
-                                vrs = bf.read(10 * 2048)
-                                if b"NSR03" in vrs:
-                                    disc_type = "BD"
+                            res = subprocess.run(
+                                ["blkid", "-c", "/dev/null", "-o", "value", "-s", "LABEL", dev],
+                                capture_output=True,
+                                text=True,
+                                timeout=5.0
+                            )
+                            val = res.stdout.strip()
+                            if val:
+                                label = val
+                        except Exception as be:
+                            logger.debug("[%s] blkid read error: %s", dev, be)
+
+                    if not label:
+                        label = "DISC"
+
+                    # Determine disc type (only BD-capable drives can read Blu-ray/4K media)
+                    disc_type = "BD" if (is_bd_drive and is_bd_header) else "DVD"
+
+                    # Fallback blkid filesystem probe strictly for BD drives when front-of-disc parsing failed
+                    if disc_type == "DVD" and is_bd_drive and not header_read_ok:
+                        try:
+                            res = subprocess.run(
+                                ["blkid", "-p", "-u", "filesystem", "-o", "export", dev],
+                                capture_output=True,
+                                text=True,
+                                timeout=4.0
+                            )
+                            b_out = res.stdout
+                            if any(bd_marker in b_out for bd_marker in ('VERSION="2.50"', 'VERSION="2.60"', 'APPLICATION_ID="Scenarist BD', 'APPLICATION_ID="Blu-ray')):
+                                disc_type = "BD"
                         except Exception:
                             pass
 
@@ -1182,6 +1314,7 @@ class DriveManager:
     def unlock_and_eject(self, device_path: Optional[str] = None) -> bool:
         """Unlocks optical drive tray and triggers physical ejection."""
         dev = device_path or self.device_path
+        self._bump_poll_generation(dev)
         # Enforce an 8-second polling cooldown on dev so background loops do not poll moving tray
         self._eject_cooldown[dev] = time.time() + 8.0
         try:
@@ -1222,6 +1355,7 @@ class DriveManager:
     def close_tray(self, device_path: Optional[str] = None) -> bool:
         """Retracts / closes optical drive tray."""
         dev = device_path or self.device_path
+        self._bump_poll_generation(dev)
         self._eject_cooldown.pop(dev, None)
         try:
             res = subprocess.run(["eject", "-t", dev], capture_output=True, text=True, timeout=5)
@@ -1365,22 +1499,77 @@ class DriveManager:
                     cached_label = drive.disc_label if old_state == DriveState.DISC_DETECTED else None
                     cached_dtype = drive.disc_type if old_state == DriveState.DISC_DETECTED else None
 
-                    try:
-                        state, label, dtype = await asyncio.wait_for(
+                    dev = drive.device_path
+                    inflight = getattr(self, "_inflight_hardware_polls", None)
+                    if inflight is None:
+                        inflight = {}
+                        self._inflight_hardware_polls = inflight
+                    generations = getattr(self, "_poll_generations", None)
+                    if generations is None:
+                        generations = {}
+                        self._poll_generations = generations
+                    last_log = getattr(self, "_poll_timeout_last_log", None)
+                    if last_log is None:
+                        last_log = {}
+                        self._poll_timeout_last_log = last_log
+
+                    harvested = False
+                    state: DriveState = old_state
+                    label: Optional[str] = old_label
+                    dtype: Optional[str] = drive.disc_type
+
+                    existing = inflight.get(dev)
+                    if existing is not None:
+                        fut, gen = existing
+                        if not fut.done():
+                            now = time.time()
+                            if now - last_log.get(dev, 0.0) >= 30.0:
+                                last_log[dev] = now
+                                logger.warning(
+                                    "[%s] Hardware status poll still in progress; skipping duplicate poll.",
+                                    dev,
+                                )
+                            if not os.path.exists(dev):
+                                await asyncio.wait_for(asyncio.to_thread(self.scan_drives), timeout=15.0)
+                                break
+                            continue
+                        inflight.pop(dev, None)
+                        if gen == generations.get(dev, 0) and not fut.cancelled() and fut.exception() is None:
+                            state, label, dtype = fut.result()
+                            harvested = True
+
+                    if not harvested:
+                        gen = generations.get(dev, 0)
+                        poll_task = asyncio.ensure_future(
                             asyncio.to_thread(
-                                self.get_hardware_status, drive.device_path, cached_label, cached_dtype
-                            ),
-                            timeout=12.0,
+                                self.get_hardware_status, dev, cached_label, cached_dtype
+                            )
                         )
-                    except asyncio.TimeoutError:
-                        logger.warning(
-                            "[%s] Hardware status poll timed out after 12s (drive powered off or bus resetting).",
-                            drive.device_path,
+                        poll_task.add_done_callback(
+                            lambda f: f.exception() if (not f.cancelled() and f.done()) else None
                         )
-                        if not os.path.exists(drive.device_path):
-                            await asyncio.wait_for(asyncio.to_thread(self.scan_drives), timeout=15.0)
-                            break
-                        continue
+                        inflight[dev] = (poll_task, gen)
+                        try:
+                            state, label, dtype = await asyncio.wait_for(
+                                asyncio.shield(poll_task),
+                                timeout=12.0,
+                            )
+                        except asyncio.TimeoutError:
+                            if poll_task.done():
+                                inflight.pop(dev, None)
+                            else:
+                                last_log[dev] = time.time()
+                            logger.warning(
+                                "[%s] Hardware status poll timed out after 12s (drive powered off or bus resetting).",
+                                dev,
+                            )
+                            if not os.path.exists(dev):
+                                await asyncio.wait_for(asyncio.to_thread(self.scan_drives), timeout=15.0)
+                                break
+                            continue
+                        inflight.pop(dev, None)
+                        if generations.get(dev, 0) != gen:
+                            continue
                     # Double-check drive didn't start a job while get_hardware_status was running in worker thread
                     if drive.active_job_id:
                         continue
