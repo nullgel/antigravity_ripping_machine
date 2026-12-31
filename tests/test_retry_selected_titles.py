@@ -183,3 +183,74 @@ async def test_pipeline_keeps_retry_selection_on_failure_and_clears_on_success_o
             "SIMPSONS_S9D4", "DVD", dev, selected_titles=[4], title_backend="handbrake"
         )
     assert dm.get_retry_selection(dev, "SIMPSONS_S9D4") == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_title_scans_coalesce_per_drive():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from backend.api.routers import drives as drives_router
+
+    dev = "/dev/sr4"
+    drives_router._INFLIGHT_TITLE_SCANS.clear()
+
+    drive_obj = SimpleNamespace(
+        device_path=dev,
+        state=drives_router.DriveState.DISC_DETECTED.value,
+        disc_label="SIMPSONS_SEASON_18_D4",
+        disc_type="DVD",
+    )
+    dm = MagicMock()
+    dm.get_drive.return_value = drive_obj
+    dm.get_hardware_status.return_value = (
+        drives_router.DriveState.DISC_DETECTED,
+        "SIMPSONS_SEASON_18_D4",
+        "DVD",
+    )
+
+    gate = asyncio.Event()
+    call_count = 0
+
+    async def slow_get_disc_info(device_path: str, min_length_seconds: int = 120):
+        nonlocal call_count
+        call_count += 1
+        await gate.wait()
+        return {
+            "titles": [
+                {"index": 0, "name": "Title 0", "duration_seconds": 1314, "chapters": 5},
+                {"index": 1, "name": "Title 1", "duration_seconds": 1305, "chapters": 5},
+            ]
+        }
+
+    fake_api = SimpleNamespace(
+        drive_manager=dm,
+        active_pipeline_drives=set(),
+        settings=SimpleNamespace(min_title_length_seconds=300),
+        transcoder=SimpleNamespace(salvage_ripper=SimpleNamespace(_needs_scsi_css_unlock=lambda _d: True)),
+        ripper=SimpleNamespace(get_disc_info=AsyncMock(side_effect=slow_get_disc_info)),
+    )
+
+    with (
+        patch.object(drives_router, "_api", return_value=fake_api),
+        patch.object(
+            drives_router,
+            "annotate_titles_with_rip_history",
+            new=AsyncMock(return_value={"has_prior_rip": False, "missing_count": 0, "prior_job_id": None}),
+        ),
+    ):
+        t1 = asyncio.create_task(drives_router.scan_drive_titles(device_path=dev))
+        t2 = asyncio.create_task(drives_router.scan_drive_titles(device_path=dev))
+        await asyncio.sleep(0.05)
+        gate.set()
+        r1, r2 = await asyncio.gather(t1, t2)
+
+        assert call_count == 1
+        assert r1 == r2
+        assert len(r1["titles"]) == 2
+        assert dev not in drives_router._INFLIGHT_TITLE_SCANS
+
+        # Subsequent call after completion runs a fresh scan
+        r3 = await drives_router.scan_drive_titles(device_path=dev)
+        assert call_count == 2
+        assert len(r3["titles"]) == 2

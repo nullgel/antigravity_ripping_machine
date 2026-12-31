@@ -28,6 +28,18 @@ logger = logging.getLogger("agrm.api.drives")
 
 router = APIRouter(tags=["drives"])
 
+_INFLIGHT_TITLE_SCANS: dict[str, asyncio.Task] = {}
+
+
+async def _cancel_inflight_title_scan(device_path: str) -> None:
+    task = _INFLIGHT_TITLE_SCANS.pop(device_path, None)
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
 
 def _api():
     from backend.api import main as api_main
@@ -225,6 +237,7 @@ async def eject_drive(req: Optional[DriveActionRequest] = None):
     dev = req.device_path if req and req.device_path else api.drive_manager.device_path
     api.drive_manager.clear_drive_error(dev)
     api.drive_manager.clear_retry_selection(dev)
+    await _cancel_inflight_title_scan(dev)
     if dev in api.active_pipeline_drives or api.ripper.has_active_process(dev):
         await api.ripper.cancel(dev)
     else:
@@ -326,6 +339,7 @@ async def retry_drive_rip(background_tasks: BackgroundTasks, req: Optional[Drive
         raise HTTPException(status_code=404, detail=f"Optical drive {dev} not found.")
 
     api.drive_manager.clear_drive_error(dev)
+    await _cancel_inflight_title_scan(dev)
     await api.emit_log(f"[{dev}] Retrying rip for optical drive (requested by user)...", "info")
 
     st, lbl, dt = api.drive_manager.get_hardware_status(dev)
@@ -509,110 +523,127 @@ async def scan_drive_titles(device_path: Optional[str] = None):
         label = lbl
         dtype = dt
 
-    dtype_norm = (dtype or "DVD").upper()
-    min_sec = getattr(api.settings, "min_title_length_seconds", 120)
-    needs_makemkv_for_dvd = (
-        dtype_norm not in ("BD", "4K", "BLURAY", "UHD")
-        and hasattr(api.transcoder, "salvage_ripper")
-        and api.transcoder.salvage_ripper._needs_scsi_css_unlock(dev)
-    )
+    existing = _INFLIGHT_TITLE_SCANS.get(dev)
+    if existing is not None and not existing.done():
+        logger.info("Coalescing concurrent title scan request on %s with in-flight scan.", dev)
+        return await asyncio.shield(existing)
 
-    titles: list[dict] = []
-    if dtype_norm in ("BD", "4K", "BLURAY", "UHD") or needs_makemkv_for_dvd:
-        backend = "makemkv"
-        info = await api.ripper.get_disc_info(dev, min_length_seconds=min_sec)
-        for idx, t in enumerate(info.get("titles") or []):
-            t_index = t.get("index")
-            if t_index is None:
-                t_index = idx
-            dur_s = int(t.get("duration_seconds") or 0)
-            if not dur_s and t.get("duration"):
-                m_dur = re.match(r'^(\d+):(\d+)(?::(\d+))?$', str(t["duration"]))
-                if m_dur:
-                    if m_dur.group(3) is not None:
-                        dur_s = int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + int(m_dur.group(3))
-                    else:
-                        dur_s = int(m_dur.group(1)) * 60 + int(m_dur.group(2))
-            ch_val = t.get("chapters")
-            try:
-                chapters_int = int(ch_val) if ch_val is not None else None
-            except (TypeError, ValueError):
-                chapters_int = None
-            titles.append({
-                "index": int(t_index),
-                "name": t.get("name") or f"Title {t_index}",
-                "duration_seconds": dur_s,
-                "chapters": chapters_int,
-                "size": t.get("size"),
-                "source_file": t.get("source_file"),
-                "filename": t.get("filename"),
-                "is_play_all": False,
-            })
+    async def _run_scan() -> dict:
+        dtype_norm = (dtype or "DVD").upper()
+        min_sec = getattr(api.settings, "min_title_length_seconds", 120)
+        needs_makemkv_for_dvd = (
+            dtype_norm not in ("BD", "4K", "BLURAY", "UHD")
+            and hasattr(api.transcoder, "salvage_ripper")
+            and api.transcoder.salvage_ripper._needs_scsi_css_unlock(dev)
+        )
 
-    if not titles and dtype_norm not in ("BD", "4K", "BLURAY", "UHD"):
-        if needs_makemkv_for_dvd:
-            logger.warning("MakeMKV title scan returned 0 titles on %s; falling back to lsdvd/HandBrake scan.", dev)
-        backend = "handbrake"
-        scanned = await api.transcoder.scan_dvd_titles_fast(dev, min_duration_sec=min_sec)
-        if not scanned:
-            api.drive_manager.ensure_dvd_region(dev, 1)
-            scanned = await api.transcoder.scan_dvd_titles(
-                dev,
-                min_duration_sec=min_sec,
-                force_no_dvdnav=True,
-                disc_type=dtype,
-            )
-        for t in scanned:
-            if t.get("index") is None:
-                continue
-            titles.append({
-                "index": int(t["index"]),
-                "name": t.get("name") or f"Title {t['index']}",
-                "duration_seconds": int(t.get("duration_seconds") or 0),
-                "chapters": t.get("chapters"),
-                "audio_tracks": t.get("audio_tracks"),
-                "subtitle_tracks": t.get("subtitle_tracks"),
-                "no_dvdnav": bool(t.get("no_dvdnav", True)),
-                "is_play_all": False,
-            })
+        titles: list[dict] = []
+        if dtype_norm in ("BD", "4K", "BLURAY", "UHD") or needs_makemkv_for_dvd:
+            backend = "makemkv"
+            info = await api.ripper.get_disc_info(dev, min_length_seconds=min_sec)
+            for idx, t in enumerate(info.get("titles") or []):
+                t_index = t.get("index")
+                if t_index is None:
+                    t_index = idx
+                dur_s = int(t.get("duration_seconds") or 0)
+                if not dur_s and t.get("duration"):
+                    m_dur = re.match(r'^(\d+):(\d+)(?::(\d+))?$', str(t["duration"]))
+                    if m_dur:
+                        if m_dur.group(3) is not None:
+                            dur_s = int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + int(m_dur.group(3))
+                        else:
+                            dur_s = int(m_dur.group(1)) * 60 + int(m_dur.group(2))
+                ch_val = t.get("chapters")
+                try:
+                    chapters_int = int(ch_val) if ch_val is not None else None
+                except (TypeError, ValueError):
+                    chapters_int = None
+                titles.append({
+                    "index": int(t_index),
+                    "name": t.get("name") or f"Title {t_index}",
+                    "duration_seconds": dur_s,
+                    "chapters": chapters_int,
+                    "size": t.get("size"),
+                    "source_file": t.get("source_file"),
+                    "filename": t.get("filename"),
+                    "is_play_all": False,
+                })
 
-    # Annotate likely TV 'Play All' compilation titles so users can skip them easily
-    if len(titles) >= 3:
-        durs = sorted(t["duration_seconds"] for t in titles if t["duration_seconds"] > 0)
-        if len(durs) >= 3:
-            max_dur = durs[-1]
-            others = durs[:-1]
-            median_other = others[len(others) // 2]
-            if max_dur >= max(2400, median_other * 2.5):
-                sum_others = sum(others)
-                ep_cluster = [d for d in others if median_other > 0 and abs(d - median_other) <= 0.35 * median_other]
-                sum_eps = sum(ep_cluster) if len(ep_cluster) >= 2 else 0
-                matches_all = sum_others > 0 and abs(max_dur - sum_others) <= 0.15 * sum_others
-                matches_eps = sum_eps > 0 and abs(max_dur - sum_eps) <= 0.15 * sum_eps
-                if matches_all or matches_eps:
-                    for t in titles:
-                        if t["duration_seconds"] == max_dur:
-                            t["is_play_all"] = True
-                            break
+        if not titles and dtype_norm not in ("BD", "4K", "BLURAY", "UHD"):
+            if needs_makemkv_for_dvd:
+                logger.warning("MakeMKV title scan returned 0 titles on %s; falling back to lsdvd/HandBrake scan.", dev)
+            backend = "handbrake"
+            scanned = await api.transcoder.scan_dvd_titles_fast(dev, min_duration_sec=min_sec)
+            if not scanned:
+                api.drive_manager.ensure_dvd_region(dev, 1)
+                scanned = await api.transcoder.scan_dvd_titles(
+                    dev,
+                    min_duration_sec=min_sec,
+                    force_no_dvdnav=True,
+                    disc_type=dtype,
+                )
+            for t in scanned:
+                if t.get("index") is None:
+                    continue
+                titles.append({
+                    "index": int(t["index"]),
+                    "name": t.get("name") or f"Title {t['index']}",
+                    "duration_seconds": int(t.get("duration_seconds") or 0),
+                    "chapters": t.get("chapters"),
+                    "audio_tracks": t.get("audio_tracks"),
+                    "subtitle_tracks": t.get("subtitle_tracks"),
+                    "no_dvdnav": bool(t.get("no_dvdnav", True)),
+                    "is_play_all": False,
+                })
 
-    history_meta = await annotate_titles_with_rip_history(api, label, titles)
+        # Annotate likely TV 'Play All' compilation titles so users can skip them easily
+        if len(titles) >= 3:
+            durs = sorted(t["duration_seconds"] for t in titles if t["duration_seconds"] > 0)
+            if len(durs) >= 3:
+                max_dur = durs[-1]
+                others = durs[:-1]
+                median_other = others[len(others) // 2]
+                if max_dur >= max(2400, median_other * 2.5):
+                    sum_others = sum(others)
+                    ep_cluster = [d for d in others if median_other > 0 and abs(d - median_other) <= 0.35 * median_other]
+                    sum_eps = sum(ep_cluster) if len(ep_cluster) >= 2 else 0
+                    matches_all = sum_others > 0 and abs(max_dur - sum_others) <= 0.15 * sum_others
+                    matches_eps = sum_eps > 0 and abs(max_dur - sum_eps) <= 0.15 * sum_eps
+                    if matches_all or matches_eps:
+                        for t in titles:
+                            if t["duration_seconds"] == max_dur:
+                                t["is_play_all"] = True
+                                break
 
-    return {
-        "device_path": dev,
-        "disc_label": label,
-        "disc_type": dtype or "DVD",
-        "backend": backend,
-        "has_prior_rip": history_meta["has_prior_rip"],
-        "missing_count": history_meta["missing_count"],
-        "prior_job_id": history_meta["prior_job_id"],
-        "titles": titles,
-    }
+        history_meta = await annotate_titles_with_rip_history(api, label, titles)
+
+        return {
+            "device_path": dev,
+            "disc_label": label,
+            "disc_type": dtype or "DVD",
+            "backend": backend,
+            "has_prior_rip": history_meta["has_prior_rip"],
+            "missing_count": history_meta["missing_count"],
+            "prior_job_id": history_meta["prior_job_id"],
+            "titles": titles,
+        }
+
+    task = asyncio.create_task(_run_scan())
+    _INFLIGHT_TITLE_SCANS[dev] = task
+
+    def _cleanup(done_task: asyncio.Task) -> None:
+        if _INFLIGHT_TITLE_SCANS.get(dev) is done_task:
+            _INFLIGHT_TITLE_SCANS.pop(dev, None)
+
+    task.add_done_callback(_cleanup)
+    return await asyncio.shield(task)
 
 
 @router.post("/api/rip/start")
 async def manual_start_rip(background_tasks: BackgroundTasks, req: Optional[DriveActionRequest] = None):
     api = _api()
     dev = req.device_path if req and req.device_path else api.drive_manager.device_path
+    await _cancel_inflight_title_scan(dev)
     drive = api.drive_manager.get_drive(dev)
 
     state = DriveState(drive.state) if drive else None
